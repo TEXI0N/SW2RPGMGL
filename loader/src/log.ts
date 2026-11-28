@@ -5,7 +5,7 @@
 import type { AssetReader } from './assets';
 import type { GameEntry } from './games';
 
-export const SW2RPGMGL_VERSION = '0.3.2';
+export const SW2RPGMGL_VERSION = '0.3.3';
 
 export interface SwitchApi {
   argv?: string[];

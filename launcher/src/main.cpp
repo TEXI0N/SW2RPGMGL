@@ -15,6 +15,8 @@
 #include <png.h>
 #include <jpeglib.h>
 
+#include "exe_icon.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -33,7 +35,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.2"
+#define SW2RPGMGL_VERSION "0.3.3"
 #endif
 
 namespace {
@@ -600,29 +602,38 @@ public:
 // ============================================================================
 // PNG / JPEG Image Decoder & High-Quality Area-Box Scaler
 // ============================================================================
-ImageRGBA decodePngFile(const std::string& path) {
-    ImageRGBA img;
-    FILE* fp = fopen(path.c_str(), "rb");
-    if (!fp) return img;
+struct PngMemReader {
+    const uint8_t* data;
+    size_t size;
+    size_t pos;
+};
 
-    png_byte header[8];
-    if (fread(header, 1, 8, fp) != 8 || png_sig_cmp(header, 0, 8) != 0) {
-        fclose(fp);
-        return img;
+static void pngMemRead(png_structp png, png_bytep out, png_size_t len) {
+    PngMemReader* r = static_cast<PngMemReader*>(png_get_io_ptr(png));
+    if (!r || r->pos + len > r->size) {
+        png_error(png, "png: read past end");
+        return;
     }
+    memcpy(out, r->data + r->pos, len);
+    r->pos += len;
+}
+
+ImageRGBA decodePngMemory(const uint8_t* data, size_t size) {
+    ImageRGBA img;
+    if (!data || size < 8 || png_sig_cmp(data, 0, 8) != 0) return img;
 
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    if (!png) { fclose(fp); return img; }
+    if (!png) return img;
     png_infop info = png_create_info_struct(png);
-    if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); fclose(fp); return img; }
+    if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); return img; }
 
     if (setjmp(png_jmpbuf(png))) {
         png_destroy_read_struct(&png, &info, nullptr);
-        fclose(fp);
         return ImageRGBA{};
     }
 
-    png_init_io(png, fp);
+    PngMemReader reader{data, size, 8};
+    png_set_read_fn(png, &reader, pngMemRead);
     png_set_sig_bytes(png, 8);
     png_read_info(png, info);
 
@@ -633,7 +644,6 @@ ImageRGBA decodePngFile(const std::string& path) {
 
     if (w == 0 || h == 0 || w > 2048 || h > 2048) {
         png_destroy_read_struct(&png, &info, nullptr);
-        fclose(fp);
         return img;
     }
 
@@ -658,8 +668,22 @@ ImageRGBA decodePngFile(const std::string& path) {
     }
     png_read_image(png, rows.data());
     png_destroy_read_struct(&png, &info, nullptr);
-    fclose(fp);
     return img;
+}
+
+ImageRGBA decodePngFile(const std::string& path) {
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (!fp) return {};
+    std::vector<uint8_t> bytes;
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        long len = ftell(fp);
+        if (len > 0 && len <= 32L * 1024 * 1024 && fseek(fp, 0, SEEK_SET) == 0) {
+            bytes.resize(static_cast<size_t>(len));
+            if (fread(bytes.data(), 1, bytes.size(), fp) != bytes.size()) bytes.clear();
+        }
+    }
+    fclose(fp);
+    return decodePngMemory(bytes.data(), bytes.size());
 }
 
 ImageRGBA decodeJpegFile(const std::string& path) {
@@ -780,8 +804,37 @@ ImageRGBA resizeImageSquareFit(const ImageRGBA& src, int dstSize) {
     return dst;
 }
 
+// Icons that ship unchanged with an engine (RPG Maker MV/MZ castle, VX Ace dragon, NW.js compass,
+// WOLF / WOLF Pro wolf). A game whose .exe only has one of these keeps its monogram instead, so the list
+// doesn't fill up with identical engine logos. FNV-1a of the raw RT_ICON resource.
+bool isEngineDefaultExeIcon(uint64_t hash) {
+    static const uint64_t kDefaults[] = {
+        0xf9fec3151551834dull,  // RPG Maker MV / MZ (castle)
+        0x9388b49a0324b9cbull,  // RPG Maker VX Ace (dragon)
+        0x0b9789fb05eda082ull,  // NW.js (compass), RPG Maker MZ deployments
+        0x65c849fadd98c6a7ull,  // WOLF RPG Editor (wolf)
+        0x4ae23bde5d1550e4ull,  // WOLF RPG Editor Pro (wolf "P")
+    };
+    for (uint64_t d : kDefaults) {
+        if (d == hash) return true;
+    }
+    return false;
+}
+
+ImageRGBA loadExeIconImage(const std::string& exePath) {
+    ExeIcon ic;
+    if (!loadExeIcon(exePath, ic) || isEngineDefaultExeIcon(ic.hash)) return {};
+    if (!ic.png.empty()) return decodePngMemory(ic.png.data(), ic.png.size());
+    ImageRGBA img;
+    img.w = ic.w;
+    img.h = ic.h;
+    img.pixels = std::move(ic.rgba);
+    return img;
+}
+
 ImageRGBA loadGameIconRaw(const std::string& path) {
     if (path.empty()) return {};
+    if (endsWithIgnoreCase(path, ".exe")) return loadExeIconImage(path);
     if (endsWithIgnoreCase(path, ".png")) return decodePngFile(path);
     if (endsWithIgnoreCase(path, ".jpg") || endsWithIgnoreCase(path, ".jpeg")) return decodeJpegFile(path);
     return {};
@@ -924,6 +977,25 @@ std::string findRgssIconPath(const std::string& gameDir) {
     return {};
 }
 
+// The game's Windows .exe, whose embedded icon is used when the folder has no icon image.
+std::string findGameExePath(const std::string& gameDir) {
+    std::string fallback;
+    for (const auto& name : listDirNames(gameDir)) {
+        std::string l = toLower(name);
+        if (!endsWithIgnoreCase(l, ".exe")) continue;
+        if (l == "game.exe" || l == "gamepro.exe") return gameDir + "/" + name;
+        // Skip helpers that ship next to games (config tools, uninstallers, crash/update helpers).
+        if (l.rfind("unins", 0) == 0 || l.find("config") != std::string::npos ||
+            l.find("crash") != std::string::npos || l.find("helper") != std::string::npos ||
+            l.find("setup") != std::string::npos || l.find("update") != std::string::npos ||
+            l == "nwjc.exe" || l == "payload.exe" || l == "notification_helper.exe") {
+            continue;
+        }
+        if (fallback.empty()) fallback = gameDir + "/" + name;
+    }
+    return fallback;
+}
+
 int countMvSaves(const std::string& saveDir) {
     int count = 0;
     for (const auto& name : listDirNames(saveDir)) {
@@ -996,6 +1068,7 @@ GameEntry inspectMvGame(const std::string& id, const std::string& folderName,
     g.pluginCount = countEnabledPlugins(pluginsText);
     g.saveCount = countMvSaves(g.saveDir);
     g.iconPath = findMvIconPath(wwwRoot);
+    if (g.iconPath.empty()) g.iconPath = findGameExePath(gameDir);
     return g;
 }
 
@@ -1130,6 +1203,7 @@ bool tryInspectFolder(const std::string& id, const std::string& folderName,
         g.encrypted = hasRgss3a || hasRgss2a || hasRgssad;
         g.saveCount = countRgssSaves(gameDir);
         g.iconPath = findRgssIconPath(gameDir);
+        if (g.iconPath.empty()) g.iconPath = findGameExePath(gameDir);
         out = std::move(g);
         return true;
     }
@@ -1171,6 +1245,7 @@ bool tryInspectFolder(const std::string& id, const std::string& folderName,
         g.encrypted = hasWolfArchive;
         g.saveCount = countWolfSaves(gameDir);
         g.iconPath = findRgssIconPath(gameDir);
+        if (g.iconPath.empty()) g.iconPath = findGameExePath(gameDir);
         out = std::move(g);
         return true;
     }

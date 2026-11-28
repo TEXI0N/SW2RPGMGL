@@ -231,3 +231,27 @@ export function drawPerfHud(ctx: any, mode: HudMode, snap: PerfHudSnapshot): voi
 
   ctx.restore();
 }
+
+/** "Hold (-) for Quick Menu" bar while Minus is held toward opening the menu. */
+export function drawMinusHoldHint(ctx: any, w: number, h: number, progress: number) {
+  const bw = 300;
+  const bh = 46;
+  const x = Math.round((w - bw) / 2);
+  const y = Math.round(h - bh - 28);
+  ctx.save();
+  if (typeof ctx.setTransform === 'function') ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = 'rgba(0,0,0,0.72)';
+  ctx.fillRect(x, y, bw, bh);
+  ctx.fillStyle = '#f0f0f0';
+  ctx.font = '18px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText('Hold (-) for Quick Menu', x + bw / 2, y + 4);
+  ctx.fillStyle = '#464646';
+  ctx.fillRect(x + 14, y + 30, bw - 28, 8);
+  ctx.fillStyle = '#f0b5ff';
+  ctx.fillRect(x + 14, y + 30, Math.round((bw - 28) * Math.max(0, Math.min(1, progress))), 8);
+  ctx.restore();
+}

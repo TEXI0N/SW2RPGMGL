@@ -68,7 +68,7 @@ The first launch of a big game can take a little while; a loading screen with a 
 | **A** | Confirm |
 | **B** | Cancel / open the game's menu |
 | **D-Pad / Left Stick** | Move |
-| **− (Minus)** | **Quick Menu**: change display mode and filter, show FPS, soft reset, go back to the game list, or exit |
+| **− (Minus), hold** | **Quick Menu**: change display mode and filter, show FPS, soft reset, go back to the game list, or exit. A short tap goes to the game. |
 | **+ (Plus)** | On the game list: exit to hbmenu |
 | **X** | On the game list: rescan the SD card for new games |
 

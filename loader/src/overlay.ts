@@ -5,7 +5,7 @@ import type { BrowserHost, DisplayMode, FilterMode } from './browser-host';
 import type { GameEntry } from './games';
 import type { InputBridge } from './input';
 import { getSwitch, log } from './log';
-import { drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode, type PerfHudSnapshot } from './perf-hud';
+import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode, type PerfHudSnapshot } from './perf-hud';
 
 export interface OverlayController {
   isOpen(): boolean;
@@ -201,25 +201,6 @@ export function createOverlay(
         },
       },
       {
-        label: 'Skip Current Video Cutscene',
-        run: () => {
-          host.forceStopVideos();
-          setOpen(false);
-          log('[overlay] skipped active video(s)');
-        },
-      },
-      {
-        label: 'Log On-Screen Objects (debug)',
-        run: () => {
-          const dump = (globalThis as any).__drDumpScene;
-          if (typeof dump === 'function') {
-            try { dump(); } catch (err) { log(`[overlay] scene dump failed: ${String(err)}`); }
-          } else {
-            log('[overlay] scene dump not available for this engine');
-          }
-        },
-      },
-      {
         label: 'Run Garbage Collector (gc)',
         run: () => {
           try { (globalThis as any).gc?.(); log('[overlay] manual gc() triggered'); } catch { /* ignore */ }
@@ -367,7 +348,11 @@ export function createOverlay(
         prevUp = prevDown = prevA = prevB = false;
       }
 
+      const holdProgress = open ? 0 : input.getMinusHoldProgress();
       if (ctx) {
+        if (holdProgress > 0) {
+          drawMinusHoldHint(ctx, ctx.canvas?.width || 1280, ctx.canvas?.height || 720, holdProgress);
+        }
         if (open) {
           drawMenu(ctx);
         } else if (hudMode !== 'off') {
@@ -387,6 +372,24 @@ export function createOverlay(
       }
 
       // WebGL2 mode (Live2D / PixiJS v5 MV games): cache overlay texture & only re-upload when menu/HUD state changes
+      if (!open && holdProgress > 0) {
+        // WebGL2 mode: draw the hold hint through the cached overlay texture (re-upload in 10 % steps)
+        const Gr = (globalThis as any).Graphics;
+        const r = Gr?._renderer;
+        const gw0 = Gr?.width || 816;
+        const gh0 = Gr?.height || 624;
+        if (r && ensureGlOverlay(gw0, gh0)) {
+          const key = `hold|${Math.round(holdProgress * 10)}`;
+          if (key !== lastGlKey) {
+            lastGlKey = key;
+            glCtx2d.clearRect(0, 0, gw0, gh0);
+            drawMinusHoldHint(glCtx2d, gw0, gh0, holdProgress);
+            glTex.baseTexture?.update?.();
+          }
+          try { r.render(glContainer, undefined, false); } catch { /* ignore */ }
+        }
+        return;
+      }
       if (!open && hudMode === 'off') {
         lastGlKey = '';
         return;

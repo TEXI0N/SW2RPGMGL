@@ -216,6 +216,183 @@ console.log(`[PASS] Automatic font discovery & FontLoad aliasing (${registeredFo
   assert.equal(mod.promoteShaderPrecision('float mediumpx = 1.0; // lowpass'), 'float mediumpx = 1.0; // lowpass', 'only whole-word qualifiers');
   console.log('  ✓ shader precision promoted to highp');
 }
+{
+  // Stock MV encounter speed is capped; plugin replacements (MPP_EncounterEffect) keep their own timing
+  assert.equal(mod.isStockEncounterEffectSpeed(function() { return 60; }), true);
+  assert.equal(mod.isStockEncounterEffectSpeed(function() {
+    if ($gameSystem.encEffType < 0) { return Alias.ScMa_encounterEffectSpeed.call(this); } else { return MPPlugin.EffectDuration; }
+  }), false);
+  // Scene-change GC only while the outgoing scene is hidden
+  const rt = { $gameScreen: { brightness: () => 255 } };
+  class Scene_Map {}
+  class Scene_Boot {}
+  const mapShatter = new Scene_Map(); mapShatter._fadeSprite = { opacity: 0 };
+  assert.equal(mod.isSceneHiddenForGc(mapShatter, rt), false, 'no GC during a visible battle-start effect');
+  const mapFaded = new Scene_Map(); mapFaded._fadeSprite = { opacity: 255 };
+  assert.equal(mod.isSceneHiddenForGc(mapFaded, rt), true, 'GC when faded out (MV)');
+  const mzFaded = new Scene_Map(); mzFaded._fadeOpacity = 255;
+  assert.equal(mod.isSceneHiddenForGc(mzFaded, rt), true, 'GC when faded out (MZ)');
+  assert.equal(mod.isSceneHiddenForGc(new Scene_Map(), { $gameScreen: { brightness: () => 0 } }), true, 'GC when screen is dark');
+  assert.equal(mod.isSceneHiddenForGc(new Scene_Boot(), rt), true, 'GC after boot');
+  console.log('  ✓ encounter-effect timing kept & scene GC only on hidden transitions');
+}
+{
+  // RetryBattle snapshot: no LZString pass at battle start, plugin load logic untouched
+  let compressCalls = 0;
+  const LZString = {
+    compressToBase64: (s) => { compressCalls++; return 'LZ:' + s; },
+    decompressFromBase64: (s) => s.slice(3),
+  };
+  const JsonEx = { stringify: JSON.stringify, parse: JSON.parse };
+  let state = { gold: 10 };
+  let restoredMap = false;
+  const DataManager = {
+    makeSaveContents() { return { ...state }; },
+    extractSaveContents(c) { state = c; },
+    saveGameForRetry: function() {
+      var json = JsonEx.stringify(this.makeSaveContents());
+      this._retryData = LZString.compressToBase64(json);
+    },
+    loadGameForRetry: function() {
+      if (this._retryData) {
+        var json = LZString.decompressFromBase64(this._retryData);
+        this.extractSaveContents(JsonEx.parse(json));
+        restoredMap = true; // e.g. Nightmare Knight's prevGameMap.restoreForBattleRetry
+      }
+    },
+  };
+  const rt = { DataManager, LZString, JsonEx };
+  assert.equal(mod.installFastRetrySnapshot(rt), true);
+  DataManager.saveGameForRetry();
+  assert.equal(compressCalls, 0, 'retry snapshot skips compression');
+  state = { gold: 0 };
+  DataManager.loadGameForRetry();
+  assert.deepEqual(state, { gold: 10 }, 'retry restores the snapshot');
+  assert.equal(restoredMap, true, "plugin's own load logic still runs");
+  assert.equal(LZString.compressToBase64('x'), 'LZ:x', 'other compression untouched');
+  assert.equal(LZString.decompressFromBase64('LZ:x'), 'x', 'other decompression untouched');
+  assert.equal(mod.installFastRetrySnapshot({ DataManager: {}, LZString }), false, 'no RetryBattle -> not installed');
+  console.log('  ✓ RetryBattle snapshot stored without LZString');
+}
+{
+  // Font setter memo: same font string is not re-parsed, but save()/restore() changes are honoured
+  let parses = 0;
+  class FakeCtx {
+    constructor() { this._font = '10px sans-serif'; this._stack = []; }
+    get font() { return this._font; }
+    set font(v) { if (this.font === v) return; parses++; this._font = v; }
+    save() { this._stack.push(this._font); }
+    restore() { this._font = this._stack.pop(); }
+  }
+  const ctx = new FakeCtx();
+  mod.installFontLeakGuard(ctx);
+  ctx.font = '28px GameFont';
+  ctx.font = '28px GameFont';
+  ctx.font = 'bold 28px GameFont';
+  assert.equal(parses, 1, 'repeat + bold-stripped same font set natively once');
+  assert.equal(ctx.font, 'bold 28px GameFont', 'logical font kept');
+  ctx.save(); ctx.font = '20px Other'; ctx.restore();
+  assert.equal(parses, 2);
+  ctx.save(); ctx.font = '20px Other';
+  assert.equal(parses, 3, 'after restore() the font is set again');
+  assert.equal(ctx._font, '20px Other', 'native font matches the last assignment');
+  ctx.restore();
+  assert.equal(ctx._font, '28px GameFont');
+  console.log('  ✓ canvas font setter skips unchanged fonts');
+}
+{
+  // MV tint: identical pass list to stock, minus the exact no-op passes
+  const stock = function(x, y, w, h) {
+    var context = this._context;
+    context.globalCompositeOperation = 'copy';
+    context.globalCompositeOperation = 'saturation';
+    context.globalCompositeOperation = 'difference';
+    context.globalCompositeOperation = 'source-atop';
+    context.globalCompositeOperation = 'destination-in';
+  };
+  assert.equal(mod.isStockExecuteTint(stock), true);
+  assert.equal(mod.isStockExecuteTint(function() { return 1; }), false);
+  const run = (tone, color) => {
+    const ops = [];
+    const ctx = {
+      set globalCompositeOperation(v) { this._op = v; },
+      get globalCompositeOperation() { return this._op; },
+      fillStyle: '', globalAlpha: 1,
+      drawImage() { ops.push(`draw:${this._op}`); },
+      fillRect() { ops.push(`fill:${this._op}:${this.fillStyle}@${this.globalAlpha}`); },
+    };
+    const g = { canUseSaturationBlend: () => true, canUseDifferenceBlend: () => true };
+    const u = { rgbToCssColor: (r, gg, b) => `rgb(${r},${gg},${b})` };
+    mod.executeTintSkippingNoOps({ _colorTone: tone, _blendColor: color }, ctx, {}, 0, 0, 10, 10, g, u);
+    return ops;
+  };
+  assert.deepEqual(run([0, 0, 0, 0], [255, 255, 255, 128]), [
+    'draw:copy', 'fill:lighter:rgb(0,0,0)@1', 'fill:source-atop:rgb(255,255,255)@0.5019607843137255', 'draw:destination-in',
+  ], 'flash only: 4 passes instead of 8');
+  assert.deepEqual(run([-68, -68, 0, 68], [0, 0, 0, 0]), [
+    'draw:copy', 'fill:saturation:rgba(255,255,255,0.26666666666666666)@1', 'fill:lighter:rgb(0,0,0)@1',
+    'fill:difference:white@1', 'fill:lighter:rgb(68,68,0)@1', 'fill:difference:white@1', 'draw:destination-in',
+  ], 'negative tone + gray keeps the inversion trio and saturation');
+  console.log('  ✓ MV tint skips only exact no-op passes');
+}
+{
+  // Deferred colour-only re-tints are applied once the interval has passed
+  let refreshed = 0;
+  const sp = { _bitmap: {}, _drTintAt: 1000, _refresh() { refreshed++; } };
+  const gone = { _destroyed: true, _refresh() { refreshed += 100; } };
+  const rt = { __drTintPending: new Set([sp, gone]) };
+  mod.flushPendingTints(rt, 1000 + mod.TINT_MIN_INTERVAL_MS - 1);
+  assert.equal(refreshed, 0, 'too early');
+  assert.equal(rt.__drTintPending.has(gone), false, 'destroyed sprites dropped');
+  mod.flushPendingTints(rt, 1000 + mod.TINT_MIN_INTERVAL_MS);
+  assert.equal(refreshed, 1, 'final colour applied');
+  assert.equal(rt.__drTintPending.size, 0);
+  console.log('  ✓ deferred tints flushed with the final colour');
+}
+{
+  // drawTextEx batching: same positions, fewer drawText calls, message windows untouched
+  function Window_Base() {}
+  Window_Base.prototype.processCharacter = function(textState) {
+    switch (textState.text[textState.index]) {
+    case '\n': this.processNewLine(textState); break;
+    case '\f': this.processNewPage(textState); break;
+    case '\x1b': this.processEscapeCharacter(this.obtainEscapeCode(textState), textState); break;
+    default: this.processNormalCharacter(textState); break;
+    }
+  };
+  Window_Base.prototype.processNormalCharacter = function(textState) {
+    var c = textState.text[textState.index++];
+    var w = this.textWidth(c);
+    this.contents.drawText(c, textState.x, textState.y, w * 2, textState.height);
+    textState.x += w;
+  };
+  Window_Base.prototype.textWidth = function(c) { return this.contents.measureTextWidth(c); };
+  Window_Base.prototype.processNewLine = function(ts) { ts.x = 0; ts.y += 36; ts.index++; };
+  function Window_Message() {}
+  Window_Message.prototype = Object.create(Window_Base.prototype);
+  const mkContents = (kern) => ({
+    calls: [], fontFace: 'GameFont', fontSize: 28, textColor: '#fff',
+    measureTextWidth(t) { return t.length * 10 - (kern && t.length > 1 ? 1 : 0); },
+    drawText(t, x, y, mw, lh) { this.calls.push([t, x, y]); },
+  });
+  const rt = { Window_Base, Window_Message };
+  assert.equal(mod.installBatchedTextRuns(rt), true);
+  const run = (win, text) => {
+    const ts = { text, index: 0, x: 0, y: 0, height: 36 };
+    while (ts.index < text.length) win.processCharacter(ts);
+    return win.contents.calls;
+  };
+  const w = new Window_Base(); w.contents = mkContents(false);
+  assert.deepEqual(run(w, 'Fire\nIce'), [['Fire', 0, 0], ['Ice', 0, 36]]);
+  const k = new Window_Base(); k.contents = mkContents(true);
+  assert.deepEqual(run(k, 'Ab'), [['A', 0, 0], ['b', 10, 0]], 'kerned run drawn per character');
+  const m = new Window_Message(); m.contents = mkContents(false);
+  assert.equal(run(m, 'Hi').length, 2, 'message windows keep one character per call');
+  const mf = new Window_Message(); mf.contents = mkContents(false); mf._lineShowFast = true;
+  assert.deepEqual(run(mf, 'Hi'), [['Hi', 0, 0]], 'shown-at-once message lines are batched');
+  assert.equal(Object.prototype.hasOwnProperty.call(w.contents, 'drawText'), true, 'own drawText restored');
+  console.log('  ✓ drawTextEx plain runs batched with unchanged positions');
+}
 // Graphics.loadFont(name, url) at runtime registers the shipped file under the requested family
 // (In Stars And Time: 'default1' <- fonts/VCR_OSD_MONO_1.001.ttf)
 assert.equal(mod.registerFontFamilySync('default1', 'fonts/Amarante-Regular.ttf'), true);
@@ -2749,22 +2926,6 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
     assert.equal(nkRenderer.state.activeState[4], -1, 'blend func cache invalidated after foreign GL program');
     assert.equal(spriteFlushes, 2);
 
-    // Quick Menu "Log On-Screen Objects" walks the scene graph without throwing
-    const bigBounds = { x: 0, y: 400, width: 816, height: 224 };
-    function Window_Message() {}
-    const fakeWin = Object.assign(new Window_Message(), {
-      visible: true, worldAlpha: 1, alpha: 1, renderable: true, opacity: 255, backOpacity: 192,
-      contentsOpacity: 255, openness: 255, _windowskin: { _url: 'img/system/Window.png' },
-      getBounds: () => bigBounds, children: [],
-    });
-    nkRt.SceneManager._scene = {
-      constructor: { name: 'Scene_Map' }, visible: true, worldAlpha: 1, alpha: 1,
-      getBounds: () => ({ x: 0, y: 0, width: 816, height: 624 }),
-      children: [fakeWin, { visible: false, worldAlpha: 1, children: [] }],
-    };
-    assert.equal(typeof nkRt.__drDumpScene, 'function');
-    assert.doesNotThrow(() => nkRt.__drDumpScene());
-
     // Test Live2D per-drawable VBO pool across 2 frames:
     // Frame 1: allocates vertex + uv + index once (3 bufferData calls).
     // Frame 2: 0 bufferData calls, 0 uv/index uploads, and only 1 bufferSubData call (even if drawn twice in mask + color pass!).
@@ -3297,7 +3458,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   mod.installMzCompat(
     mzRt,
     { getDisplayMode: () => 'fit', setDisplayMode() {}, getViewport: () => ({ x: 0, y: 0, w: 960, h: 540, gw: 960, gh: 540 }), getWebGLContext: () => null },
-    { isMinusJustPressed: () => false, setOverlayOpen() {}, pollGamepadRaw: () => null },
+    { isMinusJustPressed: () => false, getMinusHoldProgress: () => 0, setOverlayOpen() {}, pollGamepadRaw: () => null },
     { title: 'Haven', gameDir: '/g', wwwRoot: '/g', saveDir: '/g/save', engine: 'mz', config: {} },
   );
 
@@ -3688,7 +3849,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   mod.installMzCompat(
     battleRt,
     { getDisplayMode: () => 'fit', setDisplayMode() {}, getViewport: () => ({ x: 0, y: 0, w: 960, h: 540, gw: 960, gh: 540 }), getWebGLContext: () => null },
-    { isMinusJustPressed: () => false, setOverlayOpen() {}, pollGamepadRaw: () => null },
+    { isMinusJustPressed: () => false, getMinusHoldProgress: () => 0, setOverlayOpen() {}, pollGamepadRaw: () => null },
     { title: 'Haven', gameDir: '/g', wwwRoot: '/g', saveDir: '/g/save', engine: 'mz', config: {} },
   );
 
@@ -3819,7 +3980,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   mod.installMzCompat(
     mzAoeRt,
     { getDisplayMode: () => 'fit', setDisplayMode() {}, getViewport: () => ({ x: 0, y: 0, w: 960, h: 540, gw: 960, gh: 540 }), getWebGLContext: () => null },
-    { isMinusJustPressed: () => false, setOverlayOpen() {}, pollGamepadRaw: () => null },
+    { isMinusJustPressed: () => false, getMinusHoldProgress: () => 0, setOverlayOpen() {}, pollGamepadRaw: () => null },
     { title: 'Haven', gameDir: '/g', wwwRoot: '/g', saveDir: '/g/save', engine: 'mz', config: {} },
     { onFatalError: () => { fatalCalls++; } },
   );
@@ -3929,13 +4090,41 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
     // Multi-controller check: pad[0] idle, pad[1] pressing Minus (8) -> pollGamepadRaw must detect pad[1]!
     activePads[1].buttons = makeBtns([8]);
     assert.equal(bridge.pollGamepadRaw().index, 1, 'pollGamepadRaw must pick active controller when multiple pads are connected');
-    assert.equal(bridge.isMinusJustPressed(), true);
+    // Hold-to-open: a fresh press does not open the menu; holding for MINUS_HOLD_MS does.
+    const realNow = performance.now.bind(performance);
+    let fakeNow = Math.round(realNow()); // whole ms: fractional starts can sum to 699.999 < MINUS_HOLD_MS
+    performance.now = () => fakeNow;
+    assert.equal(bridge.isMinusJustPressed(), false, 'a fresh Minus press must not open the Quick Menu');
+    fakeNow += 300;
+    assert.equal(bridge.isMinusJustPressed(), false);
+    assert.equal(bridge.getMinusHoldProgress(), 0, 'no hint during the first MINUS_HINT_DELAY_MS');
+    fakeNow += 225;
+    assert.equal(bridge.isMinusJustPressed(), false);
+    assert.ok(Math.abs(bridge.getMinusHoldProgress() - 0.5) < 0.01, 'hint fills from empty after the delay');
 
-    // Even if _updateGamepadState runs with Minus pressed, 'tab' must NOT fire on button 8 and must move to ZL (6)
+    // While Minus is held toward the menu, 'tab' must NOT fire on button 8; ZL (6) also gets the action
     visuInput.update();
-    assert.equal(visuInput._currentState.tab || false, false, 'Minus (button 8) must never trigger in-game tab');
-    assert.equal(visuInput.gamepadMapper[6], 'tab', 'NEO_InputConfig 8:tab must migrate to Switch ZL (button 6)');
-    assert.equal(visuInput.gamepadMapper[8], undefined, 'Button 8 must stay reserved for Quick Menu');
+    assert.equal(visuInput._currentState.tab || false, false, 'held Minus must not trigger in-game tab');
+    assert.equal(visuInput.gamepadMapper[6], 'tab', 'NEO_InputConfig 8:tab is also bound to Switch ZL (button 6)');
+    assert.equal(visuInput.gamepadMapper[8], 'tab', 'Button 8 keeps its game binding for short taps');
+    fakeNow += mod.MINUS_HOLD_MS - 525;
+    assert.equal(bridge.isMinusJustPressed(), true, 'holding Minus opens the Quick Menu');
+    assert.equal(bridge.isMinusJustPressed(), false, 'only once per hold');
+
+    // A short tap (released before the hold time) reaches the game as button 8
+    activePads[1].buttons = makeBtns([]);
+    bridge.isMinusJustPressed();
+    activePads[1].buttons = makeBtns([8]);
+    bridge.isMinusJustPressed();
+    fakeNow += 120;
+    activePads[1].buttons = makeBtns([]);
+    assert.equal(bridge.isMinusJustPressed(), false, 'a tap never opens the menu');
+    visuInput.update();
+    assert.equal(visuInput._currentState.tab, true, 'a short Minus tap triggers the game action for button 8');
+    visuInput.update(); visuInput.update(); visuInput.update();
+    assert.equal(visuInput._currentState.tab || false, false, 'the tap is released after a few frames');
+    performance.now = realNow;
+    activePads[1].buttons = makeBtns([8]);
 
     // Open Quick Menu, then close it with B (button 0) held for 2 frames, then release and press A (button 1 = ok)!
     bridge.setOverlayOpen(true);
@@ -3975,7 +4164,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.2', 'SW2RPGMGL_VERSION must be bumped to 0.3.2');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.3', 'SW2RPGMGL_VERSION must be bumped to 0.3.3');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4065,7 +4254,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.2 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.3 — RPG Maker MV Engine (mv.log)'));
     assert.ok(mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'));
 
     // Verify OMORI custom encryption detection
@@ -4097,7 +4286,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.2 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.3 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4106,7 +4295,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.2 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.3 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -4316,6 +4505,45 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   }
 
   console.log('[PASS] Non-truncating MZ .rmmzsave TextEncoder & OpenTypePixelFont OffscreenCanvas prototype sync');
+}
+
+// gameoverRevive's game-over counter must not change BB_WindowSelector3's window-skin variable (Demons Roots #99)
+{
+  const params = { gameoverRevive: { gameoverCounter: '99' }, BB_WindowSelector3: { 'Variable ID': '99' } };
+  const vars = { _data: [], value(id) { return this._data[id] || 0; }, setValue(id, v) { this._data[id] = v; } };
+  function Scene_Gameover() {}
+  Scene_Gameover.prototype.update = function () { vars.setValue(99, vars.value(99) + 1); vars.setValue(5, 7); };
+  const rt = { PluginManager: { parameters: (n) => params[n] || {} }, Scene_Gameover, $gameVariables: vars };
+  assert.equal(mod.installGameoverSkinVariableGuard(rt), 99);
+  vars._data[99] = 1;
+  new Scene_Gameover().update();
+  assert.equal(vars.value(99), 1, 'window skin variable stays at 1 after a game over');
+  assert.equal(vars.value(5), 7, 'other variables still change');
+  params.BB_WindowSelector3['Variable ID'] = '98';
+  function Scene_Gameover2() {}
+  Scene_Gameover2.prototype.update = Scene_Gameover.prototype.update;
+  assert.equal(mod.installGameoverSkinVariableGuard({ ...rt, Scene_Gameover: Scene_Gameover2 }), 0, 'different variables: untouched');
+  console.log('[PASS] gameoverRevive counter cannot switch the window skin variable');
+}
+
+// Font files the game never declares are drawn with the default font (as on PC), declared ones keep theirs
+{
+  const prev = globalThis.__drUndeclaredFontFamilies;
+  try {
+    globalThis.__drUndeclaredFontFamilies = new Set(['hoso', 'koku']);
+    assert.equal(mod.stripUndeclaredFontFamilies('28px hoso'), '28px sans-serif');
+    assert.equal(mod.stripUndeclaredFontFamilies("italic 28px 'koku', GameFont"), 'italic 28px GameFont');
+    assert.equal(mod.stripUndeclaredFontFamilies('28px GameFont'), '28px GameFont');
+    mod.declareCssFontFaces('@font-face { font-family: "koku"; src: url("fonts/koku.ttf"); }');
+    assert.equal(mod.stripUndeclaredFontFamilies('28px koku'), '28px koku', 'injected @font-face declares the family');
+    mod.declareFontFamily('Hoso');
+    assert.equal(mod.stripUndeclaredFontFamilies('28px hoso'), '28px hoso');
+    globalThis.__drUndeclaredFontFamilies = undefined;
+    assert.equal(mod.stripUndeclaredFontFamilies('28px hoso'), '28px hoso', 'no-op without undeclared families');
+  } finally {
+    globalThis.__drUndeclaredFontFamilies = prev;
+  }
+  console.log('[PASS] Undeclared font files fall back to the default font like on PC');
 }
 
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

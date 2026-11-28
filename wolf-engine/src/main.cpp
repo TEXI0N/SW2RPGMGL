@@ -53,7 +53,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.2"
+#define SW2RPGMGL_VERSION "0.3.3"
 #endif
 
 namespace {
@@ -339,6 +339,13 @@ bool g_smoothFilter = false;
 bool g_showPerfHud = false;
 bool g_quickMenuOpen = false;
 int g_quickMenuSel = 0;
+// Hold Minus (-) this long to open the Quick Menu (a hint bar fills while holding). WOLF games have no
+// Minus action, so a short tap does nothing.
+constexpr double MINUS_HOLD_MS = 700.0;
+constexpr double MINUS_HINT_DELAY_MS = 350.0;
+double g_minusDownMs = -1.0;
+bool g_minusHoldFired = false;
+float g_minusHoldProgress = 0.0f;
 
 struct ViewRect { int x = 160, y = 0, w = 960, h = 720; };
 ViewRect g_lastViewRect;
@@ -737,7 +744,7 @@ void renderBootLoadingFrame(float pct, const std::string& statusText, const std:
   g_font.draw(px, SCREEN_W, SCREEN_H, statusText, margin, 242, 24, 0xFFFFFFFFu);
   if (!detail.empty()) g_font.draw(px, SCREEN_W, SCREEN_H, clipUtf8(detail, 110), margin, 288, 18, 0xA8B5D1FFu);
   g_font.draw(px, SCREEN_W, SCREEN_H,
-              "Press Minus (-) anytime in-game for Display, Filter, HUD, Game Select & Exit",
+              "Hold Minus (-) anytime in-game for Display, Filter, HUD, Game Select & Exit",
               margin, SCREEN_H - 54, 16, 0x73809EFFu);
 
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -811,6 +818,23 @@ void presentGameAndOverlay() {
     float x1 = -1.0f + 2.0f * ((16.0f + hw) / g_screenW);
     float y1 = 1.0f - 2.0f * (14.0f / g_screenH);
     float y0 = 1.0f - 2.0f * ((14.0f + hh) / g_screenH);
+    drawOverlayBuffer(hw, hh, x0, y0, x1, y1);
+  }
+
+  if (!g_quickMenuOpen && g_minusHoldProgress > 0.0f) {
+    int hw = 300, hh = 46;
+    g_uiPixels.assign(static_cast<size_t>(hw * hh), 0);
+    fillOverlayRect(g_uiPixels.data(), hw, hh, 0, 0, hw, hh, 0x000000B8u);
+    g_font.draw(g_uiPixels.data(), hw, hh, "Hold (-) for Quick Menu", hw / 2, 6, 16, 0xF0F0F0FFu, 1);
+    fillOverlayRect(g_uiPixels.data(), hw, hh, 14, 30, hw - 28, 8, 0x464646FFu);
+    int fillW = static_cast<int>((hw - 28) * g_minusHoldProgress);
+    if (fillW > 0) fillOverlayRect(g_uiPixels.data(), hw, hh, 14, 30, fillW, 8, 0xF0B5FFFFu);
+    float px0 = static_cast<float>((g_screenW - hw) / 2);
+    float py0 = static_cast<float>(g_screenH - hh - 28);
+    float x0 = -1.0f + 2.0f * (px0 / g_screenW);
+    float x1 = -1.0f + 2.0f * ((px0 + hw) / g_screenW);
+    float y1 = 1.0f - 2.0f * (py0 / g_screenH);
+    float y0 = 1.0f - 2.0f * ((py0 + hh) / g_screenH);
     drawOverlayBuffer(hw, hh, x0, y0, x1, y1);
   }
 
@@ -1079,13 +1103,41 @@ void pollSwitchInput() {
     emitKeyEvent(false, 123, "F12", "F12", false, false);
   }
 
-  if (kDown & HidNpadButton_Minus) {
-    g_quickMenuOpen = !g_quickMenuOpen;
-    if (g_quickMenuOpen) {
-      g_quickMenuSel = 0;
-      releaseAllHeldKeys();
+  const bool minusHeld = (kHeld & HidNpadButton_Minus) != 0;
+  if (g_quickMenuOpen) {
+    // Inside the menu a press closes it right away; that press never starts a new hold.
+    if (kDown & HidNpadButton_Minus) {
+      g_quickMenuOpen = false;
+      g_minusHoldFired = true;
+      g_minusHoldProgress = 0.0f;
+      return;
     }
-    return;
+  } else {
+    const double tNow = nowMs();
+    if (kDown & HidNpadButton_Minus) {
+      g_minusDownMs = tNow;
+      g_minusHoldFired = false;
+    }
+    if (!minusHeld) {
+      if (g_minusHoldProgress > 0.0f) g_gameFrameDirty = true;  // repaint once to clear the hint
+      g_minusDownMs = -1.0;
+      g_minusHoldProgress = 0.0f;
+    } else if (g_minusDownMs >= 0.0 && !g_minusHoldFired) {
+      const double held = tNow - g_minusDownMs;
+      // The hint appears after MINUS_HINT_DELAY_MS and fills from empty to full until the menu opens.
+      g_minusHoldProgress = held >= MINUS_HINT_DELAY_MS
+          ? static_cast<float>(std::min(1.0, (held - MINUS_HINT_DELAY_MS) / (MINUS_HOLD_MS - MINUS_HINT_DELAY_MS)))
+          : 0.0f;
+      if (g_minusHoldProgress > 0.0f) g_gameFrameDirty = true;
+      if (held >= MINUS_HOLD_MS) {
+        g_minusHoldFired = true;
+        g_minusHoldProgress = 0.0f;
+        g_quickMenuOpen = true;
+        g_quickMenuSel = 0;
+        releaseAllHeldKeys();
+        return;
+      }
+    }
   }
 
   HidTouchScreenState ts {};

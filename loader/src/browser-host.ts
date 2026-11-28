@@ -81,6 +81,63 @@ export interface BrowserHostOptions {
 }
 
 /**
+ * Font families that exist on the Switch only because the loader registered every file in `www/fonts/`
+ * under its file name, but which the game never declares (gamefont.css, FontLoad, Graphics.loadFont,
+ * FontFace, an injected @font-face rule). On PC such a family does not exist, so the browser draws the
+ * text with its default font; games are laid out for that (e.g. Demons Roots EN: GraphicalDesignMode
+ * windows ask for 'hoso' = hoso.ttf, a monospaced M+ font, and the English descriptions only fit in a
+ * proportional font). Lower-case names; filled by the MV font setup.
+ */
+function undeclaredFontFamilies(): Set<string> | null {
+  const set = (globalThis as any).__drUndeclaredFontFamilies;
+  return set instanceof Set && set.size > 0 ? set : null;
+}
+
+/** The game declared this family itself, so it must resolve to the game's font like on PC. */
+export function declareFontFamily(family: unknown): void {
+  const set = undeclaredFontFamilies();
+  if (!set) return;
+  const name = String(family ?? '').replace(/["']/g, '').trim().toLowerCase();
+  if (name && set.delete(name)) {
+    (globalThis as any).__drFontLog?.(`[fonts] '${name}' declared by the game -> using its font file`);
+  }
+}
+
+/** Families declared by `@font-face` rules in CSS text a game injects at runtime. */
+export function declareCssFontFaces(css: unknown): void {
+  const text = String(css ?? '');
+  if (!/@font-face/i.test(text)) return;
+  const blockRe = /@font-face\s*\{([^}]*)\}/gi;
+  let block: RegExpExecArray | null;
+  while ((block = blockRe.exec(text)) !== null) {
+    const famMatch = /font-family\s*:\s*(?:"([^"]+)"|'([^']+)'|([^;,\n}]+))/i.exec(block[1]);
+    const family = (famMatch?.[1] ?? famMatch?.[2] ?? famMatch?.[3] ?? '').trim();
+    if (!family) continue;
+    declareFontFamily(family);
+    const urlMatch = /url\s*\(\s*(?:"([^"]+)"|'([^']+)'|([^)]+))\s*\)/i.exec(block[1]);
+    const url = (urlMatch?.[1] ?? urlMatch?.[2] ?? urlMatch?.[3] ?? '').trim();
+    if (url) {
+      try { (globalThis as any).__drRegisterFontFamily?.(family, url); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Drop undeclared families from a CSS font string ("28px hoso" -> "28px sans-serif"), so the text uses
+ * the default font as it does on PC.
+ */
+export function stripUndeclaredFontFamilies(font: string): string {
+  const set = undeclaredFontFamilies();
+  if (!set) return font;
+  const m = /^(.*?\d*\.?\d+(?:px|pt|em|rem|%)(?:\s*\/\s*\S+)?\s+)(.+)$/i.exec(font);
+  if (!m) return font;
+  const fams = m[2].split(',');
+  const kept = fams.filter((f) => !set.has(f.replace(/["']/g, '').trim().toLowerCase()));
+  if (kept.length === fams.length) return font;
+  return m[1] + (kept.length ? kept.join(',').trim() : 'sans-serif');
+}
+
+/**
  * Patch native CanvasRenderingContext2D / OffscreenCanvasRenderingContext2D `font` property:
  * 1. Strips CSS weight/style tokens ('bold', 'italic', 'oblique') before calling nx.js's native setter,
  *    preventing `addSystemFont()` (`$.getSystemFont(0)`) from leaking ~6 MiB of PlSharedFontType_Standard
@@ -114,10 +171,19 @@ export function installFontLeakGuard(ctx: any): void {
         set(v: string) {
           const raw = String(v ?? '').trim();
           if (!raw) return;
-          const clean = raw.replace(
+          // nx.js's setter re-parses the CSS font string and searches the font list in JS on every
+          // assignment, and RPG Maker sets the same font for every drawText/measureText call (once per
+          // character in message/help windows). Skip it when this exact string was the last one set AND
+          // the native font is still the one that set produced (context.restore() may have changed it).
+          const self = this as any;
+          if (self.__drLastFontRaw === raw && origGetFont && origGetFont.call(this) === self.__drLastFontNative) {
+            self.__drCssFont = raw;
+            return;
+          }
+          const clean = stripUndeclaredFontFamilies(raw.replace(
             /\b(?:italic|oblique|bold|bolder|lighter|[1-9]00)\s+/gi,
             '',
-          );
+          ));
           inNativeSetFont = true;
           try {
             origSetFont.call(this, clean);
@@ -125,6 +191,8 @@ export function installFontLeakGuard(ctx: any): void {
             inNativeSetFont = false;
           }
           (this as any).__drCssFont = raw;
+          self.__drLastFontRaw = raw;
+          self.__drLastFontNative = origGetFont ? origGetFont.call(this) : undefined;
         },
       });
     }
@@ -1298,6 +1366,9 @@ export function createBrowserHost(
         viewportDirty = true;
         if (!enableWebGL) child.enableDirectScreen();
       }
+      if (child.tagName === 'STYLE') {
+        declareCssFontFaces(child.textContent || child.innerHTML);
+      }
       if (child instanceof ScriptNode) {
         if (child.src) {
           void enqueueScript(
@@ -1560,6 +1631,10 @@ export function createBrowserHost(
           this._ended = true;
           this._paused = true;
           activeVideos.delete(this);
+          // Finished videos keep their native decoder until a full GC collects the element; ask the
+          // engine for one at the next quiet moment (Demons Roots battles slowed from 60 to 30-43 fps
+          // after a few skill cut-in videos and recovered right after a manual gc()).
+          (globalThis as any).__drVideoGcWanted = true;
           this._emit('ended');
         });
         v.addEventListener('error', (ev: any) => {
@@ -1633,6 +1708,7 @@ export function createBrowserHost(
       this._paused = true;
       if (this._native) {
         try { this._native.pause(); } catch { /* ignore */ }
+        (globalThis as any).__drVideoGcWanted = true;
       }
       activeVideos.delete(this);
     }
@@ -2314,6 +2390,7 @@ export function createBrowserHost(
       ready: Promise.resolve(),
       check: () => true,
       add(face: any) {
+        declareFontFamily(face?.family);
         try { (globalThis as any).fonts?.add?.(face); } catch { /* ignore */ }
       },
       delete() { return false; },
@@ -2329,6 +2406,7 @@ export function createBrowserHost(
           st.sheet = {
             cssRules: [] as string[],
             insertRule(rule: string, idx = 0) {
+              declareCssFontFaces(rule);
               this.cssRules.splice(Math.max(0, Math.min(this.cssRules.length, idx)), 0, String(rule ?? ''));
               return idx;
             },
@@ -2555,6 +2633,7 @@ export function createBrowserHost(
   const NativeFontFace = (globalThis as any).FontFace;
   if (NativeFontFace && !NativeFontFace.__drWrapped) {
     const WrappedFontFace = function (this: any, family: string, source: string | BufferSource, descriptors?: any) {
+      declareFontFamily(family);
       if (typeof source !== 'string') {
         const face = new NativeFontFace(family, source, descriptors);
         if (typeof face.load !== 'function' || !face.__drLoadPatched) {

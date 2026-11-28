@@ -13,8 +13,8 @@
  *    `Tilemap` toroidal cache, fast zero-alloc `rotateHue`, `Sprite_Character` revision caching)
  */
 import type { AssetReader } from './assets';
-import { syncCanvas2DPluginPrototypes, type BrowserHost, type ScriptFilter } from './browser-host';
-import { log } from './log';
+import { declareFontFamily, syncCanvas2DPluginPrototypes, type BrowserHost, type ScriptFilter } from './browser-host';
+import { getSwitch, log } from './log';
 
 /** Default plugins that are PC/editor-only or replaced by native Switch 2 C++ subsystems. */
 export const DEFAULT_SKIPPED_PLUGINS = new Set([
@@ -42,6 +42,284 @@ export interface MvCompatOptions {
 }
 
 /** Remove only a top-level 'use strict' directive (preserving function-body directives). */
+/** True for MV's stock `Scene_Map.prototype.encounterEffectSpeed` (`return 60;`), false for plugin overrides. */
+/**
+ * RetryBattle (Triacontane) snapshots the whole save at every BattleManager.startBattle and compresses it
+ * with LZString.compressToBase64. Without JIT that compression takes ~1.1 s on a 200 KB save (Demons
+ * Roots), freezing the battle intro while its sound keeps playing. The snapshot only lives in memory, so
+ * LZString is bypassed for it: inside saveGameForRetry compression returns the JSON with a marker prefix,
+ * and decompression returns marked strings as-is. The plugin's own save/load logic (which differs per
+ * game, e.g. Nightmare Knight restores $gameMap) runs unchanged. Returns true when installed.
+ */
+export const RETRY_RAW_PREFIX = '\u0000drraw:';
+/** True for RPG Maker MV's stock `Sprite.prototype._executeTint` (8 full-rect canvas passes). */
+/** Minimum time between two colour-only re-tints of the same sprite (MV canvas mode). */
+export const TINT_MIN_INTERVAL_MS = 45;
+
+/** Re-tints sprites whose last colour change was deferred, once their interval has passed. */
+/**
+ * Window_Base.drawTextEx draws text one character per Bitmap.drawText (outline + fill pass each), which
+ * costs ~0.25 ms per character on the Switch: a battle help window refresh is 250+ calls (60-110 ms).
+ * Runs of plain characters are drawn with one drawText instead, at the same start position, when:
+ * - the window uses the shared Window_Base processNormalCharacter/processCharacter (no subclass override
+ *   doing per-character work such as word wrapping) and processCharacter only special-cases \n \f \x1b;
+ * - it is not a message window revealing text one character per frame (shown-at-once pages/lines are fine);
+ * - every character in the run was drawn with the same font/colour state on one line, each starting
+ *   where the previous one's advance ended, and the joined string measures the same as the sum of the
+ *   single-character widths (no kerning), so glyph positions are unchanged.
+ * Otherwise the characters are drawn one by one exactly as before.
+ */
+export function installBatchedTextRuns(runtime: any): boolean {
+  const WB = runtime?.Window_Base?.prototype;
+  if (!WB || WB.__drBatchedText || typeof WB.processNormalCharacter !== 'function') return false;
+  const pcSrc = typeof WB.processCharacter === 'function' ? Function.prototype.toString.call(WB.processCharacter) : '';
+  const cases = pcSrc.match(/\bcase\b/g) || [];
+  // The source text of the switch cases: quote, backslash, letter, quote.
+  if (cases.length !== 3 || !pcSrc.includes("'\\n'") || !pcSrc.includes("'\\f'") || !pcSrc.includes("'\\x1b'")) return false;
+  WB.__drBatchedText = true;
+  const orig = WB.processNormalCharacter;
+  const sharedProcessCharacter = WB.processCharacter;
+  const WindowMessage = runtime.Window_Message;
+  const isSpecial = (c: string | undefined) => c === undefined || c === '\n' || c === '\f' || c === '\x1b';
+  const wrapped = function (this: any, textState: any) {
+    const contents = this.contents;
+    if (
+      this.processNormalCharacter !== wrapped || this.processCharacter !== sharedProcessCharacter ||
+      // Message windows reveal one character per frame, unless the page/line is shown at once
+      // (\> / skip / fast-forward): then all characters are drawn in the same frame anyway.
+      (typeof WindowMessage === 'function' && this instanceof WindowMessage && !(this._showFast || this._lineShowFast)) ||
+      !contents || typeof contents.drawText !== 'function' || !textState || typeof textState.text !== 'string' ||
+      isSpecial(textState.text[textState.index + 1])
+    ) {
+      return orig.call(this, textState);
+    }
+    // Collect this character and the following plain ones, then draw them in as few calls as possible.
+    type Piece = { c: string; x: number; y: number; mw: number; lh: number; align: any; key: string; adv: number };
+    const pieces: Piece[] = [];
+    const ownDrawText = Object.prototype.hasOwnProperty.call(contents, 'drawText') ? contents.drawText : undefined;
+    const realDrawText = contents.drawText;
+    let unusual = false;
+    contents.drawText = function (this: any, text: any, x: number, y: number, mw: number, lh: number, align: any) {
+      if (typeof text !== 'string' || (align !== undefined && align !== 'left')) {
+        unusual = true;
+        return realDrawText.apply(this, arguments as any);
+      }
+      pieces.push({
+        c: text, x, y, mw, lh, align,
+        key: `${this.fontFace}|${this.fontSize}|${this.fontItalic}|${this.fontBold}|${this.textColor}|${this.outlineColor}|${this.outlineWidth}|${this.paintOpacity}`,
+        adv: 0,
+      });
+    };
+    try {
+      do {
+        const x0 = textState.x;
+        orig.call(this, textState);
+        if (pieces.length) pieces[pieces.length - 1].adv = textState.x - x0;
+      } while (!unusual && !isSpecial(textState.text[textState.index]) && pieces.length < 256);
+    } finally {
+      if (ownDrawText) contents.drawText = ownDrawText;
+      else delete contents.drawText;
+    }
+    let i = 0;
+    while (i < pieces.length) {
+      let j = i + 1;
+      let joined = pieces[i].c;
+      let sum = pieces[i].adv;
+      while (
+        j < pieces.length && pieces[j].key === pieces[i].key && pieces[j].y === pieces[i].y &&
+        pieces[j].lh === pieces[i].lh && Math.abs(pieces[j].x - (pieces[j - 1].x + pieces[j - 1].adv)) < 0.01
+      ) {
+        joined += pieces[j].c;
+        sum += pieces[j].adv;
+        j++;
+      }
+      const p = pieces[i];
+      if (j - i > 1 && Math.abs(contents.measureTextWidth(joined) - sum) < 0.5) {
+        contents.drawText(joined, p.x, p.y, sum + pieces[j - 1].mw, p.lh);
+        i = j;
+      } else {
+        contents.drawText(p.c, p.x, p.y, p.mw, p.lh, p.align);
+        i++;
+      }
+    }
+  };
+  WB.processNormalCharacter = wrapped;
+  return true;
+}
+
+export function flushPendingTints(runtime: any, now: number): void {
+  const pending: Set<any> | undefined = runtime?.__drTintPending;
+  if (!pending || pending.size === 0) return;
+  runtime.__drTintFlushing = true;
+  try {
+    for (const sp of [...pending]) {
+      if (!sp || sp._destroyed || !sp._bitmap) {
+        pending.delete(sp);
+        continue;
+      }
+      if (now - (sp._drTintAt || 0) >= TINT_MIN_INTERVAL_MS) {
+        pending.delete(sp);
+        try { sp._refresh(); } catch { /* ignore */ }
+      }
+    }
+  } finally {
+    runtime.__drTintFlushing = false;
+  }
+}
+
+export function isStockExecuteTint(fn: unknown): boolean {
+  if (typeof fn !== 'function') return false;
+  const src = Function.prototype.toString.call(fn).replace(/\s+/g, '');
+  return src.length < 2400 &&
+    src.includes("globalCompositeOperation='copy'") &&
+    src.includes("globalCompositeOperation='saturation'") &&
+    src.includes("globalCompositeOperation='difference'") &&
+    src.includes("globalCompositeOperation='source-atop'") &&
+    src.includes("globalCompositeOperation='destination-in'");
+}
+
+/**
+ * MV's `_executeTint` with the passes that leave every pixel unchanged left out. On the Switch each
+ * full-rect canvas pass costs several ms (13-78 ms per tint in Demons Roots), and stock MV always runs 8:
+ * - saturation with gray 0 (fill alpha 0) is an exact no-op;
+ * - difference(white) + lighter(0,0,0) + difference(white) is invert-twice on pixels the preceding
+ *   'lighter' pass made opaque, so an exact no-op when the tone has no negative channel;
+ * - source-atop with blend alpha 0 is an exact no-op.
+ * The copy, 'lighter' (it makes every pixel opaque, which the later passes and the final
+ * destination-in depend on) and destination-in passes always run, as in MV.
+ */
+export function executeTintSkippingNoOps(
+  sprite: any, context: any, srcCanvas: any, x: number, y: number, w: number, h: number,
+  graphics: any, utils: any,
+): void {
+  const tone = sprite._colorTone;
+  const color = sprite._blendColor;
+  const css = (r: number, g: number, b: number) =>
+    (utils?.rgbToCssColor ? utils.rgbToCssColor(r, g, b) : `rgb(${r},${g},${b})`);
+  context.globalCompositeOperation = 'copy';
+  context.drawImage(srcCanvas, x, y, w, h, 0, 0, w, h);
+  if (graphics?.canUseSaturationBlend?.()) {
+    const gray = Math.max(0, tone[3]);
+    if (gray > 0) {
+      context.globalCompositeOperation = 'saturation';
+      context.fillStyle = 'rgba(255,255,255,' + gray / 255 + ')';
+      context.fillRect(0, 0, w, h);
+    }
+  }
+  context.globalCompositeOperation = 'lighter';
+  context.fillStyle = css(Math.max(0, tone[0]), Math.max(0, tone[1]), Math.max(0, tone[2]));
+  context.fillRect(0, 0, w, h);
+  if (graphics?.canUseDifferenceBlend?.()) {
+    const r2 = Math.max(0, -tone[0]);
+    const g2 = Math.max(0, -tone[1]);
+    const b2 = Math.max(0, -tone[2]);
+    if (r2 > 0 || g2 > 0 || b2 > 0) {
+      context.globalCompositeOperation = 'difference';
+      context.fillStyle = 'white';
+      context.fillRect(0, 0, w, h);
+      context.globalCompositeOperation = 'lighter';
+      context.fillStyle = css(r2, g2, b2);
+      context.fillRect(0, 0, w, h);
+      context.globalCompositeOperation = 'difference';
+      context.fillStyle = 'white';
+      context.fillRect(0, 0, w, h);
+    }
+  }
+  const a3 = Math.max(0, color[3]);
+  if (a3 > 0) {
+    context.globalCompositeOperation = 'source-atop';
+    context.fillStyle = css(Math.max(0, color[0]), Math.max(0, color[1]), Math.max(0, color[2]));
+    context.globalAlpha = a3 / 255;
+    context.fillRect(0, 0, w, h);
+  }
+  context.globalCompositeOperation = 'destination-in';
+  context.globalAlpha = 1;
+  context.drawImage(srcCanvas, x, y, w, h, 0, 0, w, h);
+}
+
+/**
+ * gameoverRevive.js counts game overs in a variable. When that is the same variable BB_WindowSelector3
+ * uses to pick the window skin (Demons Roots: both use #99 "ウィンドウ変更"), every game over switches
+ * all windows to another skin (1 -> 2 = the scene skin) until a story event resets it. Nothing else
+ * reads the counter there, so keep the variable unchanged when the counter would bump it.
+ */
+export function installGameoverSkinVariableGuard(runtime: any): number {
+  const PM = runtime?.PluginManager;
+  const proto = runtime?.Scene_Gameover?.prototype;
+  if (!PM?.parameters || !proto?.update || proto.__drSkinVarGuard) return 0;
+  const counterId = Number(PM.parameters('gameoverRevive')?.gameoverCounter);
+  const skinId = Number(PM.parameters('BB_WindowSelector3')?.['Variable ID']);
+  if (!(counterId > 0) || counterId !== skinId) return 0;
+  proto.__drSkinVarGuard = true;
+  const origUpdate = proto.update;
+  proto.update = function () {
+    const vars = runtime.$gameVariables;
+    const before = vars?.value?.(counterId);
+    const res = origUpdate.apply(this, arguments);
+    if (vars && typeof before === 'number' && vars.value(counterId) === before + 1) {
+      vars._data[counterId] = before;
+    }
+    return res;
+  };
+  return counterId;
+}
+
+export function installFastRetrySnapshot(runtime: any): boolean {
+  const DM = runtime?.DataManager;
+  const LZ = runtime?.LZString;
+  if (!DM || !LZ || DM.__drFastRetry) return false;
+  const save = DM.saveGameForRetry;
+  if (typeof save !== 'function' || typeof LZ.compressToBase64 !== 'function' ||
+      typeof LZ.decompressFromBase64 !== 'function') {
+    return false;
+  }
+  if (!/LZString\.compressToBase64/.test(Function.prototype.toString.call(save))) return false;
+  DM.__drFastRetry = true;
+  const origCompress = LZ.compressToBase64;
+  const origDecompress = LZ.decompressFromBase64;
+  let inRetrySave = false;
+  LZ.compressToBase64 = function (this: any, input: any) {
+    if (inRetrySave && typeof input === 'string') return RETRY_RAW_PREFIX + input;
+    return origCompress.apply(this, arguments);
+  };
+  LZ.decompressFromBase64 = function (this: any, input: any) {
+    if (typeof input === 'string' && input.startsWith(RETRY_RAW_PREFIX)) return input.slice(RETRY_RAW_PREFIX.length);
+    return origDecompress.apply(this, arguments);
+  };
+  DM.saveGameForRetry = function (this: any) {
+    inRetrySave = true;
+    try {
+      return save.apply(this, arguments);
+    } finally {
+      inRetrySave = false;
+    }
+  };
+  return true;
+}
+
+export function isStockEncounterEffectSpeed(fn: unknown): boolean {
+  if (typeof fn !== 'function') return false;
+  const src = Function.prototype.toString.call(fn).replace(/\s+/g, '');
+  return /^function\(\)\{return60;?\}$/.test(src);
+}
+
+/**
+ * Whether a blocking GC at this scene change would be invisible: the outgoing scene is faded to black
+ * (MV `_fadeSprite.opacity`, MZ `_fadeOpacity`), the map screen brightness is 0, or it is Scene_Boot.
+ */
+export function isSceneHiddenForGc(prevScene: any, runtime: any): boolean {
+  if (!prevScene) return true;
+  if ((prevScene.constructor?.name || '') === 'Scene_Boot') return true;
+  try {
+    const fadeSprite = prevScene._fadeSprite;
+    if (fadeSprite && typeof fadeSprite.opacity === 'number' && fadeSprite.opacity >= 250) return true;
+    if (typeof prevScene._fadeOpacity === 'number' && prevScene._fadeOpacity >= 250) return true;
+    const screen = runtime?.$gameScreen;
+    if (screen && typeof screen.brightness === 'function' && screen.brightness() <= 5) return true;
+  } catch { /* ignore */ }
+  return false;
+}
+
 export function stripTopLevelUseStrict(source: string): string {
   const lines = source.split('\n');
   let inBlock = false;
@@ -921,6 +1199,7 @@ const registeredFontFamilies = new Set<string>();
  */
 export function registerFontFamilySync(family: string, url: string): boolean {
   const fam = String(family || '').trim();
+  declareFontFamily(fam);
   if (!fam || registeredFontFamilies.has(fam) || !fontAssetReader) return false;
   const FontFaceCtor = (globalThis as any).FontFace;
   const fontSet = (globalThis as any).fonts;
@@ -954,6 +1233,9 @@ export async function registerGameFonts(assets: AssetReader): Promise<void> {
   fullUnicodeFallbackFamily = null;
   fontAssetReader = assets;
   registeredFontFamilies.clear();
+  (globalThis as any).__drUndeclaredFontFamilies = undefined;
+  (globalThis as any).__drRegisterFontFamily = registerFontFamilySync;
+  (globalThis as any).__drFontLog = log;
 
   const FontFaceCtor = (globalThis as any).FontFace;
   const fontSet = (globalThis as any).fonts;
@@ -962,7 +1244,9 @@ export async function registerGameFonts(assets: AssetReader): Promise<void> {
     return;
   }
 
-  const entries: Array<{ family: string; file: string }> = [];
+  const entries: Array<{ family: string; file: string; stem?: boolean }> = [];
+  // Families the game itself declares (gamefont.css, FontLoad); everything else only exists here.
+  const declaredFamilies = new Set<string>(['gamefont']);
   const registeredFamilies = new Set<string>();
   const byteCache = new Map<string, ArrayBuffer>();
 
@@ -972,6 +1256,7 @@ export async function registerGameFonts(assets: AssetReader): Promise<void> {
     const cssText = new TextDecoder().decode(cssBytes);
     for (const parsed of parseGameFontCss(cssText)) {
       entries.push(parsed);
+      declaredFamilies.add(parsed.family.toLowerCase());
     }
   }
 
@@ -980,7 +1265,7 @@ export async function registerGameFonts(assets: AssetReader): Promise<void> {
   for (const filename of fontFiles) {
     const stem = filename.replace(FONT_FILE_RE, '');
     if (stem) {
-      entries.push({ family: stem, file: `fonts/${filename}` });
+      entries.push({ family: stem, file: `fonts/${filename}`, stem: true });
     }
   }
 
@@ -1047,6 +1332,7 @@ export async function registerGameFonts(assets: AssetReader): Promise<void> {
     if (pluginsBytes) {
       const pluginsText = new TextDecoder().decode(pluginsBytes);
       for (const fl of extractFontLoadEntries(pluginsText)) {
+        declaredFamilies.add(fl.family.toLowerCase());
         if (registeredFamilies.has(fl.family)) continue;
         let bound = false;
         if (fl.file) {
@@ -1073,6 +1359,40 @@ export async function registerGameFonts(assets: AssetReader): Promise<void> {
       `[fonts] registered ${registeredFamilies.size} family(s)` +
       `${gameFontSource ? ` (GameFont <- ${gameFontSource})` : ''}`,
     );
+  }
+  // index.html may declare fonts too (inline <style> or another linked stylesheet).
+  try {
+    const htmlBytes = await assets.read('index.html');
+    if (htmlBytes) {
+      const html = new TextDecoder().decode(htmlBytes);
+      const cssTexts: string[] = [];
+      for (const m of html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)) cssTexts.push(m[1]);
+      for (const m of html.matchAll(/<link[^>]+href\s*=\s*["']([^"']+\.css)["']/gi)) {
+        const href = m[1].replace(/^\.\//, '').replace(/^\/+/, '');
+        if (href === 'fonts/gamefont.css') continue;
+        const b = await assets.read(href);
+        if (b) cssTexts.push(new TextDecoder().decode(b));
+      }
+      for (const css of cssTexts) {
+        for (const m of css.matchAll(/@font-face\s*\{[^}]*?font-family\s*:\s*(?:"([^"]+)"|'([^']+)'|([^;,\n}]+))/gi)) {
+          declaredFamilies.add(String(m[1] ?? m[2] ?? m[3] ?? '').trim().toLowerCase());
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  // File-name-only families the game never declares are drawn with the default font, as on PC.
+  // The non-Latin glyph fallback family is ours, so it stays usable.
+  const undeclared = new Set<string>();
+  for (const e of entries) {
+    const low = e.family.toLowerCase();
+    if (e.stem && registeredFamilies.has(e.family) && !declaredFamilies.has(low) &&
+        e.family !== fullUnicodeFallbackFamily) {
+      undeclared.add(low);
+    }
+  }
+  if (undeclared.size > 0) {
+    (globalThis as any).__drUndeclaredFontFamilies = undeclared;
+    log(`[fonts] not declared by the game, default font like on PC: ${[...undeclared].join(', ')}`);
   }
 }
 
@@ -1833,7 +2153,7 @@ export function installMvCompat(
   if (Graphics) {
     // In WebGL2 mode, never skip frames: skipping a render skips eglSwapBuffers (VSync), causing
     // rAF to fire immediately and breaking 60Hz frame pacing (judder while scrolling).
-    Graphics._maxSkip = isWebGLMode ? 0 : 1;
+    Graphics._maxSkip = 0;
   }
 
   // 6a. Graphics.render: frame direct GPU screen clipping/viewport around PIXI render
@@ -1843,10 +2163,12 @@ export function installMvCompat(
       // Graphics.initialize() resets _maxSkip=3 after installMvCompat(). In WebGL2 mode, skipping a
       // render skips eglSwapBuffers (VSync), firing a 1ms ghost frame with 0 update ticks (fps~68,
       // ticks/f~0.86 -> scrolling judder in Ambrosia). Enforce _maxSkip=0 & _skipCount=0 on WebGL2!
-      if (isWebGLMode) {
-        this._maxSkip = 0;
-        this._skipCount = 0;
-      }
+      // Canvas mode too: MV skips drawing the next 1-3 frames after any render over 15 ms. The update
+      // loop already paces logic with a fixed timestep, and skipped draws only make the picture judder
+      // and break effects keyed to Graphics.frameCount (XPStyleBattle's target cursor blinks every
+      // 2 frames -> irregular flicker in Demons Roots).
+      this._maxSkip = 0;
+      this._skipCount = 0;
       const willRender = this._skipCount <= 0;
       const t0 = performance.now();
       if (willRender) {
@@ -1858,9 +2180,7 @@ export function installMvCompat(
       try {
         out = origRender.call(this, stage);
       } finally {
-        if (isWebGLMode) {
-          this._skipCount = 0;
-        }
+        this._skipCount = 0;
         if (willRender) {
           const rdt = performance.now() - t0;
           perfRenderSum += rdt;
@@ -2418,10 +2738,15 @@ export function installMvCompat(
     SceneMapBattleProto.__drFastBattleInit = true;
     if (typeof SceneMapBattleProto.encounterEffectSpeed === 'function') {
       const origEncSpeed = SceneMapBattleProto.encounterEffectSpeed;
-      SceneMapBattleProto.encounterEffectSpeed = function () {
-        const s = origEncSpeed.call(this);
-        return s > 18 ? 18 : s;
-      };
+      // Only shorten MV's stock flash+zoom encounter effect. Plugins that replace the effect
+      // (e.g. MPP_EncounterEffect's glass shatter in Demons Roots) time their animation and battle
+      // start sound to their own duration; capping it made the shards fly out ahead of the sound.
+      if (isStockEncounterEffectSpeed(origEncSpeed)) {
+        SceneMapBattleProto.encounterEffectSpeed = function () {
+          const s = origEncSpeed.call(this);
+          return s > 18 ? 18 : s;
+        };
+      }
     }
     if (typeof SceneMapBattleProto.launchBattle === 'function') {
       const origLaunchBattle = SceneMapBattleProto.launchBattle;
@@ -2533,6 +2858,11 @@ export function installMvCompat(
   if (SpriteProto && typeof SpriteProto._executeTint === 'function' && !SpriteProto.__drFastTint) {
     SpriteProto.__drFastTint = true;
     const origExecuteTint = SpriteProto._executeTint;
+    const stockTint = isStockExecuteTint(origExecuteTint);
+    const tintPending: Set<any> = runtime.__drTintPending || (runtime.__drTintPending = new Set());
+    // Everything except the tone/blend parts of the memo key: rect + bitmap revision.
+    const tintGeomKey = (k: string) => { const a = k.split('|'); return `${a[0]}|${a[3]}`; };
+    let tintDiagLogged = 0;
     SpriteProto._executeTint = function (x: number, y: number, w: number, h: number) {
       const context = this._context;
       const bmp = this._bitmap;
@@ -2540,13 +2870,58 @@ export function installMvCompat(
       if (!context || !src || w <= 0 || h <= 0) return;
       const tone = this._colorTone;
       const color = this._blendColor;
+      let prevKey = '';
+      let prevSrc: any = null;
+      let tintKey = '';
       if (Array.isArray(tone) && Array.isArray(color)) {
         const bmpRev = bmp?._canvas?.revision ?? (bmp?._dirty ? 1 : 0);
-        const tintKey = `${x},${y},${w},${h}|${tone[0]},${tone[1]},${tone[2]},${tone[3]}|${color[0]},${color[1]},${color[2]},${color[3]}|${bmpRev}`;
+        tintKey = `${x},${y},${w},${h}|${tone[0]},${tone[1]},${tone[2]},${tone[3]}|${color[0]},${color[1]},${color[2]},${color[3]}|${bmpRev}`;
         if (this._drTintSrc === src && this._drTintKey === tintKey) return;
+        // Rect/bitmap changes always tint at once (the tint canvas content would be wrong otherwise).
+        // Colour-only changes (tone fades, flashes) are re-tinted at most every TINT_MIN_INTERVAL_MS, and are never tinted inline: a sprite can get several colours in one frame
+        // (selection highlight + a flash from another plugin), and tinting the first one inline while
+        // holding back the next showed whichever happened to come first -> frame-to-frame flicker of
+        // selected enemies. They are applied right before drawing with the latest colour instead.
+        const pk: string = this._drTintKey || '';
+        if (!runtime.__drTintFlushing && pk && this._drTintSrc === src && tintGeomKey(pk) === tintGeomKey(tintKey)) {
+          tintPending.add(this);
+          return;
+        }
+        this._drTintAt = performance.now();
+        tintPending.delete(this);
+        prevKey = this._drTintKey || '';
+        prevSrc = this._drTintSrc;
         this._drTintSrc = src;
         this._drTintKey = tintKey;
       }
+      const t0 = tintDiagLogged < 12 ? performance.now() : 0;
+      if (stockTint) {
+        executeTintSkippingNoOps(this, context, bmp.canvas, x, y, w, h, Graphics, runtime.Utils);
+      } else {
+        origExecuteTint.call(this, x, y, w, h);
+      }
+      if (t0) {
+        const dt = performance.now() - t0;
+        // Repeated slow tints of the same sprite: say what changed since the last tint (rect, tone,
+        // blend colour, or the bitmap's pixels) so the caller re-tinting every frame can be found.
+        if (dt >= 4 && prevKey) {
+          const a = prevKey.split('|');
+          const b = tintKey.split('|');
+          const changed = prevSrc !== src ? 'bitmap-object'
+            : ['rect', 'tone', 'blend', 'bitmap-pixels'].filter((_, i) => a[i] !== b[i]).join('+') || 'none';
+          let owner = this.constructor?.name || 'Sprite';
+          try {
+            const pic = typeof this.picture === 'function' ? this.picture() : null;
+            if (pic) owner += `#${this._pictureId}(${pic._name || ''})`;
+            if (this._character) owner += `(${this._character._characterName || ''})`;
+            if (this._battler) owner += `(${this._battler.name?.() || ''})`;
+          } catch { /* ignore */ }
+          const url = String(bmp?._url || bmp?.url || (bmp?._video ? 'video' : '') || 'canvas').split('/').pop();
+          tintDiagLogged++;
+          log(`[tint] ${dt.toFixed(1)}ms ${owner} ${w}x${h} bitmap=${url} changed=${changed} tone=[${tone}] blend=[${color}]`);
+        }
+      }
+      return;
       return origExecuteTint.call(this, x, y, w, h);
     };
   }
@@ -3006,6 +3381,9 @@ export function installMvCompat(
 
   // 6f2. Window_Base dimmer gradient memoization (universal + BB_WindowSelector3 compatible)
   const WindowBaseProto = runtime.Window_Base?.prototype;
+  if (installBatchedTextRuns(runtime)) {
+    log('[compat] drawTextEx: plain character runs drawn in one call (non-message windows)');
+  }
   if (WindowBaseProto?.refreshDimmerBitmap && !WindowBaseProto.__drDimmerMemo) {
     WindowBaseProto.__drDimmerMemo = true;
     const origRefreshDimmer = WindowBaseProto.refreshDimmerBitmap;
@@ -3301,61 +3679,6 @@ export function installMvCompat(
     };
   }
 
-  // 6f3c. Quick Menu "Log On-Screen Objects": every visible display object covering at least ~1% of the
-  //       screen, with class, bounds, alpha, blend mode, image source and (for canvas bitmaps) the
-  //       pixel at the bitmap centre, so rendering glitches can be traced to the object that causes them.
-  runtime.__drDumpScene = () => {
-    const scene = SceneManager?._scene;
-    if (!scene) {
-      log('[dump] no active scene');
-      return;
-    }
-    const lines: string[] = [];
-    const MIN_AREA = 8000;
-    const MAX_LINES = 150;
-    const describeBitmap = (bmp: any): string => {
-      if (!bmp) return '';
-      const url = String(bmp._url || bmp.url || bmp._image?.src || '');
-      const name = url ? url.split('/').pop() : `canvas${bmp.width}x${bmp.height}`;
-      let px = '';
-      try {
-        const ctx = bmp._context;
-        if (!url && ctx && bmp.width > 0 && bmp.height > 0) {
-          const d = ctx.getImageData(bmp.width >> 1, bmp.height >> 1, 1, 1).data;
-          px = ` mid=${d[0]},${d[1]},${d[2]},${d[3]}`;
-        }
-      } catch { /* ignore */ }
-      const premul = bmp.baseTexture?.premultipliedAlpha;
-      return ` img=${name}${px}${premul === false ? ' premul=false' : ''}`;
-    };
-    const walk = (obj: any, depth: number) => {
-      if (!obj || lines.length >= MAX_LINES || !obj.visible || obj.worldAlpha <= 0) return;
-      let b: any = null;
-      try { b = obj.getBounds?.(); } catch { /* ignore */ }
-      const area = b ? Math.max(0, b.width) * Math.max(0, b.height) : 0;
-      if (area >= MIN_AREA && obj.renderable !== false) {
-        const cls = obj.constructor?.name || 'Object';
-        let extra = '';
-        if (typeof obj.backOpacity === 'number') {
-          const skin = obj._windowskin || obj.windowskin;
-          const skinName = String(skin?._url || '').split('/').pop();
-          extra += ` win[skin=${skinName} op=${obj.opacity} back=${obj.backOpacity} contents=${obj.contentsOpacity} open=${obj.openness}]`;
-        }
-        if (obj.bitmap) extra += describeBitmap(obj.bitmap);
-        if (obj.filters?.length) extra += ` filters=${obj.filters.map((f: any) => f?.constructor?.name).join('+')}`;
-        if (obj.blendMode) extra += ` blend=${obj.blendMode}`;
-        if (obj.tint !== undefined && obj.tint !== 0xffffff) extra += ` tint=${Number(obj.tint).toString(16)}`;
-        lines.push(
-          `${' '.repeat(Math.min(depth, 12))}${cls} [${Math.round(b.x)},${Math.round(b.y)} ${Math.round(b.width)}x${Math.round(b.height)}] ` +
-          `a=${Number(obj.alpha).toFixed(2)} wa=${Number(obj.worldAlpha).toFixed(2)}${extra}`,
-        );
-      }
-      const kids = obj.children;
-      if (Array.isArray(kids)) for (const k of kids) walk(k, depth + 1);
-    };
-    walk(scene, 0);
-    log(`[dump] scene=${scene.constructor?.name} (${lines.length} large visible objects)\n${lines.join('\n')}`);
-  };
 
   // 6f4. No-op setValue guard + dependency-indexed selective Game_Map.refresh()
   //      Eliminates massive per-frame 150+ event refresh storms when parallel events write
@@ -3456,7 +3779,11 @@ export function installMvCompat(
       };
     }
 
-    // Build per-map dependency index (switchId -> events[], variableId -> events[])
+    // Build per-map dependency index (switchId -> events[], variableId -> events[]).
+    // Kept in a WeakMap, never on $gameMap itself: $gameMap is saved with JsonEx, which would write the
+    // Maps into the save file as plain `{}` objects and break the index after loading that save.
+    type MapDeps = { mapId: number; count: number; bySwitch: Map<number, any[]>; byVar: Map<number, any[]>; byEventId: Map<number, any> };
+    const mapDepsOf = new WeakMap<object, MapDeps>();
     const buildMapDeps = (gm: any) => {
       const bySwitch = new Map<number, any[]>();
       const byVar = new Map<number, any[]>();
@@ -3489,11 +3816,14 @@ export function installMvCompat(
           list.push(ev);
         }
       }
-      gm._drDepMapId = gm._mapId;
-      gm._drDepCount = events.length;
-      gm._drDepBySwitch = bySwitch;
-      gm._drDepByVar = byVar;
-      gm._drDepByEventId = byEventId;
+      mapDepsOf.set(gm, { mapId: gm._mapId, count: events.length, bySwitch, byVar, byEventId });
+    };
+    // Saves written by v0.3.3 carry the old on-object index (broken after JSON): drop it.
+    const dropSavedDeps = (gm: any) => {
+      if (Object.prototype.hasOwnProperty.call(gm, '_drDepMapId')) {
+        delete gm._drDepMapId; delete gm._drDepCount; delete gm._drDepBySwitch;
+        delete gm._drDepByVar; delete gm._drDepByEventId;
+      }
     };
 
     if (typeof GameMapRefreshProto.setupEvents === 'function') {
@@ -3501,14 +3831,17 @@ export function installMvCompat(
       GameMapRefreshProto.setupEvents = function () {
         dirtyAll = true;
         const res = origSetupEvents.apply(this, arguments);
-        this._drDepMapId = -1;
+        mapDepsOf.delete(this);
+        dropSavedDeps(this);
         return res;
       };
     }
 
     const origRefresh = GameMapRefreshProto.refresh;
     GameMapRefreshProto.refresh = function () {
-      if (!isStockMeetsConditions || dirtyAll || this._drDepMapId !== this._mapId || this._drDepCount !== (this.events?.()?.length ?? 0)) {
+      dropSavedDeps(this);
+      const deps = mapDepsOf.get(this);
+      if (!isStockMeetsConditions || dirtyAll || !deps || deps.mapId !== this._mapId || deps.count !== (this.events?.()?.length ?? 0)) {
         dirtyAll = false;
         dirtyVars.clear();
         dirtySwitches.clear();
@@ -3519,20 +3852,18 @@ export function installMvCompat(
 
       // Selective refresh: only re-evaluate events that actually depend on changed vars/switches!
       const toRefresh = new Set<any>();
-      const bySwitch: Map<number, any[]> = this._drDepBySwitch;
-      const byVar: Map<number, any[]> = this._drDepByVar;
-      const byEventId: Map<number, any> = this._drDepByEventId;
+      const { bySwitch, byVar, byEventId } = deps;
 
       for (const swId of dirtySwitches) {
-        const list = bySwitch?.get(swId);
+        const list = bySwitch.get(swId);
         if (list) for (let i = 0; i < list.length; i++) toRefresh.add(list[i]);
       }
       for (const vId of dirtyVars) {
-        const list = byVar?.get(vId);
+        const list = byVar.get(vId);
         if (list) for (let i = 0; i < list.length; i++) toRefresh.add(list[i]);
       }
       for (const evId of dirtySelfEvents) {
-        const ev = byEventId?.get(evId);
+        const ev = byEventId.get(evId);
         if (ev) toRefresh.add(ev);
       }
 
@@ -4260,7 +4591,7 @@ export function installMvCompat(
     const fc = Graphics?.frameCount || 0;
     if (
       !gm._drSpatialDirty &&
-      gm._drSpatialMap &&
+      gm._drSpatialMap instanceof Map &&
       gm._drSpatialFrame === fc &&
       gm._drSpatialMapId === gm._mapId &&
       gm._drSpatialLen === evs.length
@@ -4268,7 +4599,7 @@ export function installMvCompat(
       return gm._drSpatialMap;
     }
     let map: Map<number, any[]> = gm._drSpatialMap;
-    if (!map) {
+    if (!(map instanceof Map)) {
       map = new Map<number, any[]>();
       gm._drSpatialMap = map;
     } else {
@@ -5812,6 +6143,28 @@ export function installMvCompat(
   let tmSortMs = 0;
   let hitchFrames = 0;
   let hitchMax = 0;
+  // Per-stall details ([mv-hitch]), same idea as MZ's [mz-hitch]: first 6 stalls per 10 s window, 200 total.
+  let hitchDetailsLogged = 0;
+  let hitchDetailsThisWindow = 0;
+  let hitchPrevHeapMiB = -1;
+  let deepFramesLeft = 0;
+  // Heap + memory outside the JS heap: canvases/images are native allocations V8 does not count, so dead
+  // Bitmaps can pile up until a full GC. Growing ext/native between [perf] lines shows that build-up.
+  const memSuffix = (): string => {
+    try {
+      const m: any = (getSwitch() as any)?.memoryUsage?.();
+      if (!m) return '';
+      const mib = (v: any) => (typeof v === 'number' ? (v / (1024 * 1024)).toFixed(0) : '?');
+      return ` mem=heap ${mib(m.usedHeapSize)}MiB ext ${mib(m.externalMemory)}MiB native ${mib(m.nativeHeapUsed)}MiB`;
+    } catch { return ''; }
+  };
+  const heapUsedMiB = (): number => {
+    try {
+      const m: any = (getSwitch() as any)?.memoryUsage?.();
+      const v = m?.usedHeapSize ?? m?.used;
+      return typeof v === 'number' ? v / (1024 * 1024) : -1;
+    } catch { return -1; }
+  };
   const timeProto = (proto: any, key: string, add: (dt: number) => void) => {
     const orig = proto?.[key];
     if (typeof orig !== 'function' || orig.__drSsTime) return;
@@ -6057,6 +6410,7 @@ export function installMvCompat(
   }
 
   function installFastJsonEx(): void {
+    const LOADER_KEY_RE = /^__?dr[A-Z]/;
     const J = runtime.JsonEx;
     if (!J || J.__drFast || typeof J._encode !== 'function' || typeof J._decode !== 'function') return;
     const encSrc = String(J._encode);
@@ -6082,6 +6436,10 @@ export function installMvCompat(
     const toStr = Object.prototype.toString;
     const META = /^@./;
     const FALLBACK = {};
+    // Loader-only runtime caches (`_drSpatialMap`, `_drStateRev`, ...) live on saved objects such as
+    // $gameMap and its events. They must never reach a save file: a Map comes back as a plain `{}`.
+    const isLoaderKey = (key: string): boolean =>
+      key.charCodeAt(0) === 95 && LOADER_KEY_RE.test(key);
     const origStringify = J.stringify;
     const origParse = J.parse;
 
@@ -6101,6 +6459,7 @@ export function installMvCompat(
           const out: any = isArr ? new Array(value.length) : {};
           for (const key in value) {
             if (!hasOwn.call(value, key)) continue;
+            if (!isArr && isLoaderKey(key)) continue;
             const v = value[key];
             if (META.test(key)) { out[key] = v; continue; }
             if (v && typeof v === 'object') {
@@ -6149,7 +6508,7 @@ export function installMvCompat(
           }
           const fresh = Object.create(proto);
           for (const key in value) {
-            if (!hasOwn.call(value, key) || key === '@' || key === '@c') continue;
+            if (!hasOwn.call(value, key) || key === '@' || key === '@c' || isLoaderKey(key)) continue;
             if (key in fresh) {
               Object.defineProperty(fresh, key, { value: value[key], writable: true, enumerable: true, configurable: true });
             } else {
@@ -6196,7 +6555,7 @@ export function installMvCompat(
         }
         const fresh = Object.create(prototype);
         for (const key in value) {
-          if (!hasOwn.call(value, key) || key === '@' || key === '@c') continue;
+          if (!hasOwn.call(value, key) || key === '@' || key === '@c' || isLoaderKey(key)) continue;
           if (key in fresh) {
             Object.defineProperty(fresh, key, { value: value[key], writable: true, enumerable: true, configurable: true });
           } else {
@@ -6229,9 +6588,34 @@ export function installMvCompat(
     t0: 0,
     frames: 0,
     items: new Map<string, { ms: number; n: number }>(),
+    // Per-frame mode (outside transitions): wrapped functions are timed into frameItems so a stalled
+    // frame can name its slowest calls in the [mv-hitch] line.
+    frame: false,
+    frameItems: new Map<string, { ms: number; n: number }>(),
+    // Deep mode (a few frames right after a stall, since stalls come in runs): every class's update()
+    // is timed with SELF time (children subtracted), to find per-frame costs no other wrapper names.
+    deep: false,
+    deepItems: new Map<string, { ms: number; n: number }>(),
+    deepStack: [] as number[],
+    deepTop(limit = 8): string {
+      return [...this.deepItems.entries()]
+        .filter(([, v]) => v.ms >= 2)
+        .sort((a, b) => b[1].ms - a[1].ms)
+        .slice(0, limit)
+        .map(([k, v]) => `${k}=${v.ms.toFixed(1)}ms${v.n > 1 ? `x${v.n}` : ''}`)
+        .join(' ');
+    },
+    frameTop(limit = 5): string {
+      return [...this.frameItems.entries()]
+        .filter(([, v]) => v.ms >= 5)
+        .sort((a, b) => b[1].ms - a[1].ms)
+        .slice(0, limit)
+        .map(([k, v]) => `${k}=${v.ms.toFixed(0)}ms${v.n > 1 ? `x${v.n}` : ''}`)
+        .join(' ');
+    },
     logged: 0,
     begin(label: string) {
-      if (this.logged >= 8) return;
+      if (this.logged >= 16) return;
       this.active = true;
       this.label = label;
       this.t0 = performance.now();
@@ -6261,14 +6645,15 @@ export function installMvCompat(
       try { orig = obj[key]; } catch { return; }
       if (typeof orig !== 'function' || orig.__drTp) return;
       const w = function (this: any) {
-        if (!transitionProf.active) return orig.apply(this, arguments);
+        if (!transitionProf.active && !transitionProf.frame) return orig.apply(this, arguments);
         const s = performance.now();
         try {
           return orig.apply(this, arguments);
         } finally {
           const dt = performance.now() - s;
-          let it = transitionProf.items.get(label);
-          if (!it) transitionProf.items.set(label, (it = { ms: 0, n: 0 }));
+          const bucket = transitionProf.active ? transitionProf.items : transitionProf.frameItems;
+          let it = bucket.get(label);
+          if (!it) bucket.set(label, (it = { ms: 0, n: 0 }));
           it.ms += dt;
           it.n++;
         }
@@ -6276,6 +6661,59 @@ export function installMvCompat(
       (w as any).__drTp = true;
       try { obj[key] = w; } catch { /* ignore */ }
     };
+    const wrapDeep = (obj: any, key: string, label: string) => {
+      let orig: any;
+      try { orig = obj[key]; } catch { return; }
+      if (typeof orig !== 'function' || orig.__drTpDeep) return;
+      const w = function (this: any) {
+        if (!transitionProf.deep) return orig.apply(this, arguments);
+        const st = transitionProf.deepStack;
+        st.push(0);
+        const s0 = performance.now();
+        try {
+          return orig.apply(this, arguments);
+        } finally {
+          const dt = performance.now() - s0;
+          const child = st.pop() || 0;
+          if (st.length) st[st.length - 1] += dt;
+          let it = transitionProf.deepItems.get(label);
+          if (!it) transitionProf.deepItems.set(label, (it = { ms: 0, n: 0 }));
+          it.ms += Math.max(0, dt - child);
+          it.n++;
+        }
+      };
+      // Keep marker properties other patches set on the original function.
+      try { for (const pk of Object.keys(orig)) (w as any)[pk] = (orig as any)[pk]; } catch { /* ignore */ }
+      (w as any).__drTpDeep = true;
+      try { obj[key] = w; } catch { /* ignore */ }
+    };
+    for (const name of Object.getOwnPropertyNames(runtime)) {
+      if (/^(PIXI|Graphics$|SceneManager$|WebAudio$|Html5Audio$)/.test(name) || !/^[A-Z]/.test(name)) continue;
+      let C: any;
+      try { C = runtime[name]; } catch { continue; }
+      if (typeof C !== 'function' || !C.prototype) continue;
+      if (Object.prototype.hasOwnProperty.call(C.prototype, 'update')) wrapDeep(C.prototype, 'update', `${name}.update`);
+    }
+    // Helper methods of the sprite classes that dominate stalls (picture/animation/battler updates,
+    // canvas tinting), so 'self:' can name the exact sub-step.
+    for (const name of ['Sprite', 'Sprite_Base', 'Sprite_Picture', 'Sprite_Animation', 'Sprite_Battler',
+      'Sprite_Enemy', 'Sprite_Actor', 'Sprite_Character', 'Bitmap']) {
+      const P = runtime[name]?.prototype;
+      if (!P) continue;
+      let keys: string[] = [];
+      try { keys = Object.getOwnPropertyNames(P); } catch { /* ignore */ }
+      for (const k of keys) {
+        if (k === 'constructor' || k === 'initialize' || k === 'update') continue;
+        const d = Object.getOwnPropertyDescriptor(P, k);
+        if (d && typeof d.value === 'function' && d.writable) wrapDeep(P, k, `${name}.${k}`);
+      }
+    }
+    const BMd = runtime.BattleManager;
+    if (BMd) {
+      for (const k of Object.getOwnPropertyNames(BMd)) {
+        if (/^update/.test(k) && typeof BMd[k] === 'function') wrapDeep(BMd, k, `BattleManager.${k}`);
+      }
+    }
     const ownFns = (proto: any): string[] => {
       try {
         return Object.getOwnPropertyNames(proto).filter((k) => {
@@ -6323,7 +6761,51 @@ export function installMvCompat(
       for (const k of ['loadBitmap', 'loadNormalBitmap', 'reserveBitmap']) wrap(IM, k, `ImageManager.${k}`);
     }
     if (runtime.DataManager) wrap(runtime.DataManager, 'loadMapData', 'DataManager.loadMapData');
-    if (SceneManager) wrap(SceneManager, 'snapForBackground', 'SceneManager.snapForBackground');
+    // Battle start: BattleManager steps and constructors of non-RPG-Maker classes (battle HUD plugins
+    // such as XPStyleBattleMV build their own display classes), measured only while profiling.
+    const BM = runtime.BattleManager;
+    if (BM) {
+      for (const k of Object.getOwnPropertyNames(BM)) {
+        if (/^(setup|start|make|refresh|init|display|playBattle)/.test(k)) wrap(BM, k, `BattleManager.${k}`);
+      }
+    }
+    for (const name of Object.getOwnPropertyNames(runtime)) {
+      if (/^(Scene_|Window_|Spriteset_|Bitmap$|Sprite$|Game_|PIXI)/.test(name)) continue;
+      let C: any;
+      try { C = runtime[name]; } catch { continue; }
+      if (typeof C !== 'function' || !C.prototype || !/^[A-Z]/.test(name)) continue;
+      if (Object.prototype.hasOwnProperty.call(C.prototype, 'initialize')) wrap(C.prototype, 'initialize', `${name}.initialize`);
+    }
+    if (SceneManager) {
+      wrap(SceneManager, 'snapForBackground', 'SceneManager.snapForBackground');
+      wrap(SceneManager, 'snap', 'SceneManager.snap');
+    }
+    if (runtime.Bitmap) wrap(runtime.Bitmap, 'snap', 'Bitmap.snap');
+    const AM = runtime.AudioManager;
+    if (AM) for (const k of ['playSe', 'playMe', 'playBgm', 'playBgs', 'createBuffer']) wrap(AM, k, `AudioManager.${k}`);
+    const SM = runtime.SoundManager;
+    if (SM) for (const k of Object.getOwnPropertyNames(SM)) if (/^play/.test(k)) wrap(SM, k, `SoundManager.${k}`);
+    const DMgr = runtime.DataManager;
+    if (DMgr) for (const k of ['saveGame', 'saveGameForRetry', 'makeSaveContents', 'loadGame']) wrap(DMgr, k, `DataManager.${k}`);
+    if (runtime.JsonEx) for (const k of ['stringify', 'parse']) wrap(runtime.JsonEx, k, `JsonEx.${k}`);
+    if (runtime.LZString) for (const k of ['compressToBase64', 'decompressFromBase64']) wrap(runtime.LZString, k, `LZString.${k}`);
+    for (const name of ['Sprite_Animation', 'Sprite_Damage', 'Sprite_Battler', 'Sprite_Actor', 'Sprite_Enemy', 'Game_Interpreter']) {
+      const P = runtime[name]?.prototype;
+      if (!P) continue;
+      for (const k of ['setup', 'createSprites', 'setupDamagePopup', 'setupEffect', 'startAnimation', 'command355', 'command356']) {
+        if (Object.prototype.hasOwnProperty.call(P, k)) wrap(P, k, `${name}.${k}`);
+      }
+    }
+    const BMx = runtime.BattleManager;
+    if (BMx) {
+      for (const k of Object.getOwnPropertyNames(BMx)) {
+        if (/^(process|invokeAction|invokeNormalAction|endAction|startAction|updateAction|checkBattleEnd|gainRewards)/.test(k)) {
+          wrap(BMx, k, `BattleManager.${k}`);
+        }
+      }
+    }
+    const GAction = runtime.Game_Action?.prototype;
+    if (GAction) for (const k of ['apply', 'evalDamageFormula', 'executeDamage']) wrap(GAction, k, `Game_Action.${k}`);
     if (typeof SceneManager?.renderScene === 'function') {
       const origRender = SceneManager.renderScene;
       SceneManager.renderScene = function () {
@@ -6331,6 +6813,41 @@ export function installMvCompat(
         return origRender.apply(this, arguments);
       };
     }
+  }
+
+  // Profiles Scene_Battle from create() through its first update after start() as '[prof] battle start'.
+  function installBattleStartProfiler(): void {
+    const BP = runtime.Scene_Battle?.prototype;
+    if (!BP || BP.__drBattleProf || typeof BP.create !== 'function' || typeof BP.update !== 'function') return;
+    BP.__drBattleProf = true;
+    const origCreate = BP.create;
+    const origStart = BP.start;
+    const origUpdate = BP.update;
+    let started = false;
+    BP.create = function (this: any) {
+      if (!transitionProf.active) transitionProf.begin('battle start');
+      started = false;
+      return origCreate.apply(this, arguments);
+    };
+    if (typeof origStart === 'function') {
+      BP.start = function (this: any) {
+        try {
+          return origStart.apply(this, arguments);
+        } finally {
+          started = true;
+        }
+      };
+    }
+    BP.update = function (this: any) {
+      try {
+        return origUpdate.apply(this, arguments);
+      } finally {
+        if (started && transitionProf.active && transitionProf.label === 'battle start') {
+          started = false;
+          transitionProf.end(`troop=${runtime.$gameTroop?._troopId ?? '?'}`);
+        }
+      }
+    };
   }
 
   function installFastMenuRoundTrip(): void {
@@ -6623,6 +7140,42 @@ export function installMvCompat(
   }
 
   let lastAutoGcMs = 0;
+  // Canvases/images are memory V8 does not see, so dead Bitmaps pile up until a full GC; drawing gets
+  // slower as they do (Demons Roots battles: ext 54 -> 138 MiB, 60 -> 30 fps, back to 60 after gc()).
+  const externalMiB = (): number => {
+    try {
+      const v = (getSwitch() as any)?.memoryUsage?.()?.externalMemory;
+      return typeof v === 'number' ? v / (1024 * 1024) : -1;
+    } catch { return -1; }
+  };
+  let extAfterGcMiB = -1;
+  let extCheckFrames = 0;
+  const EXT_GROWTH_GC_MIB = 48;
+  // Moments where a ~150 ms pause is not noticed: waiting for a battle command, or on the map with the
+  // player standing still and no event running (or a message waiting for the button).
+  const isQuietMoment = (scene: any): boolean => {
+    try {
+      if (!scene || SceneManager.isSceneChanging?.()) return false;
+      const name = scene.constructor?.name || '';
+      if (runtime.Scene_Battle && scene instanceof runtime.Scene_Battle) {
+        const BM = runtime.BattleManager;
+        if (!BM || BM._phase !== 'input') return false;
+        if (scene._spriteset?.isBusy?.() || scene._logWindow?.isBusy?.()) return false;
+        // Any time while the player chooses commands. (Limiting it to the first 0.7 s after the command
+        // windows open made it miss most turns: finished skill videos then kept their decoders and the
+        // battle sank to 22 fps before a cleanup finally ran.)
+        return true;
+      }
+      if (runtime.Scene_Map && scene instanceof runtime.Scene_Map && name !== 'Scene_Battle') {
+        const pl = runtime.$gamePlayer;
+        if (!pl || pl.isMoving?.()) return false;
+        const msgWin = scene._messageWindow;
+        if (runtime.$gameMap?.isEventRunning?.() && !(msgWin && msgWin.pause)) return false;
+        return true;
+      }
+    } catch { /* ignore */ }
+    return false;
+  };
   const runAutoGc = (reason: string, mgr?: any) => {
     if (typeof runtime.gc !== 'function') return;
     try {
@@ -6630,6 +7183,8 @@ export function installMvCompat(
       runtime.gc();
       const t1 = performance.now();
       lastAutoGcMs = t1;
+      extAfterGcMiB = externalMiB();
+      runtime.__drVideoGcWanted = false;
       if (mgr) {
         const nowMs = typeof mgr._getTimeInMsWithoutMobileSafari === 'function'
           ? mgr._getTimeInMsWithoutMobileSafari()
@@ -6669,7 +7224,17 @@ export function installMvCompat(
   //     detached Spriteset_Map alive across the menu trip and re-attach them instead.
   //     Opt out per game with `"fastMenu": false` in mv-loader.json.
   installFastMenuRoundTrip();
+  // Before the profiler: it wraps DataManager/LZString functions, and the RetryBattle check reads the
+  // plugin's function source.
+  if (installFastRetrySnapshot(runtime)) {
+    log('[compat] RetryBattle: battle-start retry snapshot kept uncompressed (skips ~1 s LZString pass)');
+  }
+  const skinVar = installGameoverSkinVariableGuard(runtime);
+  if (skinVar) {
+    log(`[compat] gameoverRevive: game-over counter shares window-skin variable #${skinVar}; counter ignored`);
+  }
   installTransitionProfiler();
+  installBattleStartProfiler();
 
   // Only run stop-the-world V8 mark-compact GC during non-menu scene transitions (while faded out),
   // NEVER mid-gameplay on Scene_Map (where large old-gen heaps like OMORI's YAML tree stall 180-300ms!).
@@ -6685,7 +7250,10 @@ export function installMvCompat(
         const nextName = this._scene?.constructor?.name || '?';
         const isMenuTransition =
           MENU_SCENES.has(prevName) || MENU_SCENES.has(nextName) || isMenuLikeScene(prevScene) || isMenuLikeScene(this._scene);
-        if (!isMenuTransition && now - lastAutoGcMs >= 45000) {
+        // Only while the screen is black (or nothing was animating yet): a battle-start effect such as
+        // MPP_EncounterEffect keeps shards on screen across Scene_Map -> Scene_Battle with no fade-out,
+        // so a 100+ ms collection there was a visible freeze that also put the animation behind its sound.
+        if (!isMenuTransition && now - lastAutoGcMs >= 45000 && isSceneHiddenForGc(prevScene, runtime)) {
           runAutoGc(`${prevName}->${nextName}`, this);
         }
       }
@@ -6746,6 +7314,15 @@ export function installMvCompat(
         this._accumulator = dt;
       }
 
+      transitionProf.frame = hitchDetailsLogged < 200;
+      if (transitionProf.frame) transitionProf.frameItems.clear();
+      const deepThisFrame = transitionProf.frame && deepFramesLeft > 0;
+      transitionProf.deep = deepThisFrame;
+      if (deepThisFrame) {
+        transitionProf.deepItems.clear();
+        transitionProf.deepStack.length = 0;
+        deepFramesLeft--;
+      }
       const u0 = performance.now();
       while (this._accumulator >= dt) {
         this._accumulator -= dt;
@@ -6774,15 +7351,64 @@ export function installMvCompat(
       perfUpdateSum += udt;
       hudUpdSum += udt;
 
+      const hitchGl = hitchDetailsLogged < 200 && isWebGLMode ? host?.getWebGLContext?.() : null;
+      const tc0 = hitchGl?.__drTexCounters?.();
+      if (tc0) hitchGl.__drResetTexMax?.();
+      flushPendingTints(runtime, performance.now());
+      const r0 = performance.now();
       this.renderScene();
+      const rdt = performance.now() - r0;
+      transitionProf.deep = false;
       perfFrames++;
       hudFrames++;
       const now = performance.now();
-      const frameDelta = Math.max(0, Math.min(250, now - hudPrevFrameMs));
+      const rawFrameDelta = Math.max(0, now - hudPrevFrameMs);
+      const frameDelta = Math.min(250, rawFrameDelta);
       hudPrevFrameMs = now;
       if (frameDelta > 33.4) {
         hitchFrames++;
         if (frameDelta > hitchMax) hitchMax = frameDelta;
+      }
+      if (++extCheckFrames >= 60) {
+        extCheckFrames = 0;
+        const ext = externalMiB();
+        if (ext >= 0) {
+          if (extAfterGcMiB < 0) extAfterGcMiB = ext;
+          const videoGc = Boolean(runtime.__drVideoGcWanted);
+          const grown = ext - extAfterGcMiB;
+          if ((grown >= EXT_GROWTH_GC_MIB || videoGc) && now - lastAutoGcMs >= 20000 && isQuietMoment(this._scene)) {
+            runtime.__drVideoGcWanted = false;
+            const why = videoGc ? 'finished video' : `external memory +${grown.toFixed(0)}MiB`;
+            runAutoGc(`${why}, quiet moment in ${this._scene?.constructor?.name || '?'}`, this);
+            log(`[gc] external memory ${ext.toFixed(0)} -> ${externalMiB().toFixed(0)}MiB`);
+          }
+        }
+      }
+      if (hitchDetailsLogged < 200) {
+        // Sampled once per frame: the heap delta covers the whole frame interval, including any
+        // garbage collection that ran between frames. A drop of more than 1 MiB is marked (GC).
+        const heapNow = heapUsedMiB();
+        if (rawFrameDelta > 40 && hitchDetailsThisWindow < 6 && perfFrames > 1) {
+          hitchDetailsLogged++;
+          hitchDetailsThisWindow++;
+          const tc1 = hitchGl?.__drTexCounters?.();
+          const texInfo = tc0 && tc1
+            ? ` texUploads=${tc1[0] - tc0[0]} (${(tc1[1] - tc0[1]).toFixed(1)}ms, largest ${tc1[2].toFixed(1)}ms ${Math.round(Math.sqrt(tc1[3]))}^2px)`
+            : '';
+          const heapInfo = hitchPrevHeapMiB >= 0 && heapNow >= 0
+            ? ` heap=${hitchPrevHeapMiB.toFixed(1)}->${heapNow.toFixed(1)}MiB${heapNow < hitchPrevHeapMiB - 1 ? ' (GC)' : ''}`
+            : '';
+          const other = Math.max(0, rawFrameDelta - udt - rdt);
+          const top = transitionProf.frameTop();
+          const self = deepThisFrame ? transitionProf.deepTop() : '';
+          log(
+            `[mv-hitch] ${rawFrameDelta.toFixed(0)}ms: update=${udt.toFixed(1)}ms render=${rdt.toFixed(1)}ms other=${other.toFixed(1)}ms` +
+            `${texInfo}${heapInfo} scene=${this._scene?.constructor?.name || 'none'}${top ? ` | ${top}` : ''}` +
+            `${self ? ` | self: ${self}` : ''}`,
+          );
+        }
+        if (rawFrameDelta > 40 && perfFrames > 1) deepFramesLeft = 3;
+        hitchPrevHeapMiB = heapNow;
       }
       if (runtime.__drHudMode === 'pro') {
         hudFrameHist[hudFrameHistHead] = frameDelta;
@@ -6877,7 +7503,7 @@ export function installMvCompat(
           log(
             `[perf] fps=${fps.toFixed(1)} frame=${avgFrame.toFixed(1)}ms ` +
             `(update=${avgUpd.toFixed(1)}ms render=${avgRen.toFixed(1)}ms) ` +
-            `scene=${sceneName} directGPU=${host.isDirectGpu()}${glSuffix}${l2dSuffix}`,
+            `scene=${sceneName} directGPU=${host.isDirectGpu()}${glSuffix}${l2dSuffix}${memSuffix()}`,
           );
           if (mapTicks > 0 && (fps < 55 || firstMapSample || runtime.__drHudMode === 'pro')) {
             const mt = mapTicks;
@@ -6926,6 +7552,7 @@ export function installMvCompat(
         tmSortMs = 0;
         hitchFrames = 0;
         hitchMax = 0;
+        hitchDetailsThisWindow = 0;
         ssTmXformFrames = 0;
         mapSpritesetTicks = 0;
         mapWindowMs = 0;

@@ -4,7 +4,7 @@
 
 <h1 align="center">SW2RPGMGL</h1>
 <p align="center">
-  <strong>Switch 2 RPG Maker Game Launcher &bull; v0.3.2</strong><br />
+  <strong>Switch 2 RPG Maker Game Launcher &bull; v0.3.3</strong><br />
   Native Nintendo Switch 2 launcher &amp; runtime suite for <strong>RPG Maker MV</strong>, <strong>MZ</strong>, <strong>VX Ace / VX / XP</strong>, and <strong>WOLF RPG Editor</strong> on <strong>kaiHEN</strong> (<code>libounce</code> + <code>OunceVK</code>).
 </p>
 
@@ -28,17 +28,13 @@
 
 > **Notes:**
 > - `mkxp-z-switch2.nro` is an **experimental Switch 2 port** based on the Switch 1 version by **GQster** ([GQster/mkxp-zSwitchPort](https://github.com/GQster/mkxp-zSwitchPort)) and upstream [mkxp-z](https://github.com/mkxp-z/mkxp-z).
-> - `wolf-engine-switch2.nro` is **experimental**.
 > - Original PC game folders are **never modified in place**. PC saves (`.rpgsave`, `.rmmzsave`, `Save*.rvdata2`, WOLF `Save/*.sav`) can be copied back and forth freely.
 
 ---
 
-## Quick Start (SD Card Setup)
+## SD Card Setup
 
-1. Copy `dist/sd-ready/switch/SW2RPGMGL/` to `sdmc:/switch/SW2RPGMGL/` on your Switch 2 SD card.
-2. Drop your PC game folders (MV, MZ, VX Ace / VX / XP, or WOLF RPG Editor) inside `sdmc:/switch/SW2RPGMGL/games/`.
-3. *(Optional, for VX Ace games)* Copy the RPG Maker VX Ace RTP (`Audio/`, `Fonts/`, `Graphics/`) into `sdmc:/switch/SW2RPGMGL/RPGVXAce/`.
-4. Open **SW2RPGMGL** from **hbmenu** and pick a game.
+Step-by-step setup for players: **[docs/SETUP-SWITCH2.md](docs/SETUP-SWITCH2.md)**.
 
 ### SD Card Folder Structure
 
@@ -79,10 +75,18 @@ sdmc:/
             │   ├── Game.rgss3a           # Or unpacked Data/, Graphics/, Audio/
             │   └── Save*.rvdata2         # PC-compatible VX Ace saves
             └── <wolf-game>/              # WOLF RPG Editor
-                ├── Game.exe              # Not used, harmless to keep
+                ├── Game.exe              # Not run; only its icon is read for the game list
                 ├── Data.wolf             # Or Data/*.wolf, or an unpacked Data/ folder
                 └── Save/                 # PC-compatible SaveData*.sav (auto-created)
 ```
+
+### Game icons
+The game list shows, in this order:
+1. **MV / MZ:** `www/icon/icon.png` (or any image in `icon/`); **VX Ace / VX / XP / WOLF:** `icon.png`, `cover.png`, `icon.jpg` or `cover.jpg` in the game folder.
+2. Otherwise the icon embedded in the game's **`Game.exe`** (or another `.exe` in the game folder). Unchanged engine default icons (RPG Maker MV/MZ castle, VX Ace dragon, NW.js compass, WOLF wolf) are skipped.
+3. Otherwise a letter monogram.
+
+To use your own icon, put an `icon.png` in the game folder (or `www/icon/icon.png` for MV/MZ). Press **X** in the game list to rescan after adding files.
 
 ---
 
@@ -98,6 +102,8 @@ sdmc:/
 ---
 
 ## Controls
+
+> **Quick Menu:** in every engine, **hold − (Minus) for about 0.7 s** to open the SW2RPGMGL Quick Menu (a small bar fills while you hold). A short tap of − goes to the game instead, where the game uses that button. Inside the menu, − or B closes it.
 
 ### Game Select Screen (`SW2RPGMGL.nro`)
 | Input | Action |
@@ -120,7 +126,8 @@ sdmc:/
 | **L / R** | Page Up / Page Down (`pageup` / `pagedown`) |
 | **ZL / ZR** | Plugin hotkeys (`tab` / `control`) |
 | **L3 / R3** | Extra plugin hotkeys |
-| **- (Minus)** | Open **SW2RPGMGL Quick Menu** (Display Mode, Texture Filter, Off / Basic / Pro Performance HUD, Log On-Screen Objects, Skip Video, Manual GC, Return to Game Select, Exit to hbmenu) |
+| **- (Minus), hold** | Open **SW2RPGMGL Quick Menu** (Display Mode, Texture Filter, Off / Basic / Pro Performance HUD, Manual GC, Return to Game Select, Exit to hbmenu) |
+| **- (Minus), tap** | Gamepad button 8 for games/plugins that bind it (e.g. NEO_InputConfig); that action is also on ZL when ZL is unbound |
 | **Touchscreen** | Tap & drag mapped to the active game resolution |
 
 ### In-Game — RPG Maker VX Ace / VX / XP
@@ -132,7 +139,11 @@ sdmc:/
 | **X** | Menu / Action (`X`) |
 | **Y** | Dash / Shift (`A`) |
 | **L / R** | Page Up / Page Down (`L` / `R`) |
-| **- (Minus)** | Open **SW2RPGMGL Quick Menu** (Resume, Performance HUD `SW2RPGMGL (VX) \| XX FPS`, Soft Reset, Return to Game Select, Exit to hbmenu) |
+| **ZL** | Left trigger / `Alt` key (e.g. LonaRPG: LT + direction to look around). No longer a soft-reset button — Soft Reset is in the Quick Menu |
+| **- (Minus), hold** | Open **SW2RPGMGL Quick Menu** (Resume, Performance HUD `SW2RPGMGL (VX) \| XX FPS`, Soft Reset, Return to Game Select, Exit to hbmenu) |
+| **- (Minus), tap** | Xbox *Back* for games with their own controller support (e.g. LonaRPG's default Menu button) |
+
+Games with their own XInput controller support (e.g. LonaRPG, Rachnera Mixed Input) read the controller directly as an Xbox pad: A/B/X/Y keep their Switch labels, ZL/ZR are LT/RT, the sticks are analog, and buttons no longer also press keyboard keys. The log shows `[input] Game reads the controller via XInput…` when this applies.
 
 ### In-Game — WOLF RPG Editor
 Buttons are mapped to the standard PC WOLF keyboard controls:
@@ -149,15 +160,16 @@ Buttons are mapped to the standard PC WOLF keyboard controls:
 | **ZR** | `Enter` | Confirm (alternate) |
 | **+ (Plus)** | `Esc` | Cancel / Menu (alternate) |
 | **Touchscreen** | Mouse | Tap / click for games with mouse support |
-| **- (Minus)** | — | Open **SW2RPGMGL Quick Menu** (Resume, Display Mode, Scaling Filter, Performance HUD, Soft Reset (`F12`), Return to Game Select, Exit to hbmenu) |
+| **- (Minus), hold** | — | Open **SW2RPGMGL Quick Menu** (Resume, Display Mode, Scaling Filter, Performance HUD, Soft Reset (`F12`), Return to Game Select, Exit to hbmenu) |
 
 ---
 
 ## Key Features
 
 - **Universal MV & MZ Compatibility Layer (`loader/src/`):**
-  - Automatic font discovery (`gamefont.css`, `.ttf`, `.otf`, `.woff` → SFNT TTF decoding via `pako`, `FontLoad` plugin aliasing, non-Latin glyph fallback, and `OpenTypePixelFont.js` `OffscreenCanvas` pixel-font support).
+  - Automatic font discovery (`gamefont.css`, `.ttf`, `.otf`, `.woff` → SFNT TTF decoding via `pako`, `FontLoad` plugin aliasing, non-Latin glyph fallback, and `OpenTypePixelFont.js` `OffscreenCanvas` pixel-font support). Font files a game ships but never declares fall back to the default font, like on PC, so text laid out for that font fits its windows.
   - Full NW.js & browser shims: non-truncating UTF-8 `TextEncoder` / multi-encoding `TextDecoder` (`utf-8`, `utf-16le`, `utf-16be`, `latin1`), isolated per-game `fs` / `path` / `nw.App` / `nw.Window` / `localStorage`, `MediaRecorder`, `StereoPannerNode`, custom `index.html` `<canvas>` pre-mounting, and native Switch 2 Software Keyboard (`swkbd`) text input.
+  - Saves never contain the loader's own runtime data (and old saves that do are cleaned on load).
   - V8-no-i18n Unicode property regex rewriting (`\p{...}`), top-level lexical hoisting for indirect script evaluation, WebGLSL `highp` promotion (eliminating 16-bit atlas seam lines), and GLES3 FBO viewport/scissor state shadowing.
 - **Switch 2 (`--jitless` V8 + `OunceVK`) Performance Fast-Paths:**
   - **Tilemaps:** incremental/baked `ShaderTilemap` & `YED_Tiled` (*OMORI*) layers, flat `Float32Array` MZ `Tilemap.Layer` VBO uploads, animated-tile idle skip, and `TF_LayeredMap` row reuse.

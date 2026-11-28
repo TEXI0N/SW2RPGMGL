@@ -7,8 +7,8 @@ import { syncCanvas2DPluginPrototypes, type BrowserHost, type DisplayMode, type 
 import type { GameEntry } from './games';
 import type { InputBridge } from './input';
 import { getSwitch, log } from './log';
-import { foldObfuscatedStringTable } from './mv-compat';
-import { drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode } from './perf-hud';
+import { foldObfuscatedStringTable, isSceneHiddenForGc } from './mv-compat';
+import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode } from './perf-hud';
 
 export const DEFAULT_MZ_SCRIPTS: string[] = [
   'js/libs/pixi.js',
@@ -2534,58 +2534,6 @@ export function installMzCompat(
     }
   };
 
-  // Quick Menu "Log On-Screen Objects": visible display objects that cover a noticeable part of the
-  // screen OR are long and thin (streaks/lines), with class, bounds, scale, rotation, alpha, blend mode,
-  // texture frame and image, so rendering glitches can be traced to the object that draws them.
-  const dumpMzScene = () => {
-    const scene = runtime.SceneManager?._scene;
-    if (!scene) {
-      log('[mz-dump] no active scene');
-      return;
-    }
-    const lines: string[] = [];
-    const MAX_LINES = 160;
-    let thinCount = 0;
-    const imgName = (o: any): string => {
-      const bmp = o.bitmap;
-      const url = String(bmp?._url || bmp?.url || bmp?._image?.src || o.texture?.baseTexture?.resource?.url || '');
-      if (url) return ` img=${url.split('/').pop()}`;
-      if (bmp) return ` img=canvas${bmp.width}x${bmp.height}`;
-      return '';
-    };
-    const walk = (obj: any, depth: number) => {
-      if (!obj || lines.length >= MAX_LINES || !obj.visible || obj.worldAlpha <= 0) return;
-      let b: any = null;
-      try { b = obj.getBounds?.(); } catch { /* ignore */ }
-      const w = b ? Math.max(0, b.width) : 0;
-      const h = b ? Math.max(0, b.height) : 0;
-      const big = w * h >= 8000;
-      const thin = (h >= 100 && w > 0 && w <= 12) || (w >= 100 && h > 0 && h <= 12);
-      if ((big || thin) && obj.renderable !== false) {
-        if (thin) thinCount++;
-        let extra = '';
-        if (obj.scale && (obj.scale.x !== 1 || obj.scale.y !== 1)) {
-          extra += ` scale=${Number(obj.scale.x).toFixed(2)},${Number(obj.scale.y).toFixed(2)}`;
-        }
-        if (obj.rotation) extra += ` rot=${Number(obj.rotation).toFixed(2)}`;
-        const fr = obj.texture?.frame || obj._frame;
-        if (fr && fr.width !== undefined) extra += ` frame=${fr.x},${fr.y},${fr.width}x${fr.height}`;
-        extra += imgName(obj);
-        if (obj.filters?.length) extra += ` filters=${obj.filters.map((f: any) => f?.constructor?.name).join('+')}`;
-        if (obj.blendMode) extra += ` blend=${obj.blendMode}`;
-        if (obj.tint !== undefined && obj.tint !== 0xffffff) extra += ` tint=${Number(obj.tint).toString(16)}`;
-        lines.push(
-          `${' '.repeat(Math.min(depth, 12))}${thin ? '[thin] ' : ''}${obj.constructor?.name || 'Object'} ` +
-          `[${Math.round(b.x)},${Math.round(b.y)} ${Math.round(w)}x${Math.round(h)}] a=${Number(obj.alpha).toFixed(2)} ` +
-          `wa=${Number(obj.worldAlpha).toFixed(2)}${extra}`,
-        );
-      }
-      const kids = obj.children;
-      if (Array.isArray(kids)) for (const k of kids) walk(k, depth + 1);
-    };
-    walk(scene, 0);
-    log(`[mz-dump] scene=${scene.constructor?.name} (${lines.length} objects, ${thinCount} thin)\n${lines.join('\n')}`);
-  };
 
   const menuItems = () => [
     { label: 'Resume Game', run: () => setOverlayOpen(false) },
@@ -2603,12 +2551,6 @@ export function installMzCompat(
       run: () => {
         hudMode = nextHudMode(hudMode);
         lastOverlayRenderKey = '';
-      },
-    },
-    {
-      label: 'Log On-Screen Objects (debug)',
-      run: () => {
-        try { dumpMzScene(); } catch (err) { log(`[mz-dump] failed: ${String(err)}`); }
       },
     },
     {
@@ -2678,7 +2620,8 @@ export function installMzCompat(
       prevUp = prevDown = prevA = prevB = false;
     }
 
-    if (!overlayOpen && hudMode === 'off') return;
+    const holdProgress = overlayOpen ? 0 : input.getMinusHoldProgress();
+    if (!overlayOpen && hudMode === 'off' && holdProgress <= 0) return;
     if (!ensureOverlayResources(gw, gh)) return;
 
     const sw = getSwitch();
@@ -2687,11 +2630,11 @@ export function installMzCompat(
       const m: any = sw?.memoryUsage?.();
       memMiB = Math.round((m?.usedHeapSize ?? m?.used ?? 0) / (1024 * 1024));
     } catch { /* ignore */ }
-    const renderKey = overlayOpen
+    const renderKey = (overlayOpen
       ? `menu|${selected}|${host.getDisplayMode()}|${hudMode}`
       : hudMode === 'pro'
         ? `pro|${mzHudRenderTick}|${host.getDisplayMode()}`
-        : `basic|${fpsDisplay}|${memMiB}|${host.getDisplayMode()}`;
+        : `basic|${fpsDisplay}|${memMiB}|${host.getDisplayMode()}`) + `|hold${Math.round(holdProgress * 10)}`;
 
     if (renderKey !== lastOverlayRenderKey) {
       lastOverlayRenderKey = renderKey;
@@ -2773,6 +2716,7 @@ export function installMzCompat(
           frameHistoryHead: mzFrameHistHead,
         });
       }
+      if (!overlayOpen && holdProgress > 0) drawMinusHoldHint(ctx, gw, gh, holdProgress);
       overlayTex.baseTexture?.update?.();
     }
 
@@ -2979,7 +2923,9 @@ export function installMzCompat(
           const MenuBase = runtime.Scene_MenuBase;
           const isMenu = typeof MenuBase === 'function' && (prevScene instanceof MenuBase || this._scene instanceof MenuBase);
           const now = performance.now();
-          if (!isMenu && now - lastAutoGcMs >= 30000) {
+          // Only while the outgoing scene is faded to black (see isSceneHiddenForGc): battle-start effects
+          // without a fade-out would otherwise freeze for 100+ ms and drift from their sound.
+          if (!isMenu && now - lastAutoGcMs >= 30000 && isSceneHiddenForGc(prevScene, runtime)) {
             try {
               const t0 = performance.now();
               runtime.gc();

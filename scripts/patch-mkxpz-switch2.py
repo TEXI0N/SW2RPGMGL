@@ -3387,6 +3387,239 @@ def patch_rgss_bool_truthiness() -> None:
     )
 
 
+def patch_zl_yields_to_xinput_games() -> None:
+    # Games with their own XInput gamepad layer (LonaRPG's WolfPad, Rachnera Mixed Input) read ZL as their
+    # Left Trigger (LonaRPG: "LT + direction" looks around). ZL is also the engine's soft-reset button, so
+    # its Yes/No prompt popped up instead. Once a game polls XInputGetState, ZL belongs to the game; soft
+    # reset stays available from the (-) Quick Menu.
+    patch_file(
+        "scripts/preload/win32_wrap.rb",
+        "# [switch2-zl-xinput-yield]",
+        [
+            (
+                "\t\t\t\tuser_idx = args[0].to_i\n"
+                "\t\t\t\treturn 1167 if user_idx != 0\n",
+                "\t\t\t\tuser_idx = args[0].to_i\n"
+                "\t\t\t\treturn 1167 if user_idx != 0\n"
+                "\t\t\t\t# [switch2-zl-xinput-yield]\n"
+                "\t\t\t\tunless $__sw2_xinput_game\n"
+                "\t\t\t\t\t$__sw2_xinput_game = true\n"
+                "\t\t\t\t\tputs \"[input] Game reads the controller via XInput: ZL is its Left Trigger, soft reset stays in the (-) menu\"\n"
+                "\t\t\t\tend\n",
+            ),
+        ],
+    )
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-zl-xinput-yield]",
+        [
+            (
+                "\tdef self.poll_soft_reset\n"
+                "\t\tdown = raw_down?(:F5, SOFT_RESET)\n",
+                "\tdef self.poll_soft_reset\n"
+                "\t\tdown = raw_down?(:F5, SOFT_RESET)\n"
+                "\t\t# [switch2-zl-xinput-yield] ZL is the game's own Left Trigger in XInput games\n"
+                "\t\tdown = false if $__sw2_xinput_game\n",
+            ),
+        ],
+    )
+    # ZL is no longer a soft-reset button in any game (soft reset lives in the (-) Quick Menu). It is the
+    # Left Trigger for XInput games and also presses the keyboard Alt key, which games with keyboard-style
+    # bindings use for the same action (LonaRPG: Alt / LT + direction = look around / turn in place).
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-zl-no-soft-reset]",
+        [
+            (
+                "\t\tdown = false if $__sw2_xinput_game\n",
+                "\t\t# [switch2-zl-no-soft-reset] soft reset is in the (-) Quick Menu; ZL is the game's LT / Alt\n"
+                "\t\tdown = false\n",
+            ),
+        ],
+    )
+    patch_file(
+        "scripts/preload/win32_wrap.rb",
+        "# [switch2-zl-alt-key]",
+        [
+            (
+                "def common_keystate(vkey)\n"
+                "\tvkey_name = Scancodes::WIN32INV[vkey]\n",
+                "# [switch2-zl-alt-key] ZL (left trigger) also presses the keyboard Alt key.\n"
+                "def sw2_zl_down?\n"
+                "\taxes = (Input::Controller.raw_axes rescue nil)\n"
+                "\taxes.is_a?(Array) && axes[4].to_i > 16000\n"
+                "end\n"
+                "\n"
+                "def common_keystate(vkey)\n"
+                "\tvkey_name = Scancodes::WIN32INV[vkey]\n"
+                "\treturn 1 if (vkey_name == :MENU || vkey_name == :LMENU) && sw2_zl_down?\n",
+            ),
+        ],
+    )
+    # mkxp-z's Input::Controller.raw_axes returns floats in -1.0..1.0 (value / 32767), but the XInput,
+    # controller-used and ZL helpers treated them as raw int16: triggers always read 0 and sticks centred
+    # (LonaRPG's key mapping saw nothing on LT/RT). Convert once to int16 for all of them.
+    patch_file(
+        "scripts/preload/win32_wrap.rb",
+        "# [switch2-xinput-axis-scale]",
+        [
+            (
+                "# [switch2-zl-alt-key] ZL (left trigger) also presses the keyboard Alt key.\n"
+                "def sw2_zl_down?\n"
+                "\taxes = (Input::Controller.raw_axes rescue nil)\n"
+                "\taxes.is_a?(Array) && axes[4].to_i > 16000\n"
+                "end\n",
+                "# [switch2-xinput-axis-scale] raw_axes are floats -1.0..1.0; XInput and Win32 code wants int16.\n"
+                "def sw2_raw_axes_i16\n"
+                "\taxes = (Input::Controller.raw_axes rescue nil)\n"
+                "\treturn [0, 0, 0, 0, 0, 0] unless axes.is_a?(Array)\n"
+                "\taxes.map { |v| (v.to_f * 32767.0).round.clamp(-32768, 32767) }\n"
+                "end\n"
+                "\n"
+                "# [switch2-zl-alt-key] ZL (left trigger) also presses the keyboard Alt key.\n"
+                "def sw2_zl_down?\n"
+                "\tsw2_raw_axes_i16[4].to_i > 16000\n"
+                "end\n",
+            ),
+            (
+                "\t\t\t\taxes = (Input::Controller.raw_axes rescue [])\n",
+                "\t\t\t\taxes = sw2_raw_axes_i16\n",
+            ),
+            (
+                "\t\t\t\taxes = (Input::Controller.raw_axes rescue nil)\n",
+                "\t\t\t\taxes = sw2_raw_axes_i16\n",
+            ),
+        ],
+    )
+    # Games that read the controller through XInput get it only that way: the engine also presses keyboard
+    # keys for controller buttons (Y and + = Escape, X = Shift + D ...) for keyboard-only games, and those
+    # doubled presses broke LonaRPG's key mapping (+ cancelled the mapping prompt via Escape).
+    patch_file(
+        "scripts/preload/win32_wrap.rb",
+        "# [switch2-xinput-no-key-emulation]",
+        [
+            (
+                "\treturn 1 if (vkey_name == :MENU || vkey_name == :LMENU) && sw2_zl_down?\n",
+                "\treturn 1 if (vkey_name == :MENU || vkey_name == :LMENU) && sw2_zl_down?\n"
+                "\t# [switch2-xinput-no-key-emulation] XInput games read the pad directly; no emulated keys\n"
+                "\treturn 0 if $__sw2_xinput_game && ![:LBUTTON, :RBUTTON, :MBUTTON].include?(vkey_name)\n",
+            ),
+        ],
+    )
+    # Hold (-) for 0.7 s to open the Quick Menu (a hint bar fills while holding); a short tap goes to the
+    # game instead, as XInput Back for games that read the pad themselves (LonaRPG's default Menu button).
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-minus-hold-menu]",
+        [
+            (
+                "\tdef self.poll_quick_menu\n"
+                "\t\tdown = raw_down?(:F8, QUICK_MENU)\n"
+                "\t\tpressed = down && !@menu_down\n"
+                "\t\t@menu_down = down\n"
+                "\t\treturn unless pressed && !@menu_open && !@prompting\n",
+                "\t# [switch2-minus-hold-menu]\n"
+                "\tMENU_HOLD_SECONDS = 0.7\n"
+                "\n"
+                "\tdef self.draw_hold_hint(progress)\n"
+                "\t\tif !@hold_vp || @hold_vp.disposed?\n"
+                "\t\t\t@hold_vp = Viewport.new(0, 0, Graphics.width, Graphics.height)\n"
+                "\t\t\t@hold_vp.z = 999_999\n"
+                "\t\t\t@hold_sprite = Sprite.new(@hold_vp)\n"
+                "\t\t\t@hold_bmp = Bitmap.new(240, 40)\n"
+                "\t\t\t@hold_sprite.bitmap = @hold_bmp\n"
+                "\t\t\t@hold_sprite.x = (Graphics.width - 240) / 2\n"
+                "\t\t\t@hold_sprite.y = Graphics.height - 64\n"
+                "\t\tend\n"
+                "\t\tp = [[progress.to_f, 0.0].max, 1.0].min\n"
+                "\t\t@hold_bmp.clear\n"
+                "\t\t@hold_bmp.fill_rect(0, 0, 240, 40, Color.new(0, 0, 0, 185))\n"
+                "\t\t@hold_bmp.font.size = 16\n"
+                "\t\t@hold_bmp.font.color = Color.new(240, 240, 240)\n"
+                "\t\t@hold_bmp.draw_text(0, 2, 240, 20, \"Hold (-) for Quick Menu\", 1)\n"
+                "\t\t@hold_bmp.fill_rect(12, 26, 216, 8, Color.new(70, 70, 70, 255))\n"
+                "\t\t@hold_bmp.fill_rect(12, 26, (216 * p).round, 8, Color.new(240, 181, 255, 255))\n"
+                "\tend\n"
+                "\n"
+                "\tdef self.hide_hold_hint\n"
+                "\t\t@hold_bmp.dispose if @hold_bmp && !@hold_bmp.disposed?\n"
+                "\t\t@hold_sprite.dispose if @hold_sprite && !@hold_sprite.disposed?\n"
+                "\t\t@hold_vp.dispose if @hold_vp && !@hold_vp.disposed?\n"
+                "\t\t@hold_bmp = @hold_sprite = @hold_vp = nil\n"
+                "\tend\n"
+                "\n"
+                "\tdef self.poll_quick_menu\n"
+                "\t\t$__sw2_minus_tap_frames = $__sw2_minus_tap_frames.to_i - 1 if $__sw2_minus_tap_frames.to_i > 0\n"
+                "\t\tdown = raw_down?(:F8, QUICK_MENU)\n"
+                "\t\tnow = Time.now.to_f\n"
+                "\t\tif down && !@menu_down\n"
+                "\t\t\t@menu_hold_t0 = now\n"
+                "\t\t\t@menu_hold_fired = false\n"
+                "\t\tend\n"
+                "\t\twas_down = @menu_down\n"
+                "\t\t@menu_down = down\n"
+                "\t\tif was_down && !down\n"
+                "\t\t\t# short tap -> the game (XInput Back) for a few frames\n"
+                "\t\t\t$__sw2_minus_tap_frames = 3 if @menu_hold_t0 && !@menu_hold_fired\n"
+                "\t\t\t@menu_hold_t0 = nil\n"
+                "\t\t\thide_hold_hint\n"
+                "\t\tend\n"
+                "\t\tpressed = false\n"
+                "\t\tif down && @menu_hold_t0 && !@menu_hold_fired\n"
+                "\t\t\theld = now - @menu_hold_t0\n"
+                "\t\t\tdraw_hold_hint(held / MENU_HOLD_SECONDS) if held >= 0.12\n"
+                "\t\t\tif held >= MENU_HOLD_SECONDS\n"
+                "\t\t\t\t@menu_hold_fired = true\n"
+                "\t\t\t\thide_hold_hint\n"
+                "\t\t\t\tpressed = true\n"
+                "\t\t\tend\n"
+                "\t\tend\n"
+                "\t\treturn unless pressed && !@menu_open && !@prompting\n",
+            ),
+        ],
+    )
+    patch_file(
+        "scripts/preload/win32_wrap.rb",
+        "# [switch2-minus-hold-menu]",
+        [
+            (
+                "\t\t\t\tw_buttons |= 0x0020 if btns[4]  # BACK (-)\n",
+                "\t\t\t\t# [switch2-minus-hold-menu] (-) reaches the game only as a short tap (holding opens the Quick Menu)\n"
+                "\t\t\t\tw_buttons |= 0x0020 if $__sw2_minus_tap_frames.to_i > 0  # BACK (-)\n",
+            ),
+        ],
+    )
+    # The hold hint appears a little later (0.35 s) and fills from empty to full until the menu opens.
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-minus-hold-hint-delay]",
+        [
+            (
+                "\t\t\tdraw_hold_hint(held / MENU_HOLD_SECONDS) if held >= 0.12\n",
+                "\t\t\t# [switch2-minus-hold-hint-delay]\n"
+                "\t\t\tif held >= 0.35\n"
+                "\t\t\t\tdraw_hold_hint((held - 0.35) / (MENU_HOLD_SECONDS - 0.35))\n"
+                "\t\t\tend\n",
+            ),
+        ],
+    )
+    # X and Y came out swapped in LonaRPG's key mapping: report the Switch X button as XInput X and the
+    # Switch Y button as XInput Y (matching the labels the player sees).
+    patch_file(
+        "scripts/preload/win32_wrap.rb",
+        "# [switch2-xinput-xy-labels]",
+        [
+            (
+                "\t\t\t\tw_buttons |= 0x4000 if btns[3]  # Switch X -> XInput X\n"
+                "\t\t\t\tw_buttons |= 0x8000 if btns[2]  # Switch Y -> XInput Y\n",
+                "\t\t\t\t# [switch2-xinput-xy-labels]\n"
+                "\t\t\t\tw_buttons |= 0x4000 if btns[2]  # Switch X -> XInput X\n"
+                "\t\t\t\tw_buttons |= 0x8000 if btns[3]  # Switch Y -> XInput Y\n",
+            ),
+        ],
+    )
+
+
 if __name__ == "__main__":
     patch_switch_main()
     patch_gamepicker()
@@ -3423,5 +3656,6 @@ if __name__ == "__main__":
     patch_essentials_xp_resolution()
     patch_loading_screen_progress()
     patch_switch_controls_keyboard()
+    patch_zl_yields_to_xinput_games()
     write_switch2_cross_files()
     print("[done] mkxp-z Switch 2 patches applied cleanly")

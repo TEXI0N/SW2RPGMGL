@@ -55,14 +55,27 @@ const STOCK_MV_GAMEPAD_SYMBOLS = new Set([
 ]);
 
 export interface InputBridge {
+  /** True once per hold when Minus has been held for MINUS_HOLD_MS (or on a press while the menu is open). */
   isMinusJustPressed(): boolean;
+  /** 0..1 while Minus is being held toward opening the Quick Menu (0 when not holding). */
+  getMinusHoldProgress(): number;
   pollGamepadRaw(): Gamepad | null;
   setOverlayOpen(open: boolean): void;
   installIntoRuntime(runtime: Record<string, any>, getViewport: () => ViewportRect): void;
 }
 
+/** Hold Minus this long to open the Quick Menu; a shorter tap goes to the game as button 8. */
+export const MINUS_HOLD_MS = 700;
+/** The "Hold (-) for Quick Menu" hint shows only once Minus has been held this long. */
+export const MINUS_HINT_DELAY_MS = 350;
+
 export function createInputBridge(): InputBridge {
   let prevMinus = false;
+  let minusDownAt = -1;
+  let minusHoldFired = false;
+  let minusTapFrames = 0;
+  let minusTapActive = false;
+  let minusHoldProgress = 0;
   let touchInstalled = false;
   let overlayOpen = false;
   let waitMenuReleaseFrames = 0;
@@ -155,9 +168,45 @@ export function createInputBridge(): InputBridge {
   function isMinusJustPressed(): boolean {
     const pad = pollGamepadRaw();
     const down = Boolean(pad?.buttons?.[8]?.pressed);
-    const edge = down && !prevMinus;
+    const now = performance.now();
+    let fire = false;
+    if (overlayOpen) {
+      // Inside the menu a press closes it right away; that press never counts as a hold or a tap.
+      fire = down && !prevMinus;
+      minusHoldFired = down || minusHoldFired;
+      if (!down) minusDownAt = -1;
+      minusHoldProgress = 0;
+      prevMinus = down;
+      return fire;
+    }
+    if (down && !prevMinus) {
+      minusDownAt = now;
+      minusHoldFired = false;
+    }
+    if (!down && prevMinus) {
+      // Released before the hold time: a tap for the game (button 8) for a few frames.
+      if (minusDownAt >= 0 && !minusHoldFired) minusTapFrames = 3;
+      minusDownAt = -1;
+    }
+    minusHoldProgress = 0;
+    if (down && minusDownAt >= 0 && !minusHoldFired) {
+      const held = now - minusDownAt;
+      // The hint appears after MINUS_HINT_DELAY_MS and fills from empty to full until the menu opens.
+      if (held >= MINUS_HINT_DELAY_MS) {
+        minusHoldProgress = Math.min(1, (held - MINUS_HINT_DELAY_MS) / (MINUS_HOLD_MS - MINUS_HINT_DELAY_MS));
+      }
+      if (held >= MINUS_HOLD_MS) {
+        minusHoldFired = true;
+        minusHoldProgress = 0;
+        fire = true;
+      }
+    }
     prevMinus = down;
-    return edge;
+    return fire;
+  }
+
+  function getMinusHoldProgress(): number {
+    return minusHoldProgress;
   }
 
   function installIntoRuntime(runtime: Record<string, any>, getViewport: () => ViewportRect): void {
@@ -411,10 +460,11 @@ export function createInputBridge(): InputBridge {
         Input._updateGamepadState = function (gamepad: Gamepad) {
           // Keep Switch Minus (button 8) exclusive to the Quick Menu even if a plugin (e.g. NEO_InputConfig)
           // overwrote Input.gamepadMapper on Scene_Boot.start and bound 8:'tab' while leaving ZL (6) blank.
+          // Plugins binding Minus (e.g. NEO_InputConfig 8:'tab') also get that action on ZL when ZL is free;
+          // Minus itself reaches the game only as a short tap (holding it opens the Quick Menu).
           const gm = this.gamepadMapper;
-          if (gm && gm[8] && gm[8] !== 'SIX6') {
-            if (!gm[6]) gm[6] = gm[8];
-            delete gm[8];
+          if (gm && gm[8] && gm[8] !== 'SIX6' && !gm[6]) {
+            gm[6] = gm[8];
           }
           if (gm && gm[7] === '') {
             gm[7] = 'control';
@@ -442,13 +492,24 @@ export function createInputBridge(): InputBridge {
           const prevState = Array.isArray(prevRaw) ? prevRaw.slice() : [];
           origUpdate(gamepad);
           const state = this._gamepadStates?.[gamepad.index];
-          // Never allow physical button 8 (Minus) to trigger OMORI placeholder 'SIX6' in-game
-          if (state && state.length > 8 && state[8]) {
-            state[8] = false;
-            if (gm?.[8] && this._currentState) {
-              this._currentState[gm[8]] = false;
-              if (this._latestButton === gm[8]) this._latestButton = null;
+          // Minus (button 8) reaches the game only as a short tap pulse, never while it is held toward
+          // the Quick Menu, and never as OMORI's placeholder 'SIX6'.
+          const tapNow = minusTapFrames > 0;
+          if (tapNow) minusTapFrames--;
+          if (state && state.length > 8) {
+            const sym8 = gm?.[8];
+            const gameSees = tapNow && Boolean(sym8) && sym8 !== 'SIX6';
+            state[8] = gameSees;
+            if (sym8 && this._currentState && (gameSees || minusTapActive || gamepad?.buttons?.[8]?.pressed)) {
+              // Keep the symbol pressed if another held button shares it (e.g. ZL copied from Minus).
+              let sharedHeld = false;
+              for (const [k, v] of Object.entries(gm)) {
+                if (v === sym8 && Number(k) !== 8 && gamepad?.buttons?.[Number(k)]?.pressed) sharedHeld = true;
+              }
+              this._currentState[sym8] = gameSees || sharedHeld;
+              if (!gameSees && !sharedHeld && this._latestButton === sym8) this._latestButton = null;
             }
+            minusTapActive = gameSees;
           }
           if (gamepad?.axes && state) {
             const threshold = 0.45;
@@ -583,5 +644,5 @@ export function createInputBridge(): InputBridge {
     }
   }
 
-  return { isMinusJustPressed, pollGamepadRaw, setOverlayOpen, installIntoRuntime };
+  return { isMinusJustPressed, getMinusHoldProgress, pollGamepadRaw, setOverlayOpen, installIntoRuntime };
 }

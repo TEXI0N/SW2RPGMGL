@@ -120,7 +120,7 @@ function drawSplash(
   ctx.fillText(
     isError
       ? `Press A: Return to Game Select   •   Press +: Exit to hbmenu   •   Log: ${getLogPath()}`
-      : 'Press Minus (-) anytime in-game for Display, Filter, HUD, Game Select & Exit',
+      : 'Hold Minus (-) anytime in-game for Display, Filter, HUD, Game Select & Exit',
     72,
     sh - 54,
   );

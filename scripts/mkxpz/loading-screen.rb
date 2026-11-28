@@ -105,7 +105,7 @@ module SW2Loading
 
 		text.call(242, 24, TEXT, status)
 		text.call(288, 18, DETAIL, clip(detail, 90)) unless detail.to_s.empty?
-		text.call(720 - 54, 16, HINT, "Press Minus (-) anytime in-game for the Quick Menu")
+		text.call(720 - 54, 16, HINT, "Hold Minus (-) anytime in-game for the Quick Menu")
 
 		was_frozen = Graphics.respond_to?(:sw2_frozen?) && Graphics.sw2_frozen?
 		@transition.call(0) if was_frozen
