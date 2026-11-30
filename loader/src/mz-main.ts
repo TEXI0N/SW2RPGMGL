@@ -5,11 +5,14 @@
  * IMPORTANT: Never calls `screen.getContext('2d')` so `screen.getContext('webgl2')` succeeds cleanly
  * for PixiJS v5! The loading screen renders via a lightweight WebGL2 fullscreen textured quad.
  */
+import { installAsmNative } from './asm-native';
+import { installMzTilemapTrampoline } from './mz-tilemap';
 import { createAssetReader } from './assets';
 import { createBrowserHost } from './browser-host';
 import { discoverGames, inspectSingleMzGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
 import {
+  errorText,
   SW2RPGMGL_VERSION,
   getSwitch,
   initLog,
@@ -55,6 +58,7 @@ async function launchMzGame(
     filterMode: game.config.filterMode ?? 'auto',
   });
 
+  installAsmNative(globalThis);
   const scriptPreparer = createMzScriptPreparer(game.config.skipPlugins);
   const host = createBrowserHost(assets, scriptPreparer, screen, {
     gameTitle: game.title,
@@ -116,6 +120,7 @@ async function launchMzGame(
     const pct = 0.1 + 0.35 * ((i + 1) / Math.max(1, scripts.length));
     await splash?.draw(game.title, pct, `Loading MZ core scripts (${i + 1}/${scripts.length})...`, scripts[i]);
     await host.loadScript(scripts[i]);
+    installMzTilemapTrampoline(runtime); // once rmmz_core.js is there
   }
 
   if (runtime.PluginManager && Array.isArray(runtime.$plugins)) {
@@ -286,7 +291,7 @@ async function boot(): Promise<void> {
     globalThis.addEventListener('error', (ev: any) => {
       try { ev?.preventDefault?.(); } catch { /* ignore */ }
       const err = ev?.error;
-      log(`[mz-error] ${err instanceof Error ? err.stack || err.message : String(ev?.message ?? ev)}`);
+      log(`[mz-error] ${err instanceof Error ? errorText(err) : String(ev?.message ?? ev)}`);
     });
   }
 

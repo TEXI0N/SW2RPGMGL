@@ -508,6 +508,18 @@ SW2_PAD_TRACE = TracePoint.new(:end) do |tp|
 end
 SW2_PAD_TRACE.enable
 
+# --- Pokemon Insurgence: its DexNav key (D = the R button) asks $Trainer.pokegear, but $Trainer is nil until
+#     the player has a name: pressing R during the intro closed the game (the same on PC). No trainer, no DexNav.
+SW2_TRAINER_TRACE = TracePoint.new(:end) do |tp|
+	m = tp.self
+	next unless m.is_a?(Class) && SW2_MODULE_NAME.bind_call(m) == "PokeBattle_Trainer"
+	next unless m.method_defined?(:pokegear)
+	next if nil.respond_to?(:pokegear)
+	NilClass.class_eval { def pokegear; false; end }
+	System.puts("[input] DexNav key is ignored until the player exists") rescue nil
+end
+SW2_TRAINER_TRACE.enable
+
 # --- Audio API from newer mkxp-z forks (Pokemon Reborn): positional SE falls back to plain se_play,
 #     bgm_position is the older name of bgm_pos.
 if defined?(Audio)

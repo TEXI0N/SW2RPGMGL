@@ -5,7 +5,16 @@
 import type { AssetReader } from './assets';
 import type { GameEntry } from './games';
 
-export const SW2RPGMGL_VERSION = '0.3.3';
+/** Error text for the log. The runtime's `err.stack` has no "TypeError: ..." line, so add it. */
+export function errorText(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const head = `${err.name || 'Error'}${err.message ? `: ${err.message}` : ''}`;
+  const stack = typeof err.stack === 'string' ? err.stack : '';
+  if (!stack) return head;
+  return err.message && stack.includes(err.message) ? stack : `${head}\n${stack}`;
+}
+
+export const SW2RPGMGL_VERSION = '0.3.4';
 
 export interface SwitchApi {
   argv?: string[];

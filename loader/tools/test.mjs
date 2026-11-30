@@ -24,6 +24,11 @@ const bundleRes = await build({
   stdin: {
     contents: `
       export * from './src/log.ts';
+      export * from './src/asm-native.ts';
+      export * from './src/pic-text.ts';
+      export * from './src/mz-tilemap.ts';
+      export * from './src/mz-battle.ts';
+      export * from './src/gradient-wipe.ts';
       export * from './src/assets.ts';
       export * from './src/games.ts';
       export * from './src/mv-compat.ts';
@@ -733,7 +738,15 @@ FakeInterpreter.prototype.skipBranch = function () { this._skipped = true; };
 FakeInterpreter.prototype.operateVariable = function (id, _op, val) { this._vars[id] = val; };
 FakeInterpreter.prototype.command111 = function () { throw new Error('should use compiled cache'); };
 FakeInterpreter.prototype.command122 = function () { throw new Error('should use compiled cache'); };
-FakeInterpreter.prototype.command355 = function () { throw new Error('should use compiled cache'); };
+FakeInterpreter.prototype.command355 = function() {
+  var script = this.currentCommand().parameters[0] + '\n';
+  while (this.nextEventCode() === 655) {
+    this._index++;
+    script += this.currentCommand().parameters[0] + '\n';
+  }
+  eval(script);
+  return true;
+};
 
 function FakeWeather() {
   this.power = 9;
@@ -1081,6 +1094,8 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   }
   MockMap.prototype.tileWidth = () => 48;
   MockMap.prototype.tileHeight = () => 48;
+  let drawn = 0;
+  MockSpriteChar.prototype.renderWebGL = function () { drawn++; };
   MockMap.prototype.isLoopHorizontal = () => false;
   MockMap.prototype.isLoopVertical = () => false;
   MockMap.prototype.refresh = function () {};
@@ -1150,6 +1165,88 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   tnSp.children.push({ name: 'namePop' }); // any other child still forces full updates
   tnSp.update();
   assert.equal(tnSp._drFastOk, false);
+
+  // 4a2) The camera scrolls away and back to exactly where it was: the sprite must follow the last step too
+  {
+    const scEv = new MockEvent();
+    const gm = mockRt.$gameMap;
+    scEv.screenX = () => Math.round((scEv._realX - gm._displayX) * 48);
+    scEv.screenY = () => Math.round((scEv._realY - gm._displayY) * 48);
+    const scSp = new MockSpriteChar(scEv);
+    scSp.y = 240;
+    scSp.update(); scSp.update();
+    assert.equal(scSp._drFastOk, true);
+    for (const d of [0.125, 0.5, 1, 0.5, 0.125, 0, 0, -0.125, 0]) {
+      gm._displayY = d;
+      const before = charUpdates;
+      scSp.update();
+      assert.equal(charUpdates, before, 'scrolling alone stays on the fast path');
+      assert.equal(scSp.y, scEv.screenY(), `sprite must sit at its map position (display ${d})`);
+    }
+    gm._displayY = 0;
+  }
+
+  // 4a3) Far outside the view: placed only now and then, and at once when the camera gets near; not drawn
+  {
+    const gm = mockRt.$gameMap;
+    const ev2 = new MockEvent();
+    ev2._realX = 100;
+    ev2.screenX = () => Math.round((ev2._realX - gm._displayX) * 48);
+    ev2.screenY = () => 240;
+    const s2 = new MockSpriteChar(ev2);
+    s2.x = ev2.screenX();
+    s2.y = 240;
+    s2.update(); s2.update(); s2.update();
+    assert.equal(s2._drOffscreenRender, true);
+    const full = charUpdates;
+    drawn = 0;
+    for (const d of [1, 2, 3, 2, 1, 0.5]) { gm._displayX = d; s2.update(); s2.renderWebGL({}); }
+    assert.deepEqual([charUpdates, drawn], [full, 0]);
+    gm._displayX = 90; // camera jumps to the event
+    s2.update();
+    s2.renderWebGL({});
+    assert.deepEqual([s2.x, s2._drOffscreenRender, drawn], [480, false, 1]);
+    gm._displayX = 0;
+    s2.update();
+    for (let i = 0; i < 17; i++) s2.update();
+    ev2._characterName = 'Changed'; // noticed within 16 ticks while far away
+    const seen = charUpdates;
+    for (let i = 0; i < 16; i++) s2.update();
+    assert.ok(charUpdates > seen);
+  }
+
+  // 4a5) OMORI event icons are moved by Sprite_Character.update: no shortcut for such characters
+  {
+    function IconChar(ch) { return Object.assign(this, new MockSpriteChar(ch)); }
+    IconChar.prototype = Object.create(MockSpriteChar.prototype);
+    Object.assign(IconChar.prototype, { __drSafeThrottle: false, updateEventcon() {}, update() { charUpdates++; } });
+    const iconRt = { ...mockRt, Sprite_Character: IconChar };
+    mod.installMvCompat(iconRt, { isDirectGpu: () => true, getWebGLContext: () => null }, {});
+    const ev5 = new MockEvent();
+    const s5 = new IconChar(ev5);
+    s5.x = 100;
+    s5.y = 100;
+    s5.update(); s5.update(); s5.update();
+    const before = charUpdates;
+    s5.update();
+    assert.equal(charUpdates, before, 'no icon: fast');
+    ev5._eventIndex = 1;
+    s5.update(); s5.update();
+    assert.equal(charUpdates, before + 2, 'icon: full update every tick');
+  }
+
+  // 4a4) UltraMode7 map (3D camera): always the game's own update, never treated as off-screen
+  {
+    const s3 = new MockSpriteChar(new MockEvent());
+    s3.x = 5000;
+    s3.update(); s3.update(); s3.update();
+    assert.equal(s3._drOffscreenRender, true);
+    mockRt.$gameMap.useUltraMode7 = true;
+    const before = charUpdates;
+    s3.update(); s3.update();
+    assert.deepEqual([charUpdates - before, s3._drOffscreenRender, s3._drFastOk], [2, false, false]);
+    mockRt.$gameMap.useUltraMode7 = false;
+  }
 
   // 4b) Off-screen sprites that cannot use the fast path (lights, emitters) run the full update only
   //     every 8th tick while they stay off-screen, and immediately once they come back into view
@@ -1376,28 +1473,24 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   assert.equal(closeCalls, 2);
 
   // 7) YEP_CoreEngine-style command355 (>360 chars with try/catch) fast-path + EventReSpawn / MKR view-range caches
-  let rawCmd355Calls = 0;
   let prefabFullCalls = 0;
   let viewRangeFullCalls = 0;
   function YepInterp() { this._index = 0; this._list = []; }
   YepInterp.prototype.currentCommand = function () { return this._list[this._index]; };
   YepInterp.prototype.nextEventCode = function () { return this._list[this._index + 1]?.code ?? 0; };
-  YepInterp.prototype.command355 = function () {
-    // Pad > 360 chars like YEP_CoreEngine's try/catch wrapper
+  YepInterp.prototype.command355 = function() {
     var script = this.currentCommand().parameters[0] + '\n';
     while (this.nextEventCode() === 655) {
       this._index++;
       script += this.currentCommand().parameters[0] + '\n';
     }
     try {
-      rawCmd355Calls++;
       eval(script);
     } catch (e) {
-      if (typeof Yanfly !== 'undefined') Yanfly.Util.displayError(e, script, 'SCRIPT CALL ERROR');
+      Yanfly.Util.displayError(e, script, 'SCRIPT CALL ERROR');
     }
     return true;
   };
-  assert.ok(String(YepInterp.prototype.command355).length > 360, 'Test fixture must exceed old 360-char limit');
   function MockSSMap() {}
   MockSSMap.prototype.updatePrefabEvent = function () { prefabFullCalls++; };
   MockSSMap.prototype.updateViewRange = function () { viewRangeFullCalls++; };
@@ -1437,7 +1530,6 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   }
   assert.equal(rt21b.$gameVariables._data[708], 12);
   assert.equal(rt21b.$gameSwitches._data[104], true);
-  assert.equal(rawCmd355Calls, 0, 'YEP_CoreEngine command355 must bypass raw eval()');
   rt21b.$gameMap.updateEvents(); // must not throw (does not call this.events())
   const ss2 = new MockSSMap();
   ss2.updatePrefabEvent();
@@ -1489,7 +1581,15 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   function MockInterp22() { this._index = 0; this._list = []; }
   MockInterp22.prototype.currentCommand = function () { return this._list[this._index]; };
   MockInterp22.prototype.nextEventCode = function () { return 0; };
-  MockInterp22.prototype.command355 = function () { throw new Error('must use var-to-var fast-path'); };
+  MockInterp22.prototype.command355 = function() {
+    var script = this.currentCommand().parameters[0] + '\n';
+    while (this.nextEventCode() === 655) {
+      this._index++;
+      script += this.currentCommand().parameters[0] + '\n';
+    }
+    eval(script);
+    return true;
+  };
   function MockMiniWin() {}
   MockMiniWin.prototype.initialize = function () { this.visible = true; this._text = ''; };
   MockMiniWin.prototype.update = function () {};
@@ -2205,6 +2305,72 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   assert.equal(fullRebuilds, rebuildsBefore + 1);
   console.log('[PASS] Incremental ShaderTilemap painting (new rows/columns only, full repaint on refresh/far travel)');
 }
+
+// Incremental painting also works inside MPP_MapLight's updateTransform wrapper; other wrappers stay untouched
+for (const plugin of ['none', 'mpp', 'other']) {
+  let fullPaints = 0;
+  let cells = 0;
+  let pluginCalls = 0;
+  function Container() {}
+  Container.prototype.updateTransform = function () {};
+  function ShaderTilemap() {
+    Object.assign(this, { origin: { x: 0, y: 0 }, _margin: 20, _tileWidth: 48, _tileHeight: 48, _width: 856, _height: 664, _needsRepaint: true });
+    this.lowerZLayer = { position: {}, clear() {} };
+    this.upperZLayer = { position: {}, clear() {} };
+    this._darknessLayer = { opacity: 255 };
+  }
+  const P = ShaderTilemap.prototype;
+  P.updateTransform = function () {
+    var ox = this.origin.x, oy = this.origin.y;
+    var startX = Math.floor((ox - this._margin) / this._tileWidth);
+    var startY = Math.floor((oy - this._margin) / this._tileHeight);
+    if (this._needsRepaint || this._lastStartX !== startX || this._lastStartY !== startY) {
+      this._lastStartX = startX; this._lastStartY = startY;
+      this._paintAllTiles(startX, startY);
+      this._needsRepaint = false;
+    }
+  };
+  P._paintAllTiles = function (startX, startY) {
+    fullPaints++;
+    this.lowerZLayer.clear(); this.upperZLayer.clear();
+    for (var y = 0; y < 15; y++) for (var x = 0; x < 19; x++) this._paintTiles(startX, startY, x, y);
+  };
+  P._paintTiles = function () { cells++; };
+  P._updateLayerPositions = function () {};
+  P._sortChildren = function () {};
+  P._moveDarkness = function () { pluginCalls++; };
+  P._addDarknessLayer = function () { pluginCalls++; };
+  function RectTileLayer() {}
+  RectTileLayer.prototype.clear = function () {};
+  RectTileLayer.prototype.renderWebGL = function () { /* this.modificationMarker != vertices points.length / 9 arr[sz++] = u + w - eps */ };
+  const rt = { Graphics: { width: 816, height: 624, frameCount: 0 }, PIXI: { Container, tilemap: { RectTileLayer } }, ShaderTilemap };
+  mod.installTilemapTrampoline(rt);
+  mod.installTilemapTrampoline(rt);
+  if (plugin === 'mpp') {
+    const _ShaderTilemap_updateTransform = ShaderTilemap.prototype.updateTransform;
+    ShaderTilemap.prototype.updateTransform = function() {
+      const ox = this.origin.x;
+      const oy = this.origin.y;
+      const startX = Math.floor((ox - this._margin) / this._tileWidth);
+      const startY = Math.floor((oy - this._margin) / this._tileHeight);
+      this._moveDarkness(startX * this._tileWidth - ox, startY * this._tileHeight - oy);
+      _ShaderTilemap_updateTransform.apply(this, arguments);
+      if (this._darknessLayer.opacity > 0) {
+        this._addDarknessLayer(startX, startY);
+      }
+    };
+  } else if (plugin === 'other') {
+    const orig = P.updateTransform;
+    P.updateTransform = function () { pluginCalls++; orig.apply(this, arguments); };
+  }
+  mod.installMvCompat(rt, { isDirectGpu: () => true, getWebGLContext: () => null }, {});
+  const tm = new ShaderTilemap();
+  for (let i = 0; i < 5; i++) { tm.origin.x = i * 48; tm.updateTransform(); }
+  assert.equal(fullPaints, plugin === 'other' ? 5 : 1, plugin);
+  assert.equal(pluginCalls, plugin === 'mpp' ? 10 : plugin === 'other' ? 5 : 0);
+  if (plugin !== 'other') assert.ok(cells < 19 * 15 + 4 * 20, 'only new columns');
+}
+console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
 // TF_LayeredMap-compatible incremental painting must show exactly what TF's full repaint shows
 {
@@ -4164,7 +4330,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.3', 'SW2RPGMGL_VERSION must be bumped to 0.3.3');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.4', 'SW2RPGMGL_VERSION must be bumped to 0.3.4');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4254,7 +4420,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.3 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.4 — RPG Maker MV Engine (mv.log)'));
     assert.ok(mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'));
 
     // Verify OMORI custom encryption detection
@@ -4286,7 +4452,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.3 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.4 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4295,7 +4461,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.3 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.4 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -4524,6 +4690,828 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   Scene_Gameover2.prototype.update = Scene_Gameover.prototype.update;
   assert.equal(mod.installGameoverSkinVariableGuard({ ...rt, Scene_Gameover: Scene_Gameover2 }), 0, 'different variables: untouched');
   console.log('[PASS] gameoverRevive counter cannot switch the window skin variable');
+}
+
+// MZ screen snapshots: background snapshots stay on the GPU; others use the native alpha conversion
+{
+  const prev = globalThis.__drNative;
+  try {
+    const calls = [];
+    const make = () => {
+      calls.length = 0;
+      function Bitmap(w, h) { this.initialize(w, h); }
+      Bitmap.prototype.initialize = function (w, h) {
+        this._canvas = null; this._context = null; this._baseTexture = null; this._image = null;
+        if (w > 0) this._createCanvas(w, h);
+      };
+      Bitmap.prototype._createCanvas = function (w, h) {
+        this._canvas = { width: w, height: h };
+        this._context = { drawImage: (src) => calls.push(`draw ${src.from}`) };
+        this._baseTexture = { update: () => calls.push('upload'), destroy: () => calls.push('canvas texture destroyed') };
+      };
+      Bitmap.prototype._ensureCanvas = function () { if (!this._canvas) this._createCanvas(0, 0); };
+      Bitmap.prototype.destroy = function () {
+        if (this._baseTexture) { this._baseTexture.destroy(); this._baseTexture = null; }
+        if (this._canvas) this._canvas = null;
+      };
+      for (const [k, f] of [['width', 'width'], ['height', 'height']]) {
+        Object.defineProperty(Bitmap.prototype, k, { configurable: true, get() { const i = this._canvas || this._image; return i ? i[f] : 0; } });
+      }
+      Object.defineProperty(Bitmap.prototype, 'context', { configurable: true, get() { this._ensureCanvas(); return this._context; } });
+      Bitmap.snap = () => { calls.push('stock snap'); return new Bitmap(816, 624); };
+      const rt = {
+        PIXI: {
+          Extract: { arrayPostDivide() { calls.push('js loop'); } },
+          RenderTexture: { create: (w, h) => ({ baseTexture: { width: w, height: h, gpu: true }, destroy: (b) => calls.push(`rt destroyed ${b}`) }) },
+        },
+        Graphics: { width: 816, height: 624, app: { renderer: {
+          render: () => calls.push('render'),
+          extract: { canvas: () => { calls.push('readback'); return { from: 'extract', width: 816, height: 624 }; } },
+        } } },
+        Bitmap,
+        SceneManager: {
+          _scene: { worldTransform: { identity() { calls.push('identity'); } } },
+          snap() { return Bitmap.snap(this._scene); },
+          snapForBackground() { if (this._backgroundBitmap) this._backgroundBitmap.destroy(); this._backgroundBitmap = this.snap(); },
+        },
+      };
+      rt.Bitmap = Bitmap;
+      mod.installFastScreenSnap(rt);
+      return rt;
+    };
+
+    // background: no readback, right size, freed when replaced
+    let rt = make();
+    rt.SceneManager.snapForBackground();
+    let bmp = rt.SceneManager._backgroundBitmap;
+    assert.ok(bmp instanceof rt.Bitmap);
+    assert.deepEqual([bmp.width, bmp.height, bmp._baseTexture.gpu], [816, 624, true]);
+    assert.deepEqual(calls, ['render', 'identity']);
+    rt.SceneManager.snapForBackground();
+    assert.deepEqual(calls, ['render', 'identity', 'rt destroyed true', 'render', 'identity']);
+    assert.equal(bmp.width, 0, 'a destroyed snapshot is empty and never reads back');
+    assert.equal(bmp._canvas, null);
+    bmp.destroy();
+
+    // a plugin that uses the pixels gets a normal canvas bitmap
+    bmp = rt.SceneManager._backgroundBitmap;
+    calls.length = 0;
+    assert.ok(bmp.context);
+    assert.deepEqual(calls, ['readback', 'draw extract', 'upload']);
+    assert.equal(bmp.width, 816);
+    assert.equal(bmp._baseTexture.gpu, undefined);
+    assert.ok(bmp.context && bmp._canvas);
+    assert.equal(calls.length, 3, 'only once');
+    bmp.destroy();
+    assert.deepEqual(calls.slice(3), ['rt destroyed true', 'canvas texture destroyed']);
+
+    // other snapshots (save thumbnails) and failures use the stock code
+    rt = make();
+    rt.SceneManager.snap();
+    assert.deepEqual(calls, ['stock snap']);
+    rt.Graphics.app.renderer.render = () => { throw new Error('lost'); };
+    rt.SceneManager.snapForBackground();
+    assert.deepEqual(calls, ['stock snap', 'stock snap']);
+
+    // alpha conversion: native when available, PIXI's loop otherwise
+    const seen = [];
+    globalThis.__drNative = { unpremultiplyRgba: (a, b) => { seen.push(a.length, b.length); return true; } };
+    rt = make();
+    rt.PIXI.Extract.arrayPostDivide(new Uint8Array(8), new Uint8ClampedArray(8));
+    assert.deepEqual([seen, calls], [[8, 8], []]);
+    rt.PIXI.Extract.arrayPostDivide([0, 0, 0, 0], [0, 0, 0, 0]); // plain arrays
+    assert.deepEqual(calls, ['js loop']);
+    globalThis.__drNative = undefined;
+    rt = make();
+    rt.PIXI.Extract.arrayPostDivide(new Uint8Array(8), new Uint8ClampedArray(8));
+    assert.deepEqual(calls, ['js loop']);
+    mod.installFastScreenSnap({}); // nothing to patch
+    console.log('[PASS] MZ background snapshots stay on the GPU; other snapshots convert alpha natively');
+  } finally {
+    globalThis.__drNative = prev;
+  }
+}
+
+// FTKR_ExMessageWindow2: extra message windows are built at first use, in the stock drawing order
+{
+  const makeGame = (lazy) => {
+    const log2 = [];
+    class Box {
+      constructor(name) { this.name = name; this.children = []; }
+      addChild(c) { this.children.push(c); return c; }
+      addChildAt(c, i) { this.children.splice(i, 0, c); return c; }
+      removeChild(c) { this.children = this.children.filter((x) => x !== c); return c; }
+    }
+    function Scene_Base() {}
+    Scene_Base.prototype.updateChildren = function () { for (const c of [...this._windowLayer.children]) c.update?.(); };
+    function Scene_Map() { const b = new Box(); this.children = b.children; this._windowLayer = new Box(); }
+    Scene_Map.prototype = Object.create(Scene_Base.prototype);
+    for (const k of ['addChild', 'addChildAt']) Scene_Map.prototype[k] = Box.prototype[k];
+    Scene_Map.prototype.removeChild = Box.prototype.removeChild;
+    function Game_Message() { this.text = ''; this._last = false; }
+    Object.assign(Game_Message.prototype, {
+      isBusyBase() { return !!this.text; }, isFinishDisp() { return !!this._fin; }, isTerminate() { return !!this._term; },
+      firstText() { this._last = false; }, clear() { this.text = ''; }, windowMessageEx() { return this._window_MessageEx; },
+      terminate() { if (!this.isBusyBase()) return; this._fin = this._term = true; const w = this.windowMessageEx(); if (w) { this.text = ''; w.closed = true; log2.push(`closed ${w.id}`); } },
+    });
+    const data = [];
+    const rt = {
+      FTKR: { EMW: { scene: { startTerminate: 1 } } }, Scene_Base, Scene_Map, Game_Message, SceneManager: {},
+      $gameMessageEx: { window: (i) => (data[i] ??= new Game_Message()) },
+      Window_MessageEx: function Window_MessageEx(id) {
+        this.id = id; this.name = `w${id}`; log2.push(`new ${id}`);
+        this.msg = rt.$gameMessageEx.window(id);
+        if (lazy && !log2.immediate) assert.equal(this.msg.text, '', 'built with an empty message');
+        rt.SceneManager._scene.addChild(new Box(`name${id}`));
+        this.update = () => { if (this.msg.text && !this.shown) { this.shown = true; log2.push(`show ${id}`); } };
+      },
+    };
+    const { Window_MessageEx, $gameMessageEx, FTKR } = rt;
+    Scene_Map.prototype.createMessageExWindow = function (windowId) {
+      this._messageExWindows[windowId] = new Window_MessageEx(windowId);
+      $gameMessageEx.window(windowId)._window_MessageEx = this._messageExWindows[windowId];
+      FTKR.EMW.scene.startTerminate ? $gameMessageEx.window(windowId).terminate() : $gameMessageEx.window(windowId).firstText();
+      this._windowLayer.addChild(this._messageExWindows[windowId]);
+      this._windowLayer.addChild(new Box(`choice${windowId}`));
+    };
+    Scene_Map.prototype.createMessageExWindowAll = function () { this._messageExWindows = []; for (let i = 1; i <= 25; i++) this.createMessageExWindow(i); };
+    if (lazy) assert.equal(mod.installLazyExMessageWindows(rt), true);
+    const enter = () => {
+      const s = new Scene_Map();
+      rt.SceneManager._scene = s;
+      s.addChild(new Box('spriteset')); s.addChild(s._windowLayer); s._windowLayer.name = 'layer'; s._windowLayer.addChild(new Box('mapName'));
+      s.createMessageExWindowAll();
+      s._windowLayer.addChild(new Box('message')); s.addChild(new Box('nameBox')); s.addChild(new Box('fade'));
+      return s;
+    };
+    return { rt, enter, log2, msg: (i) => rt.$gameMessageEx.window(i) };
+  };
+  const names = (arr, ids) => arr.map((c) => c.name).filter((n) => !/^(w|choice|name)\d+$/.test(n) || ids.includes(Number(n.replace(/\D+/, ''))));
+  const a = makeGame(false);
+  const b = makeGame(true);
+  const [sa, sb] = [a.enter(), b.enter()];
+  assert.equal(b.log2.length, 0, 'nothing is built before it is used');
+  for (const [i, order] of [[7, [7]], [2, [2, 7]], [25, [2, 7, 25]], [3, [2, 3, 7, 25]]]) {
+    for (const [g, s] of [[a, sa], [b, sb]]) { g.msg(i).text = 'hello'; s.updateChildren(); }
+    assert.equal(b.log2.at(-1), `show ${i}`, 'shown in the same frame');
+    assert.deepEqual(names(sb._windowLayer.children, order), names(sa._windowLayer.children, order));
+    assert.deepEqual(names(sb.children, order), names(sa.children, order));
+  }
+  assert.equal(b.log2.filter((l) => l.startsWith('new')).length, 4);
+  // text set and closed again before any update
+  b.msg(9).text = 'x';
+  b.msg(9).terminate();
+  assert.equal(b.log2.at(-1), 'closed 9');
+  assert.equal(b.msg(9).text, '');
+  // next scene: an unfinished message gets its window at once, like the plugin does; old windows are not kept
+  b.log2.length = 0;
+  for (const i of [2, 3, 7, 9, 25]) Object.assign(b.msg(i), { text: '', _fin: false, _term: false });
+  b.msg(5).text = 'stays';
+  b.log2.immediate = true;
+  b.enter();
+  assert.deepEqual([...b.log2], ['new 5', 'closed 5']);
+  assert.equal(b.msg(7).windowMessageEx().id, 7, 'asking for a window builds it');
+  assert.equal(mod.installLazyExMessageWindows({}), false);
+  assert.equal(mod.installLazyExMessageWindows(b.rt), false, 'installed once');
+  console.log('[PASS] FTKR_ExMessageWindow2 windows are built when first used');
+}
+
+// DOM nodes serialize like real elements: Live2D plugins keep the game canvas in saved objects
+{
+  mod.createBrowserHost({ readText: () => null, exists: () => false }, (_p, s) => s, { width: 1280, height: 720, getContext: () => null }, { enableWebGL: false });
+  const doc = globalThis.document;
+  const canvas = doc.createElement('canvas');
+  doc.body.appendChild(doc.createElement('div'));
+  doc.body.appendChild(canvas);
+  assert.equal(JSON.stringify({ canvas, body: doc.body, n: 1 }), '{"canvas":{},"body":{},"n":1}');
+  console.log('[PASS] DOM nodes in save data');
+}
+
+// Live2D Cubism Core: native update, checked against the JavaScript one
+{
+  const code = `var M=function(){return{"exports":function(env,memory,table){var s="}'\\"",F=Math.fround,h=new Float32Array(memory.buffer);return{csmUpdateModel:function(a){h[a>>2]=F(h[a>>2]+1);}}}};}();globalThis.__core=M;`;
+  const wrapped = mod.wrapAsmFactory(code);
+  assert.notEqual(wrapped, code);
+  assert.equal(mod.wrapAsmFactory('var a = 1;'), 'var a = 1;');
+  (0, eval)(wrapped); // without the native helper
+  const memory = { buffer: new ArrayBuffer(64) };
+  const h = new Float32Array(memory.buffer);
+  const run = (native) => {
+    globalThis.__drNative = native;
+    assert.equal(mod.installAsmNative(globalThis), true);
+    (0, eval)(wrapped);
+    h.fill(0);
+    return globalThis.__core.exports({ memory }, memory, []);
+  };
+  let source = '';
+  let calls = 0;
+  const good = {
+    asmCompile: (src) => { source = src; return 1; },
+    asmCall: (_id, buf, p) => { calls++; new Float32Array(buf)[p >> 2] += 1; return true; },
+    bytesEqual: (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0,
+  };
+  let ex = run(good);
+  assert.ok(source.startsWith('function(env') && source.endsWith('}}}'));
+  for (let i = 0; i < 5; i++) ex.csmUpdateModel(8);
+  assert.deepEqual([h[2], calls], [5, 5]);
+  ex = run({ ...good, asmCall: (_id, buf, p) => { new Float32Array(buf)[p >> 2] += 2; return true; } });
+  for (let i = 0; i < 5; i++) ex.csmUpdateModel(8);
+  assert.equal(h[2], 5, 'a different result keeps the JavaScript core');
+  calls = 0;
+  ex = run({ ...good, asmCall: (id, buf, p) => (calls > 2 ? false : good.asmCall(id, buf, p)) });
+  for (let i = 0; i < 6; i++) ex.csmUpdateModel(8);
+  assert.equal(h[2], 6, 'continues in JavaScript');
+  ex = run({ ...good, asmCompile: () => 'not parsed' });
+  ex.csmUpdateModel(8);
+  assert.equal(h[2], 1);
+  delete globalThis.__drNative;
+  delete globalThis.__drAsmWrap;
+  assert.equal(mod.installAsmNative({}), false);
+  console.log('[PASS] Live2D core update runs native and falls back');
+}
+
+// MPP_MapLight: cached light gradients
+{
+  function Layer() {}
+  Layer.prototype._addNormalMapLidht = function(x, y, rgb, r, alpha) {
+        const size = 3;
+        const dx = x * size;
+        const dy = y * size;
+        const dr = r * size;
+        const bitmap = this.bitmap;
+        const context = bitmap.context;
+        const grad = context.createRadialGradient(dx, dy, 0, dx, dy, dr);
+        grad.addColorStop(0, 'rgba(%1,1)'.format(rgb));
+        grad.addColorStop(1, 'rgba(%1,0)'.format(rgb));
+        context.globalAlpha = alpha;
+        bitmap.drawCircle(dx, dy, dr, grad);
+        context.globalAlpha = 1;
+  };
+  let gradients = 0;
+  const draws = [];
+  const doc = { createElement: () => ({ getContext: () => ({ createRadialGradient: () => (gradients++, { addColorStop() {} }), beginPath() {}, arc() {}, fill() {} }) }) };
+  const layer = new Layer();
+  let dirty = 0;
+  layer.scale = { x: 16 };
+  layer.bitmap = { width: 60, height: 50, context: { globalAlpha: 1, drawImage(...a) { draws.push([this.globalAlpha, ...a.slice(5)]); } }, _setDirty() { dirty++; } };
+  assert.equal(mod.installFastMapLights(layer, doc), true);
+  assert.equal(mod.installFastMapLights(layer, doc), false);
+  const oldMap = globalThis.$gameMap;
+  globalThis.$gameMap = { tileWidth: () => 48 };
+  layer._addNormalMapLidht(4.5, 3, '1,2,3', 2, 0.5);
+  layer._addNormalMapLidht(5, 3, '1,2,3', 2, 0.25);
+  layer._addNormalMapLidht(-3, 3, '1,2,3', 2, 1); // outside
+  globalThis.$gameMap = oldMap;
+  assert.deepEqual(draws, [[0.5, 7.5, 3, 12, 12], [0.25, 9, 3, 12, 12]]);
+  assert.deepEqual([gradients, dirty, layer.bitmap.context.globalAlpha], [1, 2, 1]);
+  assert.equal(mod.installFastMapLights({ _addNormalMapLidht() {} }, doc), false);
+  console.log('[PASS] MPP_MapLight lights use cached gradients');
+}
+
+// Script commands are only replaced where the game's own function is known
+{
+  const first = "var script = this.currentCommand().parameters[0] + '\\n';";
+  const more = " while (this.nextEventCode() === 655) { this._index++; script += this.currentCommand().parameters[0] + '\\n'; } ";
+  const read = first + more;
+  const bug = ' if (BugTaisaku1) { if (script.match(/PIXI.BLEND_MODES.OVERLAY/)) { script = ""; } } //x\n';
+  const nupu = `function () { try { ${first}${bug}${more} eval(script); return true; } catch (e) { return true; } }`;
+  assert.equal(mod.scriptCommandKind(`function() { ${read} eval(script); return true; }`), 'stock');
+  assert.equal(mod.scriptCommandKind(`function() { ${read} try { eval(script); } catch (e) { Yanfly.Util.displayError(e, script, 'SCRIPT CALL ERROR'); } return true; }`), 'stock');
+  assert.equal(mod.scriptCommandKind(nupu), 'nupu');
+  assert.equal(mod.scriptCommandKind('function() { try { return _x.apply(this, arguments); } catch (e) { console.warn(`Error ${this._eventId}`); throw e; } }'), 'stock');
+  assert.equal(mod.scriptCommandKind('function() { try { return _x.apply(this, arguments); } catch (e) { return true; } }'), null);
+  assert.equal(mod.scriptCommandKind('function() { this.count++; return _x.call(this); }'), null);
+
+  // Ruins Seeker: errors in event scripts are ignored, the event goes on
+  function Interp() {}
+  Interp.prototype.currentCommand = function () { return { parameters: [this.script] }; };
+  Interp.prototype.nextEventCode = () => 0;
+  Interp.prototype.command355 = (0, eval)(`(${nupu})`);
+  globalThis.BugTaisaku1 = false;
+  const rt = { Game_Interpreter: Interp, Graphics: { frameCount: 0 }, $dataSystem: {}, SceneManager: {} };
+  mod.installMvCompat(rt, { isDirectGpu: () => true, getWebGLContext: () => null }, {});
+  const it = new Interp();
+  it.script = 'this.missingFunction();';
+  assert.equal(it.command355(), true);
+  it.script = 'this.value = 5;';
+  assert.equal(it.command355(), true);
+  assert.equal(it.value, 5);
+  delete globalThis.BugTaisaku1;
+  console.log('[PASS] Event script commands keep the error handling of the game');
+}
+
+// SceneManager.update that draws the scene itself: one drawing per update
+{
+  let renders = 0;
+  const SM = {
+    _scene: {}, _deltaTime: 1 / 60, requestUpdate() {}, updateInputData() {}, changeScene() {}, updateScene() {}, isSceneChanging: () => false,
+    update() { for (let i = 0; i < 2; i++) { this.updateMain(); } this.renderScene(); },
+    updateMain() {}, renderScene() { renders++; },
+  };
+  mod.installMvCompat({ SceneManager: SM, Graphics: { frameCount: 0, width: 640, height: 480 }, $dataSystem: {} }, { isDirectGpu: () => true, getWebGLContext: () => null }, {});
+  for (let i = 0; i < 5; i++) SM.update(1);
+  assert.equal(renders, 5);
+  assert.equal(mod.updateRendersItself('update() { this.updateMain(); }'), false);
+  console.log('[PASS] One drawing per frame when SceneManager.update draws too');
+}
+
+// The lighting blend mode leaves the screen's alpha alone
+{
+  const calls = [];
+  const gl = { ZERO: 0, ONE: 1, SRC_COLOR: 768, blendFuncSeparate: (...a) => calls.push(a.join()) };
+  const state = { blendModes: { 32: [0, 768] }, setBlendMode(v) { calls.push(`mode${v}`); } };
+  mod.keepScreenAlpha({ gl, state }, { KHAS_LIGHTING: 32 });
+  mod.keepScreenAlpha({ gl, state }, { KHAS_LIGHTING: 32 });
+  state.setBlendMode(1);
+  state.setBlendMode(32);
+  assert.deepEqual(calls, ['mode1', 'mode32', '0,768,0,1']);
+  mod.keepScreenAlpha({ gl, state: {} }, {});
+  console.log('[PASS] Lighting blend keeps the screen alpha');
+}
+
+// Ruins Seeker: HUD texts that are on screen unchanged are not set up again
+{
+  let plugin = 0;
+  function Game_Interpreter() {}
+  Game_Interpreter.prototype.pluginCommand = function () { plugin++; };
+  Game_Interpreter.prototype.SetPicStr = function (PicNo, moji, Size, setx, sety, opi) {
+    var opi = typeof opi !== 'undefined' ? opi : 255;
+    this.pluginCommand("D_TEXT_SETTING", ["FONT","MainFont"]);
+    var args = new Array(moji, String(Size));
+    this.pluginCommand("D_TEXT", args);
+    $gameScreen.showPicture(PicNo, "", 0, setx, sety, 100, 100, opi, 0);
+  };
+  function Game_Screen() { this.pics = {}; }
+  Object.assign(Game_Screen.prototype, {
+    clearDTextPicture() { this.dTextBackColor = null; },
+    picture(n) { return this.pics[n]; },
+    showPicture(n, name, o, x, y, sx, sy, op, b) { this.pics[n] = { _x: x, _y: y, _opacity: op, _scaleX: sx, _scaleY: sy, _duration: 0, _blendMode: b, _origin: o, _tone: null, _rotationSpeed: 0, _angle: 0 }; this.clearDTextPicture(); },
+  });
+  function Game_Map() { this._events = [null, { _starting: false, isStarting() { return this._starting; } }]; }
+  Game_Map.prototype.events = function () { throw new Error('list not needed'); };
+  Game_Map.prototype.isAnyEventStarting = function() {
+    return this.events().some(function(event) {
+        return event.isStarting();
+    });
+  };
+  function Game_Event() {}
+  Game_Event.prototype.isStarting = function() {
+    return this._starting;
+  };
+  const screen = new Game_Screen();
+  globalThis.$gameScreen = screen;
+  const rt = { Game_Interpreter, Game_Screen, Game_Map, Game_Event, $gameScreen: screen, Graphics: { frameCount: 0 } };
+  assert.deepEqual(mod.installFastPicText(rt), ['SetPicStr', 'isAnyEventStarting']);
+  const it = new Game_Interpreter();
+  const set = (...a) => { plugin = 0; it.SetPicStr(...a); return plugin; };
+  assert.equal(set(5, 'HP 10', 16, 3, 4), 2);
+  assert.equal(set(5, 'HP 10', 16, 3, 4), 0, 'unchanged');
+  assert.equal(set(5, 'HP 9', 16, 3, 4), 2, 'other text');
+  assert.equal(set(5, 'HP 9', 16, 8, 4), 2, 'other place');
+  screen.pics[5]._opacity = 100;
+  assert.equal(set(5, 'HP 9', 16, 8, 4), 2, 'picture was changed');
+  assert.equal(set(6, '\\weaponico[3]', 16, 8, 4), 2);
+  assert.equal(set(6, '\\weaponico[3]', 16, 8, 4), 0, 'fixed control code');
+  assert.equal(set(7, '\\v[3]', 16, 8, 4) + set(7, '\\v[3]', 16, 8, 4), 4, 'a variable may change');
+  screen.dTextBackColor = 'red';
+  assert.equal(set(6, '\\weaponico[3]', 16, 8, 4), 2, 'background color set before');
+  const map = new Game_Map();
+  assert.equal(map.isAnyEventStarting(), false);
+  map._events[1]._starting = true;
+  assert.equal(map.isAnyEventStarting(), true);
+  delete globalThis.$gameScreen;
+  console.log('[PASS] Unchanged HUD texts');
+}
+
+// Look Outside (FilterControllerMZ): the stock tile drawing was moved to _render
+{
+  const src = readFileSync(join(loaderDir, 'src', 'mz-compat.ts'), 'utf8');
+  assert.ok(src.includes("draws('render') ? 'render' : draws('_render') ? '_render' : null"));
+  assert.ok(src.includes('LayerProto[drawName] = function'));
+  function Layer() {}
+  const rt = { Tilemap: function () {}, PIXI: { Container: function () {} } };
+  rt.Tilemap.Layer = Layer;
+  rt.PIXI.Container.prototype.updateTransform = () => {};
+  assert.equal(mod.installMzIncrementalTilemap(rt), false, 'needs the fast layers');
+  console.log('[PASS] Tile layers drawn through _render');
+}
+
+// MZ: only new map rows and columns are painted; water tiles change in place
+{
+  function Container() { this.children = []; }
+  Container.prototype.updateTransform = function () {};
+  function Layer() { this._drRects = new Float32Array(7 * 9000); this._drCount = 0; this.touched = 0; }
+  Object.assign(Layer.prototype, {
+    clear() { this._drCount = 0; }, size() { return this._drCount; }, _drTouch() { this.touched++; },
+    addRect(...r) { this._drRects.set(r, this._drCount++ * 7); },
+  });
+  function Tilemap() {
+    Object.assign(this, { origin: { x: 0, y: 0 }, _margin: 20, tileWidth: 48, tileHeight: 48, width: 816, height: 624, _needsRepaint: true, animationFrame: 0, _lowerLayer: new Layer(), _upperLayer: new Layer() });
+  }
+  const P = Tilemap.prototype;
+  P.updateTransform = function () {
+    const ox = Math.ceil(this.origin.x);
+    const oy = Math.ceil(this.origin.y);
+    const startX = Math.floor((ox - this._margin) / this.tileWidth);
+    const startY = Math.floor((oy - this._margin) / this.tileHeight);
+    this._lowerLayer.x = startX * this.tileWidth - ox;
+    if (this._needsRepaint || this._lastStartX !== startX || this._lastStartY !== startY) {
+      this._addAllSpots(startX, startY);
+    }
+  };
+  let full = 0;
+  P._addAllSpots = function (startX, startY) {
+    full++;
+    this._drHasAnimTiles = false;
+    this._drAnim = [];
+    this._lowerLayer.clear();
+    this._upperLayer.clear();
+    for (let y = 0; y < 15; y++) for (let x = 0; x < 19; x++) this._addSpot(startX, startY, x, y);
+  };
+  const seen = [];
+  P._addSpot = function (startX, startY, x, y) {
+    const mx = startX + x;
+    const my = startY + y;
+    seen.push(`${mx},${my}`);
+    assert.equal(rt.$gameMap.canvasToMapX(x * 48), mx);
+    if (mx === 3 && my === 3) this._addAutotile(this._lowerLayer, 2048, x * 48, y * 48);
+    else this._lowerLayer.addRect(0, mx, my, x * 48, y * 48, 48, 48);
+  };
+  const paintAuto = function (layer, id, dx, dy) { layer.addRect(0, 1000 + this.animationFrame, 0, dx, dy, 48, 48); };
+  P._addAutotile = function (layer, id, dx, dy) { this._drHasAnimTiles = true; return mod.addAnimated(this, layer, id, dx, dy, paintAuto); };
+  P._sortChildren = function () {};
+  Tilemap.Layer = Layer;
+  Layer.prototype.__drFastLayer = true;
+  const rt = { Tilemap, PIXI: { Container }, $gameMap: { canvasToMapX: () => -99, canvasToMapY: () => -99, roundX: (x) => x, roundY: (y) => y } };
+  const gm = Object.create(rt.$gameMap);
+  rt.$gameMap = gm;
+  mod.installMzTilemapTrampoline(rt);
+  assert.equal(mod.installMzIncrementalTilemap(rt), true);
+  assert.equal(mod.installMzIncrementalTilemap(rt), false);
+  const tm = new Tilemap();
+  tm.updateTransform();
+  assert.deepEqual([full, seen.length], [1, 19 * 15]);
+  seen.length = 0;
+  tm.origin.x = 48;
+  tm.updateTransform();
+  assert.deepEqual([full, seen.length, new Set(seen).size], [1, 15, 15]);
+  assert.equal(tm._lowerLayer.x, -48 - 48, 'layer stays where it was painted');
+  tm.origin.x = 0;
+  seen.length = 0;
+  tm.updateTransform();
+  assert.equal(seen.length, 0, 'painted before');
+  tm.animationFrame = 1;
+  tm.updateTransform();
+  assert.deepEqual([full, tm._lowerLayer.touched], [1, 1]);
+  assert.ok(Array.from(tm._lowerLayer._drRects).includes(1001));
+  tm._needsRepaint = true;
+  tm.updateTransform();
+  assert.equal(full, 2);
+  tm.origin.x = 48 * 200;
+  tm.updateTransform();
+  assert.equal(full, 3, 'far away: new start');
+  assert.equal(Object.keys(gm).length, 0, 'nothing is left on $gameMap');
+  console.log('[PASS] MZ incremental tilemap painting');
+}
+
+// GradientWipe on canvas
+{
+  let maskAlpha = null;
+  const makeCanvas = () => ({
+    width: 0, height: 0,
+    getContext: () => ({
+      globalCompositeOperation: 'source-over', clearRect() {}, drawImage() {},
+      getImageData: (x, y, w, h) => {
+        const d = new Uint8ClampedArray(w * h * 4);
+        for (let i = 0; i < w * h; i++) d.set(i % w < w / 2 ? [0, 0, 0, 255] : [255, 255, 255, 255], i * 4);
+        return { data: d };
+      },
+      createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: (im) => { maskAlpha = [im.data[3], im.data[191 * 4 + 3]]; },
+    }),
+  });
+  function Sprite() {}
+  const rendered = [];
+  Sprite.prototype._renderCanvas = function () { rendered.push(this._texture); };
+  function GradientWipeFilter() {
+    this._gradientSprite = { bitmap: { width: 10, height: 10, _image: {}, isReady: () => true } };
+    this.softness = 100;
+    this.time = 355;
+  }
+  function Texture(b) { this.baseTexture = b; }
+  function BaseTexture(src) { this.source = src; }
+  const rt = { Sprite, PIXI: { filters: { GradientWipeFilter }, Texture, BaseTexture }, document: { createElement: makeCanvas } };
+  assert.equal(mod.installCanvasGradientWipe(rt), true);
+  assert.equal(mod.installCanvasGradientWipe(rt), false);
+  const sp = new Sprite();
+  const own = { _frame: { x: 0, y: 0, width: 560, height: 315 }, baseTexture: { source: {} } };
+  sp._texture = own;
+  sp._renderCanvas({});
+  assert.equal(rendered[0], own, 'no filter: unchanged');
+  sp._GWFilter = new GradientWipeFilter();
+  sp._renderCanvas({});
+  assert.notEqual(rendered[1], own);
+  assert.equal(sp._texture, own);
+  assert.deepEqual(maskAlpha, [255, 255], 'start of a fade-out: everything visible');
+  sp._GWFilter.time = 150;
+  sp._renderCanvas({});
+  assert.deepEqual(maskAlpha, [255, 0], 'bright parts of the gradient disappear first');
+  sp._GWFilter.time = 50;
+  sp._renderCanvas({});
+  assert.deepEqual(maskAlpha, [128, 0]);
+  sp._GWFilter.time = 0;
+  sp._renderCanvas({});
+  assert.equal(rendered.length, 4, 'nothing left to draw');
+  console.log('[PASS] GradientWipe works with the canvas renderer');
+}
+
+// MZ battles: work for invisible things
+{
+  let heavy = 0;
+  let visible = false;
+  const G = { frameCount: 1 };
+  function Sprite_BattleGridNode() { this.opacity = 0; }
+  Object.assign(Sprite_BattleGridNode.prototype, {
+    visibilityState: () => visible, maxOpacity() { heavy++; return 100; },
+    updateOpacity() { const v = this.visibilityState(); this.opacity += v ? 16 : -16; this.opacity = Math.max(0, Math.min(this.opacity, this.maxOpacity())); /* clamp */ },
+  });
+  function Game_Unit() { this._inBattle = true; }
+  Game_Unit.prototype.inBattle = function () { if (rt.SceneManager.isSceneParty()) return false; return VisuMZ.PartySystem.Game_Unit_inBattle.call(this); };
+  function Game_Troop() {}
+  const data = { party: {}, troop: { '1,2': [7] } };
+  Object.assign(Game_Troop.prototype, {
+    getBattleGridUnitNodePassiveStateData: (a) => data[a ? 'party' : 'troop'],
+    getBattleGridNodePassiveStateIDs(a, r, f) { heavy++; /* BattleManager.isGridNodeOccupied gridNodeForceShow */ return this.getBattleGridUnitNodePassiveStateData(a)[`${r},${f}`] || []; },
+  });
+  function Game_Enemy(d) { this.d = d; }
+  Object.assign(Game_Enemy.prototype, { enemy() { return this.d; }, isBattlerGrounded() { heavy++; return !!this.enemy().note.match(/<BATTLER SPRITE GROUNDED>/i); }, hasSvBattler() { return this.d.sv; } });
+  function Scene_Party() {}
+  const VisuMZ = { PartySystem: { Game_Unit_inBattle: function () { return this._inBattle; } } };
+  const S = function () {};
+  S.prototype.format = function () { return 'orig:' + arguments.length; };
+  const rt = { Graphics: G, Sprite_BattleGridNode, Game_Unit, Game_Troop, Game_Enemy, Scene_Party, VisuMZ, String: S,
+    SceneManager: { _scene: {}, isSceneParty() { return this._scene.constructor === Scene_Party; } } };
+  const done = mod.installFastBattle(rt);
+  assert.deepEqual(done, ['grid nodes', 'node states', 'format', 'inBattle', 'grounded']);
+  assert.deepEqual(mod.installFastBattle(rt), []);
+  const node = new Sprite_BattleGridNode();
+  node.updateOpacity();
+  assert.deepEqual([node.opacity, heavy], [0, 0]);
+  visible = true;
+  node.updateOpacity();
+  assert.deepEqual([node.opacity, heavy], [16, 1]);
+  visible = false;
+  node.updateOpacity();
+  assert.equal(node.opacity, 0);
+  const troop = new Game_Troop();
+  for (let i = 0; i < 100; i++) assert.deepEqual(troop.getBattleGridNodePassiveStateIDs(true, 1, 1), []);
+  heavy = 0;
+  assert.deepEqual(troop.getBattleGridNodePassiveStateIDs(true, 1, 1), []);
+  assert.equal(heavy, 0);
+  assert.deepEqual(troop.getBattleGridNodePassiveStateIDs(false, 1, 2), [7]);
+  const unit = new Game_Unit();
+  assert.equal(unit.inBattle(), true);
+  rt.SceneManager._scene = new Scene_Party();
+  assert.equal(unit.inBattle(), false);
+  const key = new String('%1,%2');
+  assert.equal(S.prototype.format.call(key, 3, 4), '3,4');
+  assert.equal(S.prototype.format.call(new String('%1'), 3), 'orig:1');
+  const foe = new Game_Enemy({ note: '<Battler Sprite Grounded>' });
+  heavy = 0;
+  assert.deepEqual([foe.isBattlerGrounded(), foe.isBattlerGrounded(), heavy], [true, true, 1]);
+  console.log('[PASS] MZ battle: invisible grid nodes and repeated checks');
+}
+
+// Event loops that only poll (no Wait) end after a few rounds per frame; loops with effects run unchanged
+{
+  function Interp(list) { this._list = list; this._index = 0; this._indent = 0; this._branch = {}; this._freezeChecker = 0; }
+  const P = Interp.prototype;
+  P.currentCommand = function () { return this._list[this._index]; };
+  P.nextEventCode = function () { const c = this._list[this._index + 1]; return c ? c.code : 0; };
+  P.isRunning = function () { return !!this._list; };
+  P.terminate = function () { this._list = null; };
+  P.executeCommand = function () { throw new Error('replaced'); };
+  P.skipBranch = function () { while (this._list[this._index + 1].indent > this._indent) this._index++; };
+  P.command111 = function () { const r = this._params[0](); this._branch[this._indent] = r; if (!r) this.skipBranch(); return true; };
+  P.command112 = function () { return true; };
+  P.command413 = function () { do { this._index--; } while (this.currentCommand().indent !== this._indent); return true; };
+  P.command113 = function () { while (this._index < this._list.length - 1) { this._index++; if (this.currentCommand().code === 413 && this.currentCommand().indent < this._indent) break; } return true; };
+  P.command122 = function () { this._params[0](); return true; };
+  P.command355 = function () { return true; };
+  P.checkFreeze = function () { if (this._frameCount !== rt.Graphics.frameCount) { this._frameCount = rt.Graphics.frameCount; this._freezeChecker = 0; } return this._freezeChecker++ >= 100000; };
+  P.update = function () { while (this.isRunning()) { if (!this.executeCommand()) break; if (this.checkFreeze()) break; } };
+  P.updateWait = () => false; P.updateChild = () => false;
+  const rt = { Game_Interpreter: Interp, Graphics: { width: 816, height: 624, frameCount: 1 }, $dataSystem: {}, SceneManager: { _scene: {} } };
+  mod.installMvCompat(rt, { isDirectGpu: () => true, getWebGLContext: () => null }, {});
+  let pressed = false;
+  let done = 0;
+  let tests = 0;
+  const poll = [
+    { code: 112, indent: 0, parameters: [] },
+    { code: 111, indent: 1, parameters: [() => { tests++; return pressed; }] },
+    { code: 113, indent: 2, parameters: [] },
+    { code: 0, indent: 2, parameters: [] },
+    { code: 412, indent: 1, parameters: [] },
+    { code: 0, indent: 1, parameters: [] },
+    { code: 413, indent: 0, parameters: [] },
+    { code: 122, indent: 0, parameters: [() => { done++; }] },
+    { code: 0, indent: 0, parameters: [] },
+  ];
+  const it = new Interp(poll);
+  for (let f = 0; f < 5; f++) { rt.Graphics.frameCount++; it.update(); }
+  assert.ok(tests >= 5 && tests <= 5 * 103, `polls a little every frame (${tests})`);
+  assert.ok(it.isRunning() && done === 0);
+  pressed = true;
+  rt.Graphics.frameCount++;
+  it.update();
+  assert.equal(done, 1, 'reacts in the same frame as the input');
+  assert.equal(it.isRunning(), false);
+
+  // a loop that changes something finishes within one frame, as before
+  let n = 0;
+  const work = new Interp([
+    { code: 112, indent: 0, parameters: [] },
+    { code: 122, indent: 1, parameters: [() => { n++; }] },
+    { code: 111, indent: 1, parameters: [() => n >= 5000] },
+    { code: 113, indent: 2, parameters: [] },
+    { code: 0, indent: 2, parameters: [] },
+    { code: 412, indent: 1, parameters: [] },
+    { code: 0, indent: 1, parameters: [] },
+    { code: 413, indent: 0, parameters: [] },
+    { code: 0, indent: 0, parameters: [] },
+  ]);
+  rt.Graphics.frameCount++;
+  work.update();
+  assert.deepEqual([n, work.isRunning()], [5000, false]);
+  console.log('[PASS] Polling event loops yield to the next frame');
+}
+
+// Logged errors keep their message (the runtime's stacks do not contain it)
+{
+  const e = new TypeError('x is not a function');
+  e.stack = '    at eval (unknown)';
+  assert.equal(mod.errorText(e), 'TypeError: x is not a function\n    at eval (unknown)');
+  e.stack = 'TypeError: x is not a function\n    at a';
+  assert.equal(mod.errorText(e), e.stack);
+  e.stack = undefined;
+  assert.equal(mod.errorText(e), 'TypeError: x is not a function');
+  assert.equal(mod.errorText('text'), 'text');
+  console.log('[PASS] Logged errors include their message');
+}
+
+// Native UTF-8 decoding: used for larger texts, with the JavaScript decoder as the fallback
+{
+  const prev = globalThis.__drNative;
+  try {
+    const text = 'ab'.repeat(50) + 'あé😀';
+    const bytes = new TextEncoder().encode(text);
+    const withBom = new Uint8Array([0xef, 0xbb, 0xbf, ...bytes]);
+    const seen = [];
+    globalThis.__drNative = { decodeUtf8: (b, start) => { seen.push([b.length, start]); return 'native'; } };
+    assert.equal(mod.decodeUtf8Safe(bytes), 'native');
+    assert.equal(mod.decodeUtf8Safe(withBom, true), 'native');
+    assert.deepEqual(seen, [[bytes.length, 0], [withBom.length, 3]], 'the BOM is skipped');
+    assert.equal(mod.decodeUtf8Safe(new Uint8Array([0x41])), 'A', 'short texts stay in JavaScript');
+    for (const fn of [() => undefined, () => { throw new Error('native'); }]) {
+      globalThis.__drNative = { decodeUtf8: fn };
+      assert.equal(mod.decodeUtf8Safe(bytes), text);
+      assert.equal(mod.decodeUtf8Safe(withBom, true), text);
+    }
+    globalThis.__drNative = undefined;
+    assert.equal(mod.decodeUtf8Safe(bytes), text);
+    console.log('[PASS] Native UTF-8 decoding with JavaScript fallback');
+  } finally {
+    globalThis.__drNative = prev;
+  }
+}
+
+// Native save codec: used for the stock LZString, the game's own code handles everything it declines
+{
+  const prev = globalThis.__drNative;
+  try {
+    const files = new Map();
+    const sw = {
+      statSync: (p) => (files.has(p) ? {} : null),
+      readFileSync: (p) => (files.has(p) ? new TextEncoder().encode(files.get(p)).buffer : null),
+      writeFileSync: (p, d) => files.set(p, d),
+      removeSync: (p) => files.delete(p),
+      readDirSync: () => [], mkdirSync() {},
+    };
+    let jsCalls = 0;
+    const enc = (e) => `lz${[...String(e)].map((ch) => ch.codePointAt(0)).join('.')}`;
+    const dec = (e) => String.fromCodePoint(...e.slice(2).split('.').map(Number));
+    const codec = () => ({
+      key: 1,
+      compressToBase64: function (e) { jsCalls++; return this.key && enc(e); },
+      decompressFromBase64: function (e) { jsCalls++; return this.key && dec(e); },
+    });
+    let nativeMode = 'ok';
+    const run = (fn) => (v) => {
+      if (nativeMode === 'throw') throw new Error('native');
+      return nativeMode === 'decline' ? undefined : fn(v);
+    };
+    globalThis.__drNative = { lzStringCompressBase64: run(enc), lzStringDecompressBase64: run(dec) };
+
+    // the real order: codec, then wrappers (profiler, RetryBattle), then the save manager
+    const rt = { StorageManager: {}, LZString: codec() };
+    assert.equal(mod.installNativeSaveCodec(rt.LZString), true);
+    let profiled = 0;
+    const inner = rt.LZString.compressToBase64;
+    rt.LZString.compressToBase64 = function () { profiled++; return inner.apply(this, arguments); };
+    mod.installSdSaves(rt, sw, 'sdmc:/game/save');
+    jsCalls = 0;
+    rt.StorageManager.save(1, 'abc');
+    assert.equal(files.get('sdmc:/game/save/file1.rpgsave'), enc('abc'));
+    assert.deepEqual([jsCalls, profiled], [0, 1], 'native codec, and later wrappers still see the call');
+    // codec wrapped before installSdSaves sees it (this hid the source text and disabled the native codec)
+    const late = { StorageManager: {}, LZString: codec() };
+    const lateComp = late.LZString.compressToBase64;
+    late.LZString.compressToBase64 = function () { return lateComp.apply(this, arguments); };
+    mod.installSdSaves(late, sw, 'sdmc:/game3/save');
+    jsCalls = 0;
+    late.StorageManager.save(1, 'abc');
+    assert.equal(jsCalls, 0);
+
+    for (const m of ['decline', 'throw']) {
+      nativeMode = m;
+      jsCalls = 0;
+      assert.equal(rt.LZString.compressToBase64('abc'), enc('abc'), m);
+      assert.equal(rt.LZString.decompressFromBase64(enc('abc')), 'abc', m);
+      assert.equal(jsCalls, 2, m);
+    }
+    nativeMode = 'ok';
+    jsCalls = 0;
+    rt.LZString.compressToBase64(null);
+    assert.equal(jsCalls, 1, 'non-strings keep the game behaviour');
+    // another format (other LZString version, plugin that encrypts saves) is left alone
+    const other = { StorageManager: {}, LZString: { compressToBase64: (e) => `o${enc(e)}`, decompressFromBase64: (e) => dec(e.slice(1)) } };
+    mod.installSdSaves(other, sw, 'sdmc:/game2/save');
+    assert.equal(other.LZString.compressToBase64('abc'), `o${enc('abc')}`);
+    assert.equal(mod.installNativeSaveCodec(undefined), false);
+    console.log('[PASS] Native save codec with fallback to the game code');
+  } finally {
+    globalThis.__drNative = prev;
+  }
+}
+
+// Encrypted images requested before System.json is loaded (BB_WindowSelector3) are loaded again afterwards
+{
+  const makeGame = () => {
+    const Decrypter = { hasEncryptedImages: false, checkImgIgnore: (u) => u === 'img/system/Window.png' };
+    function Bitmap(url) { this._url = url; this._loadingState = 'pending'; this.loads = []; }
+    Bitmap.prototype._requestImage = function (url) {
+      const enc = Decrypter.hasEncryptedImages && !Decrypter.checkImgIgnore(url);
+      this.loads.push(enc ? 'encrypted' : 'plain');
+      this._loadingState = enc ? 'decrypting' : 'requesting';
+    };
+    Bitmap.prototype._onError = function () { this._loadingState = 'error'; };
+    function SceneBoot() {}
+    SceneBoot.loadSystemImages = function () {};
+    const rt = { Bitmap, Decrypter, Scene_Boot: SceneBoot, Graphics: { width: 816, height: 624, frameCount: 0 }, $dataSystem: {} };
+    mod.installMvCompat(rt, { isDirectGpu: () => true, getWebGLContext: () => null }, {});
+    return rt;
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+  // ThroughFailedToLoad attaches a second error listener and then pretends that the image is loaded
+  const fail = (b) => { b._onError(); b._onError(); };
+
+  // a) the request fails before System.json arrives
+  let g = makeGame();
+  let early = new g.Bitmap('img/system/Window2.png');
+  early._requestImage(early._url);
+  fail(early);
+  early._loadingState = 'loaded';
+  await tick();
+  assert.deepEqual(early.loads, ['plain'], 'no retry before the game knows about encryption');
+  g.Decrypter.hasEncryptedImages = true;
+  g.Scene_Boot.loadSystemImages();
+  assert.deepEqual(early.loads, ['plain', 'encrypted']);
+  assert.equal(early._loadingState, 'decrypting', 'the game waits for the image again');
+  fail(early); // a really missing file is not retried forever
+  await tick();
+  g.Scene_Boot.loadSystemImages();
+  assert.deepEqual(early.loads, ['plain', 'encrypted']);
+
+  // b) the request fails after System.json arrived
+  g = makeGame();
+  early = new g.Bitmap('img/system/Window3.png');
+  early._requestImage(early._url);
+  g.Decrypter.hasEncryptedImages = true;
+  g.Scene_Boot.loadSystemImages();
+  fail(early);
+  await tick();
+  assert.deepEqual(early.loads, ['plain', 'encrypted']);
+  assert.equal(early._loadingState, 'decrypting');
+
+  // c) unencrypted games and ignored files behave as before
+  g = makeGame();
+  early = new g.Bitmap('img/system/Missing.png');
+  early._requestImage(early._url);
+  fail(early);
+  g.Scene_Boot.loadSystemImages();
+  await tick();
+  assert.deepEqual(early.loads, ['plain']);
+  console.log('[PASS] Encrypted images requested before System.json are loaded again');
 }
 
 // Font files the game never declares are drawn with the default font (as on PC), declared ones keep theirs

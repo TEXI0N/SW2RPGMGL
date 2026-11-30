@@ -20,6 +20,59 @@ function fallbackSlotFilename(id: unknown): string {
   return `custom_${safe}.rpgsave`;
 }
 
+/**
+ * Native LZString Base64 codec (nxjs-switch2/source/lz-switch.h). It returns undefined when it cannot or should
+ * not handle the input; the game's own code then does it. Must run before anything else wraps the LZString
+ * functions (RetryBattle snapshot, profiler), so that those still see every call.
+ */
+export function installNativeSaveCodec(codec: any): boolean {
+  const native = (globalThis as any).__drNative;
+  if (
+    !codec || codec.__drNativeLzWired ||
+    typeof codec.compressToBase64 !== 'function' || typeof codec.decompressFromBase64 !== 'function' ||
+    typeof native?.lzStringCompressBase64 !== 'function' || typeof native?.lzStringDecompressBase64 !== 'function'
+  ) return false;
+  const nativeCompress = native.lzStringCompressBase64;
+  const nativeDecompress = native.lzStringDecompressBase64;
+  // Compare results instead of looking at the source: other LZString versions, or plugins that encrypt saves,
+  // have a different format and stay untouched.
+  try {
+    for (const sample of ['{"a":1}', `[null,{"名前":"セーブ é","n":${'12,'.repeat(90)}0}]`, '\u0000\uffff\ud83d\ude00x']) {
+      const packed = codec.compressToBase64(sample);
+      if (nativeCompress(sample) !== packed || nativeDecompress(packed) !== sample) {
+        log('[saves] save codec of this game differs from stock MV; native codec not used');
+        return false;
+      }
+    }
+  } catch (err) {
+    log(`[saves] native codec check failed: ${String(err)}`);
+    return false;
+  }
+  codec.__drNativeLzWired = true;
+  const origComp = codec.compressToBase64.bind(codec);
+  codec.compressToBase64 = (input: any) => {
+    if (typeof input === 'string') {
+      try {
+        const out = nativeCompress(input);
+        if (typeof out === 'string') return out;
+      } catch { /* use the game's encoder */ }
+    }
+    return origComp(input);
+  };
+  const origDec = codec.decompressFromBase64.bind(codec);
+  codec.decompressFromBase64 = (input: any) => {
+    if (typeof input === 'string') {
+      try {
+        const out = nativeDecompress(input);
+        if (typeof out === 'string') return out;
+      } catch { /* use the game's decoder */ }
+    }
+    return origDec(input);
+  };
+  log('[saves] native C++ LZString Base64 codec enabled');
+  return true;
+}
+
 export function installSdSaves(
   runtime: Record<string, any>,
   sw: SwitchApi,
@@ -123,47 +176,7 @@ export function installSdSaves(
     slotCache.set(path, val);
   };
 
-  // Wire native C++ LZString Base64 codec (`$.lzStringCompressBase64` / `$.lzStringDecompressBase64`)
-  // when running on Switch 2 with stock RPG Maker MV LZString (~200x faster than jitless JS).
-  const nativeInit = (globalThis as any).$;
-  const nativeCompress = typeof nativeInit?.lzStringCompressBase64 === 'function'
-    ? nativeInit.lzStringCompressBase64.bind(nativeInit)
-    : null;
-  const nativeDecompress = typeof nativeInit?.lzStringDecompressBase64 === 'function'
-    ? nativeInit.lzStringDecompressBase64.bind(nativeInit)
-    : null;
-  if ((nativeCompress || nativeDecompress) && !codec.__drNativeLzWired) {
-    const compSrc = String(codec.compressToBase64 || '');
-    const decSrc = String(codec.decompressFromBase64 || '');
-    const isStockMvLz = compSrc.includes('_keyStr') && decSrc.includes('_keyStr');
-    if (isStockMvLz) {
-      codec.__drNativeLzWired = true;
-      if (nativeCompress) {
-        const origComp = codec.compressToBase64.bind(codec);
-        codec.compressToBase64 = (input: any) => {
-          if (input == null) return '';
-          try {
-            return nativeCompress(String(input));
-          } catch {
-            return origComp(input);
-          }
-        };
-      }
-      if (nativeDecompress) {
-        const origDec = codec.decompressFromBase64.bind(codec);
-        codec.decompressFromBase64 = (input: any) => {
-          if (input == null) return '';
-          if (input === '') return null;
-          try {
-            return nativeDecompress(String(input));
-          } catch {
-            return origDec(input);
-          }
-        };
-      }
-      log('[saves] native C++ LZString Base64 codec enabled');
-    }
-  }
+  installNativeSaveCodec(codec);
 
   // Keep plugin-chained localFilePath intact (SoundTest.rpgsave, achievements.rpgsave, etc.)
   manager.localFilePath = (id: any) => resolveSlotPath(id);

@@ -8,6 +8,7 @@ import { runGameSelect } from './game-select';
 import { discoverGames, engineFullLabel, findMkxpzNroPath, inspectSingleMvGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
 import {
+  errorText,
   SW2RPGMGL_VERSION,
   getLogPath,
   getSwitch,
@@ -24,13 +25,15 @@ import {
   detectMvWebGLReason,
   extractIndexScripts,
   installMvCompat,
+  installTilemapTrampoline,
   mountIndexHtmlCanvases,
   registerFontFamilySync,
   registerGameFonts,
 } from './mv-compat';
 import { installNodeCompat } from './node-compat';
 import { createOverlay } from './overlay';
-import { installSdSaves } from './saves';
+import { installAsmNative } from './asm-native';
+import { installNativeSaveCodec, installSdSaves } from './saves';
 import { createWebGLSplash, type WebGLSplash } from './webgl-splash';
 
 declare const screen: any;
@@ -213,6 +216,7 @@ async function launchGame(
     filterMode: game.config.filterMode ?? 'auto',
   });
 
+  installAsmNative(globalThis);
   const scriptPreparer = createScriptPreparer(game.config.skipPlugins);
   const host = createBrowserHost(assets, scriptPreparer, screen, {
     gameTitle: title,
@@ -347,6 +351,7 @@ async function launchGame(
     await host.loadScript(scriptPath);
     // As soon as rpg_core.js defines Graphics (before any plugin runs), make Graphics.loadFont register the
     // game's font under the requested family name (the stock version injects a CSS @font-face rule).
+    installTilemapTrampoline(globalThis);
     const G = (globalThis as any).Graphics;
     if (G && typeof G.loadFont === 'function' && !G.__drLoadFontPatched) {
       G.__drLoadFontPatched = true;
@@ -367,6 +372,7 @@ async function launchGame(
   const runtime = globalThis as any;
   logRuntimeDiagnostics(runtime, { skippedScripts: host.getSkippedScripts?.() });
   const input = createInputBridge();
+  installNativeSaveCodec(runtime.LZString); // before installMvCompat wraps LZString
   installMvCompat(runtime, host, {
     audioSupport,
     fastMenu: game.config.fastMenu !== false,
@@ -445,12 +451,12 @@ async function boot(): Promise<void> {
     globalThis.addEventListener('unhandledrejection', (ev: any) => {
       try { ev?.preventDefault?.(); } catch { /* ignore */ }
       const reason = ev?.reason;
-      log(`[unhandledrejection] ${reason instanceof Error ? reason.stack || reason.message : String(reason)}`);
+      log(`[unhandledrejection] ${errorText(reason)}`);
     });
     globalThis.addEventListener('error', (ev: any) => {
       try { ev?.preventDefault?.(); } catch { /* ignore */ }
       const err = ev?.error;
-      log(`[error] ${err instanceof Error ? err.stack || err.message : String(ev?.message ?? ev)}`);
+      log(`[error] ${err instanceof Error ? errorText(err) : String(ev?.message ?? ev)}`);
     });
   }
 

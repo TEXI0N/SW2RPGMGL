@@ -12,9 +12,12 @@
  *  - Direct GPU screen rendering & MV performance fast-paths (`WindowLayer`, `ScreenSprite`,
  *    `Tilemap` toroidal cache, fast zero-alloc `rotateHue`, `Sprite_Character` revision caching)
  */
+import { wrapAsmFactory } from './asm-native';
+import { installCanvasGradientWipe } from './gradient-wipe';
+import { installFastPicText } from './pic-text';
 import type { AssetReader } from './assets';
 import { declareFontFamily, syncCanvas2DPluginPrototypes, type BrowserHost, type ScriptFilter } from './browser-host';
-import { getSwitch, log } from './log';
+import { errorText, getSwitch, log } from './log';
 
 /** Default plugins that are PC/editor-only or replaced by native Switch 2 C++ subsystems. */
 export const DEFAULT_SKIPPED_PLUGINS = new Set([
@@ -295,6 +298,249 @@ export function installFastRetrySnapshot(runtime: any): boolean {
     }
   };
   return true;
+}
+
+/**
+ * FTKR_ExMessageWindow2 builds all its extra message windows (25 in Nightmare Knight, each with choice, number,
+ * item, gold and name window: 158 windows, ~330 ms) on every map change, battle and return from a menu, and
+ * updates them every frame. They are now built when their message is first used: in the same frame, before the
+ * windows update, and at the same place in the drawing order.
+ */
+export function installLazyExMessageWindows(runtime: any): boolean {
+  const EMW = runtime?.FTKR?.EMW;
+  const SceneBase = runtime?.Scene_Base?.prototype;
+  const Message = runtime?.Game_Message?.prototype;
+  if (
+    !EMW || EMW.__drLazyWindows || !SceneBase || !Message || typeof runtime.Window_MessageEx !== 'function' ||
+    typeof SceneBase.updateChildren !== 'function' || typeof Message.windowMessageEx !== 'function' ||
+    typeof Message.isBusyBase !== 'function' || typeof Message.isFinishDisp !== 'function' ||
+    typeof Message.isTerminate !== 'function' || typeof Message.clear !== 'function'
+  ) return false;
+  const scenes = [runtime.Scene_Map, runtime.Scene_Battle]
+    .map((s: any) => s?.prototype)
+    .filter((p: any) => p && typeof p.createMessageExWindow === 'function' &&
+      /new Window_MessageEx\(/.test(Function.prototype.toString.call(p.createMessageExWindow)));
+  if (!scenes.length) return false;
+  EMW.__drLazyWindows = true;
+
+  // Never stored on game objects: scene -> where its extra windows belong, message -> id still to build
+  interface Pending { layerAfter: any; sceneAfter: any; create: (id: number) => void; ids: Map<any, number> }
+  const pendingOf = new WeakMap<object, Pending>();
+  // id of the extra message window that a window belongs to
+  const exId = new WeakMap<object, number>();
+  const last = (arr: any[] | undefined) => (arr && arr.length ? arr[arr.length - 1] : null);
+
+  // Put `added` behind `after` and behind the windows of smaller ids that follow it.
+  const place = (parent: any, added: any[], after: any, id: number) => {
+    for (const child of added) parent.removeChild(child);
+    const anchor = after ? parent.children.indexOf(after) : -1;
+    if (after && anchor < 0) { // gone: on top, like a normal addChild
+      for (const child of added) parent.addChild(child);
+      return;
+    }
+    let at = anchor + 1;
+    while (at < parent.children.length) {
+      const other = exId.get(parent.children[at]);
+      if (other === undefined || other >= id) break;
+      at++;
+    }
+    for (const child of added) parent.addChildAt(child, at++);
+  };
+
+  const build = (scene: any, message: any, id: number, p: Pending, late: boolean) => {
+    p.ids.delete(message);
+    let saved: any = null;
+    const layer = scene._windowLayer;
+    const oldLayer = new Set(layer.children);
+    const oldScene = new Set(scene.children);
+    if (late) {
+      // Build it as at scene start: with an empty message (the choice list cannot be constructed while there
+      // are choices) and without ending the message that is about to be shown.
+      saved = { ...message };
+      message.clear();
+      message.terminate = message.firstText = () => {};
+    }
+    try {
+      p.create.call(scene, id);
+    } finally {
+      if (late) {
+        delete message.terminate;
+        delete message.firstText;
+        Object.assign(message, saved, { _window_MessageEx: message._window_MessageEx });
+      }
+    }
+    const newLayer = layer.children.filter((c: any) => !oldLayer.has(c));
+    const newScene = scene.children.filter((c: any) => !oldScene.has(c));
+    for (const c of newLayer) exId.set(c, id);
+    for (const c of newScene) exId.set(c, id);
+    place(layer, newLayer, p.layerAfter, id);
+    if (newScene.length) place(scene, newScene, p.sceneAfter, id); // name boxes
+  };
+  const inUse = (message: any) => message.isBusyBase() || message.isFinishDisp() || message.isTerminate();
+
+  for (const proto of scenes) {
+    const create = proto.createMessageExWindow;
+    proto.createMessageExWindow = function (id: number) {
+      const message = runtime.$gameMessageEx.window(id);
+      let p = pendingOf.get(this);
+      if (!p) {
+        p = { layerAfter: last(this._windowLayer.children), sceneAfter: last(this.children), create, ids: new Map() };
+        pendingOf.set(this, p);
+      }
+      if (inUse(message) || runtime.SceneManager?._scene !== this) {
+        build(this, message, id, p, false);
+        return;
+      }
+      this._messageExWindows[id] = null;
+      message._window_MessageEx = null;
+      if (EMW.scene?.startTerminate) message.terminate();
+      else message.firstText();
+      p.ids.set(message, id);
+    };
+    const createAll = proto.createMessageExWindowAll;
+    if (typeof createAll === 'function') {
+      proto.createMessageExWindowAll = function () {
+        pendingOf.delete(this);
+        return createAll.apply(this, arguments);
+      };
+    }
+  }
+
+  const updateChildren = SceneBase.updateChildren;
+  SceneBase.updateChildren = function () {
+    const p = pendingOf.get(this);
+    if (p && p.ids.size) {
+      let ready: any[] | null = null;
+      for (const message of p.ids.keys()) if (inUse(message)) (ready ??= []).push(message);
+      if (ready) for (const message of ready) build(this, message, p.ids.get(message)!, p, true);
+    }
+    return updateChildren.apply(this, arguments);
+  };
+
+  // The plugin closes a message through its window, possibly in the frame its text was set.
+  const windowOf = Message.windowMessageEx;
+  Message.windowMessageEx = function () {
+    if (!this._window_MessageEx) {
+      const scene = runtime.SceneManager?._scene;
+      const p = scene && pendingOf.get(scene);
+      const id = p?.ids.get(this);
+      if (p && id !== undefined) build(scene, this, id, p, true);
+    }
+    return windowOf.apply(this, arguments);
+  };
+  log('[compat] FTKR_ExMessageWindow2: extra message windows are built when first used');
+  return true;
+}
+
+/**
+ * A browser's screen buffer has no alpha channel, the one here does. KhasUltraLighting's blend mode (ZERO, SRC_COLOR)
+ * multiplies that alpha too, and PIXI v4's additive blending scales the background by it: dark boxes around attack
+ * effects in Ruins Seeker.
+ */
+export function keepScreenAlpha(renderer: any, modes: any): void {
+  const gl = renderer?.gl;
+  const st = renderer?.state;
+  const mode = modes?.KHAS_LIGHTING;
+  if (!gl || !st || mode === undefined || typeof st.setBlendMode !== 'function' || st.__drKeepAlpha) return;
+  const func = st.blendModes?.[mode];
+  if (!func || func[0] !== gl.ZERO || func[1] !== gl.SRC_COLOR || typeof gl.blendFuncSeparate !== 'function') return;
+  st.__drKeepAlpha = true;
+  const orig = st.setBlendMode;
+  st.setBlendMode = function (value: number) {
+    const res = orig.apply(this, arguments);
+    if (value === mode) gl.blendFuncSeparate(gl.ZERO, gl.SRC_COLOR, gl.ZERO, gl.ONE);
+    return res;
+  };
+}
+
+export function updateRendersItself(source: string): boolean {
+  const main = source.indexOf('this.updateMain()');
+  return main >= 0 && source.indexOf('this.renderScene()', main) > main;
+}
+
+/** Right after rpg_core.js: lets the compat layer replace ShaderTilemap.updateTransform even if a plugin wraps it. */
+export function installTilemapTrampoline(runtime: any): void {
+  const proto = runtime.ShaderTilemap?.prototype;
+  if (!proto || runtime.__drTmTrampoline || !Object.prototype.hasOwnProperty.call(proto, 'updateTransform')) return;
+  const tramp: any = { impl: proto.updateTransform, fn: null };
+  tramp.fn = proto.updateTransform = function () {
+    return tramp.impl.apply(this, arguments);
+  };
+  runtime.__drTmTrampoline = tramp;
+}
+
+/** MPP_MapLight's DarknessLayer (a closure class): replace its per-frame gradients. Returns true once. */
+export function installFastMapLights(layer: any, doc: any): boolean {
+  const proto = layer && Object.getPrototypeOf(layer);
+  const orig = proto?._addNormalMapLidht;
+  if (typeof orig !== 'function' || proto.__drFastLights || typeof doc?.createElement !== 'function') return false;
+  const src = Function.prototype.toString.call(orig).replace(/\s+/g, '');
+  if (
+    !src.includes('createRadialGradient(dx,dy,0,dx,dy,dr)') || !src.includes("addColorStop(0,'rgba(%1,1)'") ||
+    !src.includes("addColorStop(1,'rgba(%1,0)'") || !src.includes('bitmap.drawCircle(dx,dy,dr,grad)')
+  ) return false;
+  proto.__drFastLights = true;
+  const R = 64;
+  const images = new Map<string, any>();
+  const image = (rgb: string): any => {
+    let c = images.get(rgb);
+    if (c === undefined) {
+      c = doc.createElement('canvas');
+      c.width = c.height = R * 2;
+      const ctx = c.getContext?.('2d');
+      if (ctx) {
+        const g = ctx.createRadialGradient(R, R, 0, R, R, R);
+        g.addColorStop(0, `rgba(${rgb},1)`);
+        g.addColorStop(1, `rgba(${rgb},0)`);
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(R, R, R, 0, Math.PI * 2, false);
+        ctx.fill();
+      } else c = null;
+      images.set(rgb, c);
+    }
+    return c;
+  };
+  proto._addNormalMapLidht = function (x: number, y: number, rgb: string, r: number, alpha: number) {
+    const bitmap = this.bitmap;
+    const ctx = bitmap?.context;
+    const tw = runtimeTileWidth(this);
+    const img = ctx && tw > 0 ? image(rgb) : null;
+    if (!img || typeof bitmap._setDirty !== 'function') return orig.apply(this, arguments);
+    const dr = r * tw;
+    const left = x * tw - dr;
+    const top = y * tw - dr;
+    if (left >= bitmap.width || top >= bitmap.height || left + dr * 2 <= 0 || top + dr * 2 <= 0) return;
+    ctx.globalAlpha = alpha;
+    ctx.drawImage(img, 0, 0, R * 2, R * 2, left, top, dr * 2, dr * 2);
+    ctx.globalAlpha = 1;
+    bitmap._setDirty();
+  };
+  return true;
+}
+
+/** Pixels per tile of a darkness layer: its bitmap is scaled up to the tile size. */
+function runtimeTileWidth(layer: any): number {
+  const size = (globalThis as any).$gameMap?.tileWidth?.() / layer.scale?.x;
+  return Number.isFinite(size) ? Math.round(size * 1000) / 1000 : 0;
+}
+
+/**
+ * Whether a Game_Interpreter.command355 (Script) may be replaced by the compiled version: MV's own code, YEP's
+ * try/catch, NupuSetting's (Ruins Seeker: errors are ignored), or a wrapper that only logs and rethrows errors.
+ */
+export function scriptCommandKind(source: string): 'stock' | 'nupu' | null {
+  let s = source.replace(/\/\*[^]*?\*\//g, '').replace(/\/\/[^\n]*/g, '').replace(/\s+/g, '').replace(/"/g, "'");
+  const bug = "if(BugTaisaku1){if(script.match(/PIXI.BLEND_MODES.OVERLAY/)){script='';}}";
+  const read = "varscript=this.currentCommand().parameters[0]+'\\n';";
+  const more = "while(this.nextEventCode()===655){this._index++;script+=this.currentCommand().parameters[0]+'\\n';}";
+  const body = /^(?:function\w*|command355)\(\)\{(.*)\}$/.exec(s)?.[1] ?? '';
+  if (body === `${read}${more}eval(script);returntrue;`) return 'stock';
+  if (body === `${read}${more}try{eval(script);}catch(e){Yanfly.Util.displayError(e,script,'SCRIPTCALLERROR');}returntrue;`) return 'stock';
+  s = body.replace(bug, '');
+  if (s === `try{${read}${more}eval(script);returntrue;}catch(e){returntrue;}`) return 'nupu';
+  if (/^try\{return\w+\.apply\(this,arguments\);\}catch\(e\)\{(?:console\.\w+\([^;]*\);)*throwe;\}$/.test(body)) return 'stock';
+  return null;
 }
 
 export function isStockEncounterEffectSpeed(fn: unknown): boolean {
@@ -964,9 +1210,10 @@ export function createScriptPreparer(extraSkipPlugins?: string[]): ScriptFilter 
       return null;
     }
     let stripped = stripTopLevelUseStrict(source);
-    if (path.toLowerCase().includes('js/libs/')) return stripped;
+    if (path.toLowerCase().includes('js/libs/')) return wrapAsmFactory(stripped);
     // Constant-fold javascript-obfuscator string tables (e.g. enc_lv2d.js Live2D Cubism 4 -> >10x faster in jitless V8)
     stripped = foldObfuscatedStringTable(stripped, path);
+    stripped = wrapAsmFactory(stripped); // Live2D Cubism Core -> native
     // Deduplicate & lazily load Yanfly.PreloadedMaps[mapId] in YEP_EventCopier / Morpher / Spawner
     // (stock Yanfly sets `Yanfly.PreloadedMaps[mapId] = null` before async XHR/fs.readFile, queuing
     // 250+ duplicate multi-MB map reads, and in OMORI eagerly decrypting 18 Map*.KEL files on boot).
@@ -1452,7 +1699,7 @@ export function installMvCompat(
         : null;
       runtime.console[level] = (...args: any[]) => {
         if (seenConsoleMsgs.size < 40) {
-          const txt = args.map((a) => (a instanceof Error ? a.stack || a.message : String(a))).join(' ').slice(0, 600);
+          const txt = args.map((a) => (errorText(a))).join(' ').slice(0, 600);
           const key = `${level}:${txt}`;
           if (txt && !seenConsoleMsgs.has(key)) {
             seenConsoleMsgs.add(key);
@@ -1619,7 +1866,8 @@ export function installMvCompat(
       }
     }
 
-    // KhasUltraLighting / KhasAdvancedLighting Canvas2D compatibility & performance fast-path:
+    // KhasUltraLighting / KhasAdvancedLighting Canvas2D compatibility & performance fast-path (the plugin runs as it
+    // is in WebGL mode, e.g. Ruins Seeker with Live2D):
     // In WebGL, Khas_Lighting uses a fragment shader (`light + ambientLight`) with `KHAS_LIGHTING` (multiply)
     // and per-light shadow RenderTextures. In CanvasRenderer, sprite filters do not run, so we:
     // 1. Force `castShadows = false` on Sprite_Light so lights draw their radial texture directly
@@ -1628,7 +1876,7 @@ export function installMvCompat(
     // 3. Hide `_layerSprite` completely (0ms) when ambient light is 100% white and no point lights exist;
     //    otherwise fill `_lightMap` with the ambient RGB color and render additive point lights on top.
     const SpriteLightProto = runtime.Sprite_Light?.prototype;
-    if (SpriteLightProto && !SpriteLightProto.__sw2CanvasLight) {
+    if (!isWebGLMode && SpriteLightProto && !SpriteLightProto.__sw2CanvasLight) {
       SpriteLightProto.__sw2CanvasLight = true;
       if (typeof SpriteLightProto.setRendering === 'function') {
         const origSetRendering = SpriteLightProto.setRendering;
@@ -1664,7 +1912,7 @@ export function installMvCompat(
       }
     }
     const KhasLightingProto = runtime.Khas_Lighting?.prototype;
-    if (KhasLightingProto && typeof KhasLightingProto.update === 'function' && !KhasLightingProto.__sw2CanvasLighting) {
+    if (!isWebGLMode && KhasLightingProto && typeof KhasLightingProto.update === 'function' && !KhasLightingProto.__sw2CanvasLighting) {
       KhasLightingProto.__sw2CanvasLighting = true;
       KhasLightingProto.update = function () {
         const layerSprite = this._layerSprite;
@@ -1831,6 +2079,7 @@ export function installMvCompat(
             r.textureGC.maxIdle = 600;
             r.textureGC.checkCountMax = 1200;
           }
+          keepScreenAlpha(r, PIXI?.BLEND_MODES);
           // Live2D Cubism draws with its own programs/textures between PIXI draws. PIXI v4 caches
           // `_activeShader` / `boundTextures`, so after a Live2D draw it may skip re-binding and draw
           // with Live2D's program/textures (white sprites & textboxes). Validate the cache against the
@@ -2557,6 +2806,8 @@ export function installMvCompat(
   if (ImageCacheClass && typeof ImageCacheClass.limit === 'number' && ImageCacheClass.limit < 40 * 1000 * 1000) {
     ImageCacheClass.limit = 40 * 1000 * 1000;
   }
+  installEarlyEncryptedImageRetry();
+  installLazyExMessageWindows(runtime);
   // Aetherflow_PreloadEverything (used by OMORI):
   // 1. Raise ImageCacheSize from 10 MB (2.5 MP) so 4096x4096 atlases & map tilesets don't constantly evict.
   // 2. Skip pre-decoding unused full-length BGM/BGS tracks into uncompressed Float32 PCM during Scene_Boot
@@ -3072,6 +3323,20 @@ export function installMvCompat(
       };
     }
 
+    // MPP_MapLight (MV): draws every light as a new radial gradient on each frame (~27 lights, ~2 ms). Draw a
+    // cached image of the gradient instead, and skip lights outside the darkness layer.
+    if (typeof TilemapProto._createDarknessLayer === 'function' && !TilemapProto.__drMppLights) {
+      TilemapProto.__drMppLights = true;
+      const origCreateDarkness = TilemapProto._createDarknessLayer;
+      TilemapProto._createDarknessLayer = function () {
+        const res = origCreateDarkness.apply(this, arguments);
+        if (installFastMapLights(this._darknessLayer, runtime.document)) {
+          log('[compat] MPP_MapLight: cached light gradients');
+        }
+        return res;
+      };
+    }
+
     // MPP_MapLight._paintAllDarkness: skip when darknessOpacity === 0
     if (typeof TilemapProto._paintAllDarkness === 'function') {
       const origPaintDarkness = TilemapProto._paintAllDarkness;
@@ -3338,7 +3603,7 @@ export function installMvCompat(
           autoSum += dt;
           if (++autoSamples >= 30) {
             const avg = autoSum / autoSamples;
-            const next = halfRate ? avg > L2D_AUTO_MS / 2 : avg > L2D_AUTO_MS;
+            const next = halfRate ? avg > L2D_AUTO_MS * 0.8 : avg > L2D_AUTO_MS;
             if (next !== halfRate) {
               halfRate = next;
               log(`[compat] Live2D core update -> ${halfRate ? 'half' : 'full'} rate (avg ${avg.toFixed(1)}ms/model)`);
@@ -3367,6 +3632,8 @@ export function installMvCompat(
       log(`[compat] Live2D profiler armed (${hooked.join(', ')})`);
     }
   }
+  if (!isWebGLMode) installCanvasGradientWipe(runtime);
+  installFastPicText(runtime);
   // In Canvas2D mode, PIXI CanvasRenderer ignores WebGL `.filters` completely, yet FilterController.js
   // still instantiates PIXI.Filter objects + Displacement sprites and runs filter handlers every frame.
   if (!isWebGLMode) {
@@ -4322,7 +4589,12 @@ export function installMvCompat(
 
     // Cache 'command' + code strings so executeCommand avoids per-command string allocation
     const cmdNameTable: Record<number, string> = Object.create(null);
+    // Counts commands that can change something; see the polling loop yield below.
+    let effectSeq = 0;
+    let countsEffects = false;
+    const POLL_CODES = new Set([0, 108, 408, 111, 411, 412, 112, 413, 118, 119]);
     if (typeof InterpProto.executeCommand === 'function' && String(InterpProto.executeCommand).length < 480) {
+      countsEffects = true;
       InterpProto.executeCommand = function () {
         const command = this.currentCommand();
         if (command) {
@@ -4336,6 +4608,7 @@ export function installMvCompat(
           }
           const fn = this[methodName];
           if (typeof fn === 'function') {
+            if (!POLL_CODES.has(code)) effectSeq++;
             if (!fn.call(this)) {
               return false;
             }
@@ -4356,7 +4629,12 @@ export function installMvCompat(
           const code = String(this._params[1] ?? '');
           const fn = getCompiledExpr(code);
           if (fn) {
-            const result = Boolean(fn.call(this));
+            let result: boolean;
+            try {
+              result = Boolean(fn.call(this));
+            } catch {
+              return origCmd111.call(this); // the game may handle errors in its own way
+            }
             this._branch[this._indent] = result;
             if (result === false) this.skipBranch();
             return true;
@@ -4395,11 +4673,8 @@ export function installMvCompat(
 
     // command355: Event Script command (supports both stock MV and YEP_CoreEngine's try/catch wrapper)
     const cmd355Src = typeof InterpProto.command355 === 'function' ? String(InterpProto.command355) : '';
-    if (
-      typeof InterpProto.command355 === 'function' &&
-      cmd355Src.length < 650 &&
-      (cmd355Src.includes('eval(script)') || cmd355Src.length < 360)
-    ) {
+    const kind355 = scriptCommandKind(cmd355Src);
+    if (kind355) {
       const origCmd355 = InterpProto.command355;
       // Zero-compile fast-path for simple single-line direct variable/switch assignments
       // (eliminates 300+ eval() / cold Function() compiles on Ambrosia's textbox-end CommonEvents).
@@ -4408,6 +4683,7 @@ export function installMvCompat(
       const SW_ASSIGN_RE = /^\$gameSwitches\._data\[(\d+)\]\s*=\s*(true|false)\s*;?$/;
       InterpProto.command355 = function () {
         let script = this.currentCommand().parameters[0] + '\n';
+        if (kind355 === 'nupu' && runtime.BugTaisaku1 && /PIXI.BLEND_MODES.OVERLAY/.test(script)) script = '';
         let multiLine = false;
         while (this.nextEventCode() === 655) {
           this._index++;
@@ -4448,6 +4724,7 @@ export function installMvCompat(
           try {
             fn.call(this);
           } catch (e) {
+            if (kind355 === 'nupu') return true; // the game ignores script errors
             if (typeof runtime.Yanfly?.Util?.displayError === 'function') {
               runtime.Yanfly.Util.displayError(e, script, 'SCRIPT CALL ERROR');
             } else {
@@ -4460,6 +4737,7 @@ export function installMvCompat(
         try {
           (0, eval)(script);
         } catch (e) {
+          if (kind355 === 'nupu') return true;
           if (typeof runtime.Yanfly?.Util?.displayError === 'function') {
             runtime.Yanfly.Util.displayError(e, script, 'SCRIPT CALL ERROR');
           } else {
@@ -4467,6 +4745,56 @@ export function installMvCompat(
           }
         }
         return true;
+      };
+    }
+
+    // Event loops that only test conditions (Loop / If button pressed / Break Loop, without a Wait) run until
+    // MV's freeze check stops them after 100,000 commands, every frame. Without a JIT that is ~165 ms (In Stars
+    // And Time's content warning: 3 fps). Input, switches and variables do not change within a frame, so once
+    // such a loop went round many times without any other command, continue it in the next frame.
+    if (
+      typeof InterpProto.checkFreeze === 'function' &&
+      typeof InterpProto.command413 === 'function' &&
+      countsEffects &&
+      !InterpProto.__drPollYield
+    ) {
+      InterpProto.__drPollYield = true;
+      const MAX_POLL_ROUNDS = 100;
+      let loopInterp: any = null;
+      let loopIndex = -1;
+      let loopFrame = -1;
+      let loopSeq = -1;
+      let loopRounds = 0;
+      let yieldInterp: any = null;
+      for (const key of ['command413', 'command119']) { // Repeat Above, Jump to Label
+        const origJump = InterpProto[key];
+        if (typeof origJump !== 'function') continue;
+        InterpProto[key] = function () {
+          const index = this._index;
+          const frame = Graphics?.frameCount ?? 0;
+          if (loopInterp === this && loopIndex === index && loopFrame === frame && loopSeq === effectSeq) {
+            if (++loopRounds >= MAX_POLL_ROUNDS) yieldInterp = this;
+          } else {
+            loopInterp = this;
+            loopIndex = index;
+            loopFrame = frame;
+            loopSeq = effectSeq;
+            loopRounds = 0;
+          }
+          return origJump.apply(this, arguments);
+        };
+      }
+      const origPollCheckFreeze = InterpProto.checkFreeze;
+      InterpProto.checkFreeze = function () {
+        if (yieldInterp) {
+          const stop = yieldInterp === this;
+          yieldInterp = null;
+          if (stop) {
+            loopInterp = null;
+            return true;
+          }
+        }
+        return origPollCheckFreeze.call(this);
       };
     }
 
@@ -5198,6 +5526,31 @@ export function installMvCompat(
       }
       return true;
     };
+    // Same for drawing with WebGL: off-screen characters still went through the sprite batch (town map of
+    // Lilialette's Hustle: 654 sprites, ~40 characters visible).
+    if (typeof SpriteCharProto.renderWebGL === 'function') {
+      const origCharRender = SpriteCharProto.renderWebGL;
+      SpriteCharProto.renderWebGL = function (renderer: any) {
+        if (this._drOffscreenRender && hasOnlyHalfBodyChildren(this)) return;
+        return origCharRender.call(this, renderer);
+      };
+    }
+    // Screen and tile size, read once per frame instead of per character
+    // Sprites that a plugin moves along inside Sprite_Character.update (OMORI: Liquid_EventIcons, input icons, mini
+    // labels with text): such characters always run the game's own update.
+    const hasAttachments = typeof SpriteCharProto.updateEventcon === 'function' ||
+      typeof SpriteCharProto.updateInputIcon === 'function' || typeof SpriteCharProto.updateMiniLabel === 'function';
+    const attached = (sp: any, ch: any): boolean => Boolean(
+      ch._eventIndex || sp._eventconSprite || ch._inputIcon || sp._inputIconSprite || ch._bobble ||
+      (sp._miniLabel && sp._miniLabel.parent && sp._miniLabel._text !== ''),
+    );
+    let viewFrame = -1;
+    let viewMap: any = null;
+    let viewW = 0;
+    let viewH = 0;
+    let viewTW = 48;
+    let viewTH = 48;
+    const FAR = 400;
     const origCharUpdate = SpriteCharProto.update;
     SpriteCharProto.update = function () {
       // YED_Tiled (OMORI) creates a second `Sprite_CharacterReflect` instance for EVERY event,
@@ -5226,17 +5579,60 @@ export function installMvCompat(
       }
       const ch = this._character;
       const gm = runtime.$gameMap;
+      // UltraMode7 maps have a 3D camera: screen positions do not follow the scroll position
+      if (gm && gm.useUltraMode7) {
+        this._drFastOk = false;
+        this._drOffscreenRender = false;
+        return origCharUpdate.call(this);
+      }
       if (ch && gm && ch instanceof GameEventCtor) {
         charTotalTicks++;
-        const gw = Graphics?.width || 816;
-        const gh = Graphics?.height || 624;
-        const tw = gm.tileWidth?.() || 48;
-        const th = gm.tileHeight?.() || 48;
+        const fc = Graphics?.frameCount ?? -1;
+        if (fc !== viewFrame || fc < 0 || gm !== viewMap) {
+          viewFrame = fc;
+          viewMap = gm;
+          viewW = Graphics?.width || 816;
+          viewH = Graphics?.height || 624;
+          viewTW = gm.tileWidth?.() || 48;
+          viewTH = gm.tileHeight?.() || 48;
+        }
+        const gw = viewW;
+        const gh = viewH;
+        const tw = viewTW;
+        const th = viewTH;
+        // Off-screen and not moving: only look whether the camera came closer. Everything else is checked
+        // (and the position set) on every 16th tick, or at once when it gets near. A light sprite
+        // (TMAnimeLight) follows its character's position and may be large: more distance for those.
+        if (
+          this._drOffscreenRender &&
+          this._drFastOk &&
+          this._drCanInlineScroll &&
+          !(hasAttachments && attached(this, ch)) &&
+          this._drStateRev === ch._drStateRev &&
+          this._drLastRealX === ch._realX &&
+          this._drLastRealY === ch._realY &&
+          !ch._animationId &&
+          !ch._balloonId
+        ) {
+          const nx = this._drBaseX - (gm._displayX - this._drLastDX) * tw;
+          const ny = this._drBaseY - (gm._displayY - this._drLastDY) * th;
+          const far = this._animeLightSprite ? FAR : 0;
+          const fx = this._drMarginX + far;
+          const fy = this._drMarginY + far;
+          this._drFarTick = ((this._drFarTick ?? this.spriteId ?? 0) + 1) & 15;
+          if (this._drFarTick === 0) this._drOffTick = 7; // anything else changed: full update now
+          if (this._drFarTick !== 0 && (nx < -fx || nx > gw + fx || ny < -fy || ny > gh + fy)) {
+            this._drAppliedDX = undefined; // the normal path must place the sprite again
+            charFastTicks++;
+            return;
+          }
+        }
         // Fast path: 1 integer revision check + direct property check when event did not mutate this tick!
         // (Also checks _realX/_realY/_PosZ/_characterName/_opacity/_angle/_additionalX/Y/_scaleX/Y in case an
         // action-RPG plugin like Ruins Seeker's NupuAG / NupuPCStates / CharacterGraphicExtend mutates fields directly.)
         if (
           this._drFastOk &&
+          !(hasAttachments && attached(this, ch)) &&
           this._drStateRev === ch._drStateRev &&
           this._tilesetId === gm._tilesetId &&
           this._drLastRealX === ch._realX &&
@@ -5263,7 +5659,11 @@ export function installMvCompat(
         ) {
           const dispX = gm._displayX;
           const dispY = gm._displayY;
-          if (dispX !== this._drLastDX || dispY !== this._drLastDY) {
+          // Compare with the last APPLIED scroll, not the one of the base position: a camera that returns
+          // exactly to the base would skip its last step and leave the sprite a few pixels off.
+          if (dispX !== this._drAppliedDX || dispY !== this._drAppliedDY) {
+            this._drAppliedDX = dispX;
+            this._drAppliedDY = dispY;
             if (this._drCanInlineScroll) {
               this.x = Math.round(this._drBaseX - (dispX - this._drLastDX) * tw);
               this.y = Math.round(this._drBaseY - (dispY - this._drLastDY) * th);
@@ -5288,6 +5688,7 @@ export function installMvCompat(
         // full update every 8th tick; it gets a full update as soon as it is back near the screen.
         if (
           this._drOffscreenRender &&
+          !(hasAttachments && attached(this, ch)) &&
           (this._drReadyCount || 0) >= 2 &&
           !ch._customResource &&
           !ch._animationId &&
@@ -5307,6 +5708,7 @@ export function installMvCompat(
           if (stillOff && this._drOffTick !== 0) {
             this.x = sx;
             this.y = sy;
+            this._drAppliedDX = undefined; // the fast path must place the sprite again
             charOffSkips++;
             return;
           }
@@ -5346,6 +5748,8 @@ export function installMvCompat(
         this._drLastTransparent = ch._transparent;
         this._drLastDX = gm._displayX;
         this._drLastDY = gm._displayY;
+        this._drAppliedDX = gm._displayX;
+        this._drAppliedDY = gm._displayY;
         this._drBaseX = this.x;
         this._drBaseY = this.y;
         this._drLastAngle = ch._angle || 0;
@@ -5502,7 +5906,17 @@ export function installMvCompat(
     typeof ShaderTmProto._paintAllTiles === 'function' &&
     typeof ShaderTmProto.updateTransform === 'function'
   ) {
-    const utSrc = String(ShaderTmProto.updateTransform);
+    // MPP_MapLight wraps updateTransform to move its darkness layer along; the function inside it can still be
+    // replaced, because installTilemapTrampoline ran before the plugins.
+    const tramp = runtime.__drTmTrampoline;
+    const outerSrc = String(ShaderTmProto.updateTransform);
+    const useTramp = Boolean(tramp) && (
+      ShaderTmProto.updateTransform === tramp.fn ||
+      (outerSrc.includes('this._moveDarkness(startX * this._tileWidth - ox') &&
+        outerSrc.includes('_ShaderTilemap_updateTransform.apply(this, arguments)') &&
+        outerSrc.includes('this._addDarknessLayer(startX, startY)'))
+    );
+    const utSrc = useTramp ? String(tramp.impl) : outerSrc;
     const paSrc = String(ShaderTmProto._paintAllTiles);
     const utStock =
       utSrc.includes('_paintAllTiles(startX, startY)') && utSrc.includes('_lastStartX') &&
@@ -5819,8 +6233,8 @@ export function installMvCompat(
           }
         }
       };
-      const origShaderTmUT = ShaderTmProto.updateTransform;
-      ShaderTmProto.updateTransform = function (this: any) {
+      const origShaderTmUT = useTramp ? tramp.impl : ShaderTmProto.updateTransform;
+      const incUpdate = function (this: any) {
         // Subclasses like YED_Tiled / PKD_Tiled (`TiledTilemap extends ShaderTilemap`, used by OMORI)
         // override `_createLayers`, `_paintTiles(layer, sx, sy)`, and `_updateLayerPositions` on the
         // subclass prototype using `this._layers` instead of `this.lowerZLayer` / `this.upperZLayer`.
@@ -5911,6 +6325,8 @@ export function installMvCompat(
         this._sortChildren();
         ContainerUT.call(this);
       };
+      if (useTramp) tramp.impl = incUpdate;
+      else ShaderTmProto.updateTransform = incUpdate;
       log(
         `[compat] incremental tilemap painting enabled (new rows/columns only while scrolling` +
         `${RectLayerProto?.__drAppendFill ? ', append-only vertex fill' : ''}${tfMode ? ', TF_LayeredMap billboards' : ''})`,
@@ -6181,8 +6597,27 @@ export function installMvCompat(
     proto[key] = w;
   };
   let isProfActiveRef: () => boolean = () => false;
-  timeProto(runtime.Sprite_Character?.prototype, 'update', (dt) => { ssCharMs += dt; });
-  timeProto(runtime.Sprite_Picture?.prototype, 'update', (dt) => { ssPicMs += dt; });
+  for (const name of ['Sprite_Character', 'Sprite_Picture']) { // hundreds of calls per tick: measure one in eight
+    const p = runtime[name]?.prototype;
+    const isChar = name === 'Sprite_Character';
+    const orig = p?.update;
+    if (typeof orig === 'function' && !orig.__drSsTime) {
+      let n = 0;
+      const w = function (this: any) {
+        if ((++n & 7) !== 0 || !isProfActiveRef()) return orig.apply(this, arguments);
+        const s = performance.now();
+        try {
+          return orig.apply(this, arguments);
+        } finally {
+          const dt = (performance.now() - s) * 8;
+          if (isChar) ssCharMs += dt;
+          else ssPicMs += dt;
+        }
+      };
+      (w as any).__drSsTime = true;
+      p.update = w;
+    }
+  }
   for (const tmName of ['Tilemap', 'ShaderTilemap']) {
     const TmP = runtime[tmName]?.prototype;
     if (!TmP || !Object.prototype.hasOwnProperty.call(TmP, 'update')) continue;
@@ -6405,6 +6840,59 @@ export function installMvCompat(
       const dt = performance.now() - t0;
       mapWindowMs += dt;
       hudWinMs += dt;
+      return res;
+    };
+  }
+
+  // Images requested before System.json is loaded (BB_WindowSelector3 preloads Window2/Window3 in
+  // Scene_Boot.create) are requested without decryption, because the game does not know yet that its images
+  // are encrypted. They fail, and with ThroughFailedToLoad the empty bitmap counts as loaded and stays in the
+  // cache. On PC the 10 MP cache soon evicts it and the next use loads the real image; our larger cache kept
+  // it (Demons Roots scenes: no message window, black text). Request them again once encryption is known.
+  function installEarlyEncryptedImageRetry(): void {
+    const BitmapProto = runtime.Bitmap?.prototype;
+    const Dec = runtime.Decrypter;
+    const SB = runtime.Scene_Boot;
+    if (
+      !BitmapProto || !Dec || !SB || BitmapProto.__drEarlyEncryptedRetry ||
+      typeof BitmapProto._requestImage !== 'function' ||
+      typeof BitmapProto._onError !== 'function' ||
+      typeof SB.loadSystemImages !== 'function'
+    ) return;
+    BitmapProto.__drEarlyEncryptedRetry = true;
+    const plainRequest = new WeakSet<object>();
+    const failed = new Set<any>();
+    const retryFailed = () => {
+      if (!Dec.hasEncryptedImages) return;
+      for (const bmp of failed) {
+        if (!plainRequest.has(bmp)) continue;
+        log(`[compat] encrypted image requested before System.json, loading it again: ${bmp._url}`);
+        bmp._hasError = false;
+        bmp._isLoading = true;
+        try { bmp._requestImage(bmp._url); } catch (err) { log(`[compat] image retry failed: ${String(err)}`); }
+      }
+      failed.clear();
+    };
+    const origRequest = BitmapProto._requestImage;
+    BitmapProto._requestImage = function (url: string) {
+      if (!Dec.hasEncryptedImages && !Dec.checkImgIgnore?.(url)) plainRequest.add(this);
+      else plainRequest.delete(this);
+      return origRequest.apply(this, arguments as any);
+    };
+    const origError = BitmapProto._onError;
+    BitmapProto._onError = function () {
+      const res = origError.apply(this, arguments as any);
+      if (plainRequest.has(this)) {
+        failed.add(this);
+        // Not right away: plugins attach a second error listener that runs after this one.
+        if (Dec.hasEncryptedImages) setTimeout(retryFailed, 0);
+      }
+      return res;
+    };
+    const origSystemImages = SB.loadSystemImages;
+    SB.loadSystemImages = function () {
+      const res = origSystemImages.apply(this, arguments as any);
+      retryFailed();
       return res;
     };
   }
@@ -6639,6 +7127,18 @@ export function installMvCompat(
       );
     },
   };
+  // Wrapping every update() costs time even when nothing is measured (8% in Ruins Seeker): the wrappers are only in
+  // place during the few frames that are analysed.
+  const deepHooks: Array<{ obj: any; key: string; orig: any; w: any }> = [];
+  const setDeepProfiling = (on: boolean): void => {
+    if (transitionProf.deep === on) return;
+    transitionProf.deep = on;
+    for (let i = 0; i < deepHooks.length; i++) {
+      const h = deepHooks[i];
+      if (h.obj[h.key] !== (on ? h.orig : h.w)) continue; // replaced by someone else
+      try { h.obj[h.key] = on ? h.w : h.orig; } catch { /* ignore */ }
+    }
+  };
   function installTransitionProfiler(): void {
     const wrap = (obj: any, key: string, label: string) => {
       let orig: any;
@@ -6685,7 +7185,7 @@ export function installMvCompat(
       // Keep marker properties other patches set on the original function.
       try { for (const pk of Object.keys(orig)) (w as any)[pk] = (orig as any)[pk]; } catch { /* ignore */ }
       (w as any).__drTpDeep = true;
-      try { obj[key] = w; } catch { /* ignore */ }
+      deepHooks.push({ obj, key, orig, w });
     };
     for (const name of Object.getOwnPropertyNames(runtime)) {
       if (/^(PIXI|Graphics$|SceneManager$|WebAudio$|Html5Audio$)/.test(name) || !/^[A-Z]/.test(name)) continue;
@@ -6792,7 +7292,7 @@ export function installMvCompat(
     for (const name of ['Sprite_Animation', 'Sprite_Damage', 'Sprite_Battler', 'Sprite_Actor', 'Sprite_Enemy', 'Game_Interpreter']) {
       const P = runtime[name]?.prototype;
       if (!P) continue;
-      for (const k of ['setup', 'createSprites', 'setupDamagePopup', 'setupEffect', 'startAnimation', 'command355', 'command356']) {
+      for (const k of ['setup', 'createSprites', 'setupDamagePopup', 'setupEffect', 'startAnimation']) {
         if (Object.prototype.hasOwnProperty.call(P, k)) wrap(P, k, `${name}.${k}`);
       }
     }
@@ -7277,6 +7777,27 @@ export function installMvCompat(
   let loggedFirstMapPerf = false;
   if (SceneManager?.updateMain && !SceneManager.__drUpdateCap) {
     SceneManager.__drUpdateCap = true;
+    // OMORI's SceneManager.update draws the scene itself after updateMain; the updateMain below draws it as well.
+    if (updateRendersItself(String(SceneManager.update)) && typeof SceneManager.renderScene === 'function') {
+      const origUpdate = SceneManager.update;
+      const origRenderScene = SceneManager.renderScene;
+      let inside = false;
+      let drawn = false;
+      SceneManager.update = function () {
+        inside = true;
+        drawn = false;
+        try {
+          return origUpdate.apply(this, arguments);
+        } finally {
+          inside = false;
+        }
+      };
+      SceneManager.renderScene = function () {
+        if (inside && drawn) return;
+        drawn = true;
+        return origRenderScene.apply(this, arguments);
+      };
+    }
     SceneManager.updateMain = function () {
       // Universal fixed-timestep stabilizer for ALL RPG Maker MV versions (1.0 - 1.6.2+) AND
       // TDDP_FluidTimestep.js (e.g. Fear & Hunger v1.6.0, where _deltaTime is undefined and _dt = 1/60!).
@@ -7314,10 +7835,10 @@ export function installMvCompat(
         this._accumulator = dt;
       }
 
-      transitionProf.frame = hitchDetailsLogged < 200;
+      transitionProf.frame = hitchDetailsLogged < 80;
       if (transitionProf.frame) transitionProf.frameItems.clear();
       const deepThisFrame = transitionProf.frame && deepFramesLeft > 0;
-      transitionProf.deep = deepThisFrame;
+      setDeepProfiling(deepThisFrame);
       if (deepThisFrame) {
         transitionProf.deepItems.clear();
         transitionProf.deepStack.length = 0;
@@ -7351,14 +7872,14 @@ export function installMvCompat(
       perfUpdateSum += udt;
       hudUpdSum += udt;
 
-      const hitchGl = hitchDetailsLogged < 200 && isWebGLMode ? host?.getWebGLContext?.() : null;
+      const hitchGl = hitchDetailsLogged < 80 && isWebGLMode ? host?.getWebGLContext?.() : null;
       const tc0 = hitchGl?.__drTexCounters?.();
       if (tc0) hitchGl.__drResetTexMax?.();
       flushPendingTints(runtime, performance.now());
       const r0 = performance.now();
       this.renderScene();
       const rdt = performance.now() - r0;
-      transitionProf.deep = false;
+      setDeepProfiling(false);
       perfFrames++;
       hudFrames++;
       const now = performance.now();
@@ -7384,7 +7905,7 @@ export function installMvCompat(
           }
         }
       }
-      if (hitchDetailsLogged < 200) {
+      if (hitchDetailsLogged < 80) {
         // Sampled once per frame: the heap delta covers the whole frame interval, including any
         // garbage collection that ran between frames. A drop of more than 1 MiB is marked (GC).
         const heapNow = heapUsedMiB();

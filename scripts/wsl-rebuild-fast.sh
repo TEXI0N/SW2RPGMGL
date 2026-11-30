@@ -7,11 +7,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 NXJS_WORK="/var/tmp/dr-sw2-build/nx.js"
 
-cp -f "$PROJECT_DIR/upstream/nx.js/source/main.cc" "$NXJS_WORK/source/main.cc"
-cp -f "$PROJECT_DIR/upstream/nx.js/source/skia_gpu.cc" "$NXJS_WORK/source/skia_gpu.cc"
-cp -f "$PROJECT_DIR/upstream/nx.js/source/webgl.cc" "$NXJS_WORK/source/webgl.cc"
-cp -f "$PROJECT_DIR/upstream/nx.js/source/image.cc" "$NXJS_WORK/source/image.cc"
-cp -f "$PROJECT_DIR/upstream/nx.js/source/canvas.cc" "$NXJS_WORK/source/canvas.cc"
+python3 "$PROJECT_DIR/nxjs-switch2/patch-nxjs-exit.py"
+python3 "$PROJECT_DIR/nxjs-switch2/patch-nxjs-audio.py"
+# Only changed sources (by content), so make rebuilds just those.
+rsync -rc --exclude runtime_js.c "$PROJECT_DIR/upstream/nx.js/source/" "$NXJS_WORK/source/"
 
 cd "$NXJS_WORK"
 make -f Makefile.switch2 -j"$(nproc)" V=1

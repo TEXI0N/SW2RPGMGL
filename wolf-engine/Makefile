@@ -14,7 +14,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE   := SW2RPGMGL WOLF Engine
 APP_AUTHOR  := Switch 2 RPG Maker Game Launcher
-APP_VERSION := 0.3.3
+APP_VERSION := 0.3.4
 APP_ICON    := ../loader/icon.jpg
 
 TARGET      := wolf-engine-switch2
@@ -68,7 +68,7 @@ all: $(BUILD)/$(TARGET).nro
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/main.o: src/main.cpp src/wolf_archive.h include/wasm-rt.h $(WASM2C_DIR)/woditor_wasm.h | $(BUILD)
+$(BUILD)/main.o: src/main.cpp src/wolf_archive.h include/wasm-rt.h include/wolf_gamepad.h $(WASM2C_DIR)/woditor_wasm.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD)/wolf_archive.o: src/wolf_archive.cpp src/wolf_archive.h include/sjis_table.h | $(BUILD)

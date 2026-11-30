@@ -66,6 +66,8 @@ fi
 
 echo "=== [4/6] Syncing nx.js to Linux ext4 & bundling runtime.js ==="
 python3 "$PROJECT_DIR/nxjs-switch2/patch-nxjs-switch2.py"
+python3 "$PROJECT_DIR/nxjs-switch2/patch-nxjs-exit.py"
+python3 "$PROJECT_DIR/nxjs-switch2/patch-nxjs-audio.py"
 mkdir -p "$WORK_ROOT"
 rsync -a --delete --exclude node_modules --exclude build --exclude build-switch2 --exclude .git "$NXJS_SRC/" "$NXJS_WORK/"
 cp -f "$PROJECT_DIR/nxjs-switch2/Makefile.switch2" "$NXJS_WORK/Makefile.switch2"

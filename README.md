@@ -4,7 +4,7 @@
 
 <h1 align="center">SW2RPGMGL</h1>
 <p align="center">
-  <strong>Switch 2 RPG Maker Game Launcher &bull; v0.3.3</strong><br />
+  <strong>Switch 2 RPG Maker Game Launcher &bull; v0.3.4</strong><br />
   Native Nintendo Switch 2 launcher &amp; runtime suite for <strong>RPG Maker MV</strong>, <strong>MZ</strong>, <strong>VX Ace / VX / XP</strong>, and <strong>WOLF RPG Editor</strong> on <strong>kaiHEN</strong> (<code>libounce</code> + <code>OunceVK</code>).
 </p>
 
@@ -143,10 +143,10 @@ To use your own icon, put an `icon.png` in the game folder (or `www/icon/icon.pn
 | **- (Minus), hold** | Open **SW2RPGMGL Quick Menu** (Resume, Performance HUD `SW2RPGMGL (VX) \| XX FPS`, Soft Reset, Return to Game Select, Exit to hbmenu) |
 | **- (Minus), tap** | Xbox *Back* for games with their own controller support (e.g. LonaRPG's default Menu button) |
 
-Games with their own XInput controller support (e.g. LonaRPG, Rachnera Mixed Input) read the controller directly as an Xbox pad: A/B/X/Y keep their Switch labels, ZL/ZR are LT/RT, the sticks are analog, and buttons no longer also press keyboard keys. The log shows `[input] Game reads the controller via XInput…` when this applies.
+Games with their own XInput controller support read the controller directly as an Xbox pad: A/B/X/Y keep their Switch labels, ZL/ZR are LT/RT, the sticks are analog, and buttons no longer also press keyboard keys. The log shows `[input] Game reads the controller via XInput…` when this applies.
 
 ### In-Game — WOLF RPG Editor
-Buttons are mapped to the standard PC WOLF keyboard controls:
+By default, buttons are mapped to the standard PC WOLF keyboard controls:
 
 | Input | Keyboard Key | Usual Action |
 |---|---|---|
@@ -160,7 +160,9 @@ Buttons are mapped to the standard PC WOLF keyboard controls:
 | **ZR** | `Enter` | Confirm (alternate) |
 | **+ (Plus)** | `Esc` | Cancel / Menu (alternate) |
 | **Touchscreen** | Mouse | Tap / click for games with mouse support |
-| **- (Minus), hold** | — | Open **SW2RPGMGL Quick Menu** (Resume, Display Mode, Scaling Filter, Performance HUD, Soft Reset (`F12`), Return to Game Select, Exit to hbmenu) |
+| **- (Minus), hold** | — | Open **SW2RPGMGL Quick Menu** (Resume, Display Mode, Scaling Filter, Input, Performance HUD, Soft Reset (`F12`), Return to Game Select, Exit to hbmenu) |
+
+**Input: Keyboard / Gamepad** (Quick Menu, saved per game): in Gamepad mode the game sees a real controller instead of the keys above, with both sticks, stick clicks and a short **-** tap as buttons. **A / B** are gamepad buttons 1 / 2 (usually Confirm / Cancel). Use it for games that support a controller; if a game does not react, hold **-** and switch back to Keyboard.
 
 ---
 
@@ -170,10 +172,12 @@ Buttons are mapped to the standard PC WOLF keyboard controls:
   - Automatic font discovery (`gamefont.css`, `.ttf`, `.otf`, `.woff` → SFNT TTF decoding via `pako`, `FontLoad` plugin aliasing, non-Latin glyph fallback, and `OpenTypePixelFont.js` `OffscreenCanvas` pixel-font support). Font files a game ships but never declares fall back to the default font, like on PC, so text laid out for that font fits its windows.
   - Full NW.js & browser shims: non-truncating UTF-8 `TextEncoder` / multi-encoding `TextDecoder` (`utf-8`, `utf-16le`, `utf-16be`, `latin1`), isolated per-game `fs` / `path` / `nw.App` / `nw.Window` / `localStorage`, `MediaRecorder`, `StereoPannerNode`, custom `index.html` `<canvas>` pre-mounting, and native Switch 2 Software Keyboard (`swkbd`) text input.
   - Saves never contain the loader's own runtime data (and old saves that do are cleaned on load).
+  - Plugins with custom rendering: `GradientWipe` on Canvas2D (*Noel*), `KHAS` lighting, `FilterControllerMZ`, `TF_Billboard`, `TerraxLighting` / `UltraMode7`.
   - V8-no-i18n Unicode property regex rewriting (`\p{...}`), top-level lexical hoisting for indirect script evaluation, WebGLSL `highp` promotion (eliminating 16-bit atlas seam lines), and GLES3 FBO viewport/scissor state shadowing.
 - **Switch 2 (`--jitless` V8 + `OunceVK`) Performance Fast-Paths:**
-  - **Tilemaps:** incremental/baked `ShaderTilemap` & `YED_Tiled` (*OMORI*) layers, flat `Float32Array` MZ `Tilemap.Layer` VBO uploads, animated-tile idle skip, and `TF_LayeredMap` row reuse.
-  - **Plugins & Battle:** VisuStella MZ hoisted `_0x` string-table constant folding, `liply_MobileLight` (*Noel*) & half-res GPU `Lightmask` fast-paths, Live2D Cubism 4 per-drawable VBO pooling, `ColorFilter`/`Hue`/`AlphaFilter` caching, `WindowLayer` stencil-skip/pooling, `OpenTypePixelFont` packed glyph-path cache, and `BaseTexture.update()` frame coalescing.
+  - **Native helpers (C++):** Live2D Cubism Core (asm.js builds) runs in a small native interpreter whose first results are checked byte for byte against the JavaScript version; save compression, text decoding, and pixel conversion are native too.
+  - **Tilemaps:** incremental MV & MZ map painting (only new rows/columns while scrolling), baked `YED_Tiled` layers, flat `Float32Array` MZ `Tilemap.Layer` VBO uploads, in-place animated water tiles, animated-tile idle skip, and `TF_LayeredMap` row reuse.
+  - **Plugins & Battle:** MZ grid-battle and HUD-text fast-paths, `MPP_MapLight` map lights, VisuStella MZ hoisted `_0x` string-table constant folding, `liply_MobileLight` & half-res GPU `Lightmask` fast-paths, Live2D Cubism 4 per-drawable VBO pooling, `ColorFilter`/`Hue`/`AlphaFilter` caching, `WindowLayer` stencil-skip/pooling, `OpenTypePixelFont` packed glyph-path cache, and `BaseTexture.update()` frame coalescing.
   - **Map & Menus:** selective dependency-indexed `Game_Map.refresh()`, compiled `Game_Interpreter` script cache, `O(1)` spatial character grid, typed-array A* pathfinding, fast pause-menu round-trip (`fastMenu`), and WebGL splash database preloading.
 - **Optional Per-Game Config (`<game>/mv-loader.json`):**
   Every game works out of the box, or you can place an optional `mv-loader.json` in the game's root folder to override defaults:
@@ -205,7 +209,7 @@ Buttons are mapped to the standard PC WOLF keyboard controls:
 - **WSL2 (Ubuntu):** `ounce-devkit` / devkitPro (`aarch64-none-elf-g++`, `libounce`, `elf2nro`, `meson`, `ninja`) for compiling the native C++ launcher, `mkxp-z`, and `wolf-engine`.
 
 ### 1. Build MV & MZ Engines (Windows, ~5s)
-Typechecks, runs all 22 automated verification suites, repacks `mv-engine-switch2.nro` and `mz-engine-switch2.nro`, and stages them into `dist/sd-ready/switch/SW2RPGMGL/engines/`:
+Typechecks, runs all automated verification suites, repacks `mv-engine-switch2.nro` and `mz-engine-switch2.nro`, and stages them into `dist/sd-ready/switch/SW2RPGMGL/engines/`:
 
 ```powershell
 node loader/node_modules/typescript/bin/tsc -p loader/tsconfig.json --noEmit
@@ -259,7 +263,7 @@ Each component writes its own dedicated log file inside `sdmc:/switch/SW2RPGMGL/
 - **What is `sdmc:/hello-v8-mman.log` in the SD root?**
   A harmless debug log hardcoded in the prebuilt upstream `switch-v8` (`horizon_mman`) memory allocator inside `nxjs-switch2.nro`. It is overwritten on each MV/MZ launch and safe to ignore or delete.
 - **Slow FPS in Live2D MV games?**
-  Live2D CPU mesh deformation is heavy under V8 `jit = off`; `live2dUpdateRate` defaults to `"auto"` (30 Hz mesh updates while keeping 60 FPS gameplay), or disabling Live2D in the game's own options restores full frame rate.
+  Games whose Live2D core is an asm.js build use the native interpreter automatically (see `log/mv.log`). Where it can't be used, mesh deformation is heavy under V8 `jit = off`: `live2dUpdateRate` defaults to `"auto"` (30 Hz mesh updates while keeping 60 FPS gameplay), or disable Live2D in the game's own options.
 - **WOLF game closes right away?**
   Check `log/wolf.log`. A message saying the game data is "too old" or "could not be read" usually means the game uses a newer WOLF 3.x archive encryption not yet supported; unpacking the game on PC into `Data/BasicData/Game.dat` often works around it.
 

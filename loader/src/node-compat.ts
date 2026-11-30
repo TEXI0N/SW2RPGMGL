@@ -64,6 +64,17 @@ export function decodeUtf8Safe(bytes: Uint8Array, stripBom = false): string {
   if (stripBom && len >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
     i = 3;
   }
+  // Same result natively (nxjs-switch2/source/utf8-switch.h): the loop below takes seconds for a game's
+  // database files without a JIT.
+  if (len >= 64) {
+    const native = (globalThis as any).__drNative?.decodeUtf8;
+    if (typeof native === 'function') {
+      try {
+        const text = native(bytes, i);
+        if (typeof text === 'string') return text;
+      } catch { /* use the JavaScript decoder */ }
+    }
+  }
   while (i < len) {
     if (pendingIdx >= CHUNK - 2) {
       out += String.fromCharCode.apply(null, pending.subarray(0, pendingIdx) as unknown as number[]);

@@ -6,7 +6,10 @@ import type { AssetReader } from './assets';
 import { syncCanvas2DPluginPrototypes, type BrowserHost, type DisplayMode, type ScriptFilter } from './browser-host';
 import type { GameEntry } from './games';
 import type { InputBridge } from './input';
-import { getSwitch, log } from './log';
+import { errorText, getSwitch, log } from './log';
+import { wrapAsmFactory } from './asm-native';
+import { installFastBattle } from './mz-battle';
+import { addAnimated, installMzIncrementalTilemap } from './mz-tilemap';
 import { foldObfuscatedStringTable, isSceneHiddenForGc } from './mv-compat';
 import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode } from './perf-hud';
 
@@ -321,7 +324,7 @@ export function createMzScriptPreparer(extraSkipPlugins?: string[]): ScriptFilte
         return null;
       }
       let out = rewriteUnsupportedUnicodeProps(source);
-      out = foldObfuscatedStringTable(out, path);
+      out = wrapAsmFactory(foldObfuscatedStringTable(out, path));
       out = hoistTopLevelLexicals(out);
       return out;
     }
@@ -612,6 +615,134 @@ export interface MzCompatOptions {
 const DISPLAY_MODES: DisplayMode[] = ['fit', 'pixel', 'stretch'];
 
 /**
+ * Screen snapshots. SceneManager.snapForBackground (menus, battles, map changes) read the picture back from
+ * the GPU, converted every pixel in JS and uploaded it again: ~535 ms for 816x624. The background snapshot
+ * now stays on the GPU; a canvas is only made when a plugin really asks for the pixels. Other snapshots
+ * (save thumbnails, screenshots) keep the stock path, with PIXI's per-pixel loop done natively.
+ */
+export function installFastScreenSnap(runtime: Record<string, any>): void {
+  const PIXI = runtime.PIXI;
+  const Extract = PIXI?.Extract;
+  if (Extract && typeof Extract.arrayPostDivide === 'function' && !Extract.__drFastPostDivide) {
+    Extract.__drFastPostDivide = true;
+    // Set by our nx.js build. (`$` is not usable here: the runtime deletes it before the loader runs.)
+    const helpers = (globalThis as any).__drNative;
+    const native = typeof helpers?.unpremultiplyRgba === 'function' ? helpers.unpremultiplyRgba : null;
+    const origPostDivide = Extract.arrayPostDivide;
+    Extract.arrayPostDivide = function (pixels: any, out: any) {
+      if (native && ArrayBuffer.isView(pixels) && ArrayBuffer.isView(out) && (pixels as any).BYTES_PER_ELEMENT === 1) {
+        if (native(pixels, out)) return;
+      }
+      return origPostDivide.call(this, pixels, out);
+    };
+  }
+
+  const Bitmap = runtime.Bitmap;
+  const SceneManager = runtime.SceneManager;
+  if (!Bitmap || typeof Bitmap.snap !== 'function' || Bitmap.__drFastSnap) return;
+  Bitmap.__drFastSnap = true;
+
+  let backgroundSnap = false;
+  if (SceneManager && typeof SceneManager.snapForBackground === 'function') {
+    const origSnapForBackground = SceneManager.snapForBackground;
+    SceneManager.snapForBackground = function () {
+      backgroundSnap = true;
+      try {
+        return origSnapForBackground.apply(this, arguments as any);
+      } finally {
+        backgroundSnap = false;
+      }
+    };
+  }
+
+  const gpuSnap = (stage: any): any => {
+    const renderer = runtime.Graphics?.app?.renderer;
+    const width = runtime.Graphics?.width;
+    const height = runtime.Graphics?.height;
+    if (!renderer?.extract?.canvas || !PIXI?.RenderTexture?.create || !(width > 0) || !(height > 0)) return null;
+    const rt = PIXI.RenderTexture.create(width, height);
+    renderer.render(stage, rt);
+    stage.worldTransform.identity();
+
+    const bitmap = Object.create(Bitmap.prototype);
+    bitmap.initialize();
+    bitmap._baseTexture = rt.baseTexture;
+    bitmap._updateScaleMode?.();
+    const setPlain = (key: string, value: any) =>
+      Object.defineProperty(bitmap, key, { configurable: true, enumerable: true, writable: true, value });
+    let released = false;
+    const dropAccessors = () => {
+      delete bitmap.width;
+      delete bitmap.height;
+      setPlain('_canvas', null);
+      setPlain('_context', null);
+    };
+    // A plugin reads or draws pixels: become an ordinary canvas bitmap with the same content.
+    const realize = () => {
+      dropAccessors();
+      if (released) return;
+      const t0 = performance.now();
+      const canvas = renderer.extract.canvas(rt);
+      bitmap._createCanvas(width, height);
+      bitmap._context.drawImage(canvas, 0, 0);
+      canvas.width = 0;
+      canvas.height = 0;
+      bitmap._baseTexture.update();
+      log(`[mz-snap] a plugin reads the background snapshot: ${(performance.now() - t0).toFixed(1)}ms`);
+    };
+    const lazy = (key: string) =>
+      Object.defineProperty(bitmap, key, {
+        configurable: true,
+        enumerable: true,
+        get() { realize(); return bitmap[key]; },
+        set(value) { realize(); bitmap[key] = value; },
+      });
+    lazy('_canvas');
+    lazy('_context');
+    Object.defineProperty(bitmap, 'width', { configurable: true, get: () => width });
+    Object.defineProperty(bitmap, 'height', { configurable: true, get: () => height });
+    bitmap.destroy = function () {
+      if (!released) {
+        released = true;
+        const pending = this._baseTexture === rt.baseTexture;
+        if (pending) {
+          dropAccessors();
+          this._baseTexture = null;
+        }
+        rt.destroy(true);
+        if (pending) return;
+      }
+      return Bitmap.prototype.destroy.call(this);
+    };
+    return bitmap;
+  };
+
+  const origSnap = Bitmap.snap;
+  let logged = 0;
+  Bitmap.snap = function (stage: any) {
+    const t0 = performance.now();
+    let res: any = null;
+    let how = 'gpu';
+    if (backgroundSnap && stage) {
+      try {
+        res = gpuSnap(stage);
+      } catch (err) {
+        log(`[mz-snap] GPU snapshot failed, using the stock one: ${String(err)}`);
+      }
+    }
+    if (!res) {
+      how = 'readback';
+      res = origSnap.apply(this, arguments as any);
+    }
+    if (logged < 3) {
+      logged++;
+      log(`[mz-snap] screen snapshot (${how}) took ${(performance.now() - t0).toFixed(1)}ms`);
+    }
+    return res;
+  };
+}
+
+/**
  * Universal RPG Maker MZ runtime fast-paths for Switch 2 (`--jitless` V8 + OunceVK WebGL2):
  *  1. Flat `Float32Array` `Tilemap.Layer` rect storage + exact subarray VBO upload + empty-layer skip
  *  2. Skip 30-frame `_addAllSpots` full tilemap rebuilds when no animated A1 tiles are on screen,
@@ -623,6 +754,7 @@ const DISPLAY_MODES: DisplayMode[] = ['fit', 'pixel', 'stretch'];
 function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
   if (runtime.__drMzFastPathsInstalled) return;
   runtime.__drMzFastPathsInstalled = true;
+  installFastScreenSnap(runtime);
 
   const {
     PIXI,
@@ -1016,11 +1148,18 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
   if (LayerProto && !LayerProto.__drFastLayer && PIXI?.utils?.createIndicesForQuads) {
     const addSrc = String(LayerProto.addRect ?? '');
     const vboSrc = String(LayerProto._updateVertexBuffer ?? '');
-    if (addSrc.includes('_elements') && vboSrc.includes('_elements') && vboSrc.includes('_vertexArray')) {
+    // FilterControllerMZ (Look Outside) moves the stock drawing to _render and puts Container.render in front
+    const draws = (name: string): boolean => {
+      const s = String(LayerProto[name] ?? '');
+      return s.includes('rpgtilemap') && s.includes('_updateVertexBuffer');
+    };
+    const drawName = draws('render') ? 'render' : draws('_render') ? '_render' : null;
+    if (drawName && addSrc.includes('_elements') && vboSrc.includes('_elements') && vboSrc.includes('_vertexArray')) {
       LayerProto.__drFastLayer = true;
 
       LayerProto.clear = function () {
         this._drCount = 0;
+        this._drFilled = 0;
         if (Array.isArray(this._elements)) this._elements.length = 0;
         this._needsVertexUpdate = true;
       };
@@ -1071,85 +1210,97 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
         }
       };
 
+      const writeQuad = (vertexArray: Float32Array, index: number, rects: Float32Array, base: number): void => {
+        const setNumber = rects[base] | 0;
+        const tid = setNumber >> 2;
+        const sxOffset = 1024 * (setNumber & 1);
+        const syOffset = 1024 * ((setNumber >> 1) & 1);
+        const sx = rects[base + 1] + sxOffset;
+        const sy = rects[base + 2] + syOffset;
+        const dx = rects[base + 3];
+        const dy = rects[base + 4];
+        const w = rects[base + 5];
+        const h = rects[base + 6];
+        const frameLeft = sx + 0.5;
+        const frameTop = sy + 0.5;
+        const frameRight = sx + w - 0.5;
+        const frameBottom = sy + h - 0.5;
+        const sxw = sx + w;
+        const syh = sy + h;
+        const dxw = dx + w;
+        const dyh = dy + h;
+
+        vertexArray[index] = tid;
+        vertexArray[index + 1] = frameLeft;
+        vertexArray[index + 2] = frameTop;
+        vertexArray[index + 3] = frameRight;
+        vertexArray[index + 4] = frameBottom;
+        vertexArray[index + 5] = sx;
+        vertexArray[index + 6] = sy;
+        vertexArray[index + 7] = dx;
+        vertexArray[index + 8] = dy;
+
+        vertexArray[index + 9] = tid;
+        vertexArray[index + 10] = frameLeft;
+        vertexArray[index + 11] = frameTop;
+        vertexArray[index + 12] = frameRight;
+        vertexArray[index + 13] = frameBottom;
+        vertexArray[index + 14] = sxw;
+        vertexArray[index + 15] = sy;
+        vertexArray[index + 16] = dxw;
+        vertexArray[index + 17] = dy;
+
+        vertexArray[index + 18] = tid;
+        vertexArray[index + 19] = frameLeft;
+        vertexArray[index + 20] = frameTop;
+        vertexArray[index + 21] = frameRight;
+        vertexArray[index + 22] = frameBottom;
+        vertexArray[index + 23] = sxw;
+        vertexArray[index + 24] = syh;
+        vertexArray[index + 25] = dxw;
+        vertexArray[index + 26] = dyh;
+
+        vertexArray[index + 27] = tid;
+        vertexArray[index + 28] = frameLeft;
+        vertexArray[index + 29] = frameTop;
+        vertexArray[index + 30] = frameRight;
+        vertexArray[index + 31] = frameBottom;
+        vertexArray[index + 32] = sx;
+        vertexArray[index + 33] = syh;
+        vertexArray[index + 34] = dx;
+        vertexArray[index + 35] = dyh;
+      };
+      // One rect was changed in place (animated tiles)
+      LayerProto._drTouch = function (i: number) {
+        if (i < (this._drFilled | 0)) writeQuad(this._vertexArray, i * 36, this._drRects, i * 7);
+        this._needsVertexUpdate = true;
+      };
+
       LayerProto._updateVertexBuffer = function () {
         const numElements = this._drCount | 0;
         if (numElements <= 0) return;
         const stride = Tilemap.Layer.VERTEX_STRIDE || 36;
         const required = numElements * stride;
         if (!this._vertexArray || this._vertexArray.length < required) {
-          this._vertexArray = new Float32Array(Math.max(256 * 36, required * 2));
+          const grown = new Float32Array(Math.max(256 * 36, required * 2));
+          if (this._vertexArray && (this._drFilled | 0) > 0) grown.set(this._vertexArray);
+          this._vertexArray = grown;
         }
         const vertexArray: Float32Array = this._vertexArray;
         const rects: Float32Array = this._drRects;
-        let index = 0;
-        for (let i = 0; i < numElements; i++) {
-          const base = i * 7;
-          const setNumber = rects[base] | 0;
-          const tid = setNumber >> 2;
-          const sxOffset = 1024 * (setNumber & 1);
-          const syOffset = 1024 * ((setNumber >> 1) & 1);
-          const sx = rects[base + 1] + sxOffset;
-          const sy = rects[base + 2] + syOffset;
-          const dx = rects[base + 3];
-          const dy = rects[base + 4];
-          const w = rects[base + 5];
-          const h = rects[base + 6];
-          const frameLeft = sx + 0.5;
-          const frameTop = sy + 0.5;
-          const frameRight = sx + w - 0.5;
-          const frameBottom = sy + h - 0.5;
-          const sxw = sx + w;
-          const syh = sy + h;
-          const dxw = dx + w;
-          const dyh = dy + h;
-
-          vertexArray[index] = tid;
-          vertexArray[index + 1] = frameLeft;
-          vertexArray[index + 2] = frameTop;
-          vertexArray[index + 3] = frameRight;
-          vertexArray[index + 4] = frameBottom;
-          vertexArray[index + 5] = sx;
-          vertexArray[index + 6] = sy;
-          vertexArray[index + 7] = dx;
-          vertexArray[index + 8] = dy;
-
-          vertexArray[index + 9] = tid;
-          vertexArray[index + 10] = frameLeft;
-          vertexArray[index + 11] = frameTop;
-          vertexArray[index + 12] = frameRight;
-          vertexArray[index + 13] = frameBottom;
-          vertexArray[index + 14] = sxw;
-          vertexArray[index + 15] = sy;
-          vertexArray[index + 16] = dxw;
-          vertexArray[index + 17] = dy;
-
-          vertexArray[index + 18] = tid;
-          vertexArray[index + 19] = frameLeft;
-          vertexArray[index + 20] = frameTop;
-          vertexArray[index + 21] = frameRight;
-          vertexArray[index + 22] = frameBottom;
-          vertexArray[index + 23] = sxw;
-          vertexArray[index + 24] = syh;
-          vertexArray[index + 25] = dxw;
-          vertexArray[index + 26] = dyh;
-
-          vertexArray[index + 27] = tid;
-          vertexArray[index + 28] = frameLeft;
-          vertexArray[index + 29] = frameTop;
-          vertexArray[index + 30] = frameRight;
-          vertexArray[index + 31] = frameBottom;
-          vertexArray[index + 32] = sx;
-          vertexArray[index + 33] = syh;
-          vertexArray[index + 34] = dx;
-          vertexArray[index + 35] = dyh;
+        // Rects that were only added since the last time (incremental map painting)
+        const filled = Math.min(this._drFilled | 0, numElements);
+        let index = filled * 36;
+        for (let i = filled; i < numElements; i++) {
+          writeQuad(vertexArray, index, rects, i * 7);
           index += 36;
         }
+        this._drFilled = numElements;
         this._vertexBuffer.update(vertexArray.subarray(0, index));
       };
 
-      const renSrc = String(LayerProto.render ?? '');
-      if (renSrc.includes('rpgtilemap') && renSrc.includes('_updateVertexBuffer')) {
-        LayerProto.render = function (renderer: any) {
+      {
+        LayerProto[drawName] = function (renderer: any) {
           const numElements = this._drCount | 0;
           if (numElements <= 0) {
             if (this._needsTexturesUpdate && renderer?.plugins?.rpgtilemap) {
@@ -1191,6 +1342,7 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
 
   // 2. Tilemap animation rebuild skip + zero-tile _addSpotTile guard + O(N) _sortChildren
   const TmProto = Tilemap?.prototype;
+  installMzIncrementalTilemap(runtime);
   if (TmProto && !TmProto.__drMzFastTilemap) {
     TmProto.__drMzFastTilemap = true;
 
@@ -1208,6 +1360,7 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
         // Tile A1 animated water / waterfall tiles: [2048, 2816) except static kinds 2 & 3 [2144, 2240)
         if (tileId >= 2048 && tileId < 2816 && (tileId < 2144 || tileId >= 2240)) {
           this._drHasAnimTiles = true;
+          if (this.__drMzIncPaint) return addAnimated(this, layer, tileId, dx, dy, origAddAutotile);
         }
         return origAddAutotile.call(this, layer, tileId, dx, dy);
       };
@@ -1217,6 +1370,7 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
     if (typeof origAddAllSpots === 'function') {
       TmProto._addAllSpots = function (startX: number, startY: number) {
         this._drHasAnimTiles = false;
+        this._drAnim = [];
         const r = origAddAllSpots.call(this, startX, startY);
         this._drSpotsBuilt = true;
         return r;
@@ -1946,6 +2100,9 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
     }
   }
 
+  // 12b. Work for invisible things in VisuStella / NEO battles
+  installFastBattle(runtime);
+
   // 13. VisuMZ_3_WeaknessDisplay (196 sprites in Scene_Battle): skip unchanged icon setFrame & hidden containers
   const SwiProto = runtime.Sprite_WeaknessIcon?.prototype;
   if (SwiProto && typeof SwiProto.update === 'function' && !SwiProto.__drFastWeakIcon) {
@@ -2352,7 +2509,7 @@ export function installMzCompat(
         : null;
       runtime.console[level] = (...args: any[]) => {
         if (seenConsoleMsgs.size < 40) {
-          const txt = args.map((a) => (a instanceof Error ? a.stack || a.message : String(a))).join(' ').slice(0, 600);
+          const txt = args.map((a) => (errorText(a))).join(' ').slice(0, 600);
           const key = `${level}:${txt}`;
           if (txt && !seenConsoleMsgs.has(key)) {
             seenConsoleMsgs.add(key);
@@ -2432,7 +2589,7 @@ export function installMzCompat(
           const p = origFn.apply(this, arguments as any);
           if (p && typeof p.catch === 'function') {
             return p.catch((err: unknown) => {
-              const msg = err instanceof Error ? err.stack || err.message : String(err);
+              const msg = errorText(err);
               log(`[mz-saves] DataManager.${fnName}(${String(savefileId)}) failed: ${msg}`);
               throw err;
             });

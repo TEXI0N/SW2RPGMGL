@@ -28,6 +28,7 @@
 
 #include "woditor_wasm.h"
 #include "wolf_archive.h"
+#include "wolf_gamepad.h"
 
 #include <algorithm>
 #include <cctype>
@@ -53,7 +54,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.3"
+#define SW2RPGMGL_VERSION "0.3.4"
 #endif
 
 namespace {
@@ -339,13 +340,25 @@ bool g_smoothFilter = false;
 bool g_showPerfHud = false;
 bool g_quickMenuOpen = false;
 int g_quickMenuSel = 0;
-// Hold Minus (-) this long to open the Quick Menu (a hint bar fills while holding). WOLF games have no
-// Minus action, so a short tap does nothing.
+// Hold Minus (-) this long to open the Quick Menu (a hint bar fills while holding). A short tap
+// is gamepad button 8 in gamepad mode and does nothing in keyboard mode.
 constexpr double MINUS_HOLD_MS = 700.0;
 constexpr double MINUS_HINT_DELAY_MS = 350.0;
 double g_minusDownMs = -1.0;
 bool g_minusHoldFired = false;
 float g_minusHoldProgress = 0.0f;
+int g_minusTapFrames = 0;  // gamepad mode: a short tap presses gamepad button 8 for a few frames
+
+// Keyboard: buttons press the usual PC WOLF keys. Gamepad: the game sees a real gamepad instead (never
+// both at once, or every press would count twice). Saved per game.
+enum class InputMode { Keyboard = 0, Gamepad = 1 };
+InputMode g_inputMode = InputMode::Keyboard;
+// Once the game has seen the gamepad it stays connected (neutral in keyboard mode): the runtime keeps the
+// last state of a gamepad that disappears, which would leave buttons stuck.
+bool g_gamepadExposed = false;
+bool g_gamepadReadLogged = false;
+wolfpad::State g_gamepad;
+u64 g_suppressedButtons = 0;  // held while the Quick Menu closed; ignored until released
 
 struct ViewRect { int x = 160, y = 0, w = 960, h = 720; };
 ViewRect g_lastViewRect;
@@ -777,7 +790,9 @@ ViewRect computeDestViewport() {
   return {(g_screenW - dw) / 2, (g_screenH - dh) / 2, dw, dh};
 }
 
-constexpr int QUICK_MENU_COUNT = 7;
+constexpr int QUICK_MENU_COUNT = 8;
+constexpr int QUICK_MENU_W = 560;
+constexpr int QUICK_MENU_H = 504;
 
 void presentGameAndOverlay() {
   if (g_eglDpy == EGL_NO_DISPLAY) return;
@@ -842,7 +857,7 @@ void presentGameAndOverlay() {
     g_uiPixels.assign(static_cast<size_t>(SCREEN_W * SCREEN_H), 0);
     fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, 0, 0, SCREEN_W, SCREEN_H, 0x070A12B8u);
 
-    int mw = 560, mh = 456;
+    int mw = QUICK_MENU_W, mh = QUICK_MENU_H;
     int mx = (SCREEN_W - mw) / 2, my = (SCREEN_H - mh) / 2;
     fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx - 2, my - 2, mw + 4, mh + 4, 0x5C7CFAFFu);
     fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx, my, mw, mh, 0x141A29FAu);
@@ -857,12 +872,14 @@ void presentGameAndOverlay() {
         ? "Display Mode: Fit Aspect"
         : (g_scaleMode == ScaleMode::IntegerPixel ? "Display Mode: Integer Pixel" : "Display Mode: Stretch 16:9");
     const char* filtLabel = g_smoothFilter ? "Scaling Filter: Smooth (Bilinear)" : "Scaling Filter: Crisp (Nearest)";
+    const char* inputLabel = g_inputMode == InputMode::Gamepad ? "Input: Gamepad" : "Input: Keyboard";
     const char* hudLabel = g_showPerfHud ? "Performance HUD: On" : "Performance HUD: Off";
 
     const char* items[QUICK_MENU_COUNT] = {
         "Resume Game",
         scaleLabel,
         filtLabel,
+        inputLabel,
         hudLabel,
         "Soft Reset Game (F12)",
         g_returnNro.empty() ? "Return to Game Select (N/A)" : "Return to Game Select",
@@ -1060,25 +1077,64 @@ void releaseAllHeldKeys() {
   }
 }
 
+std::string inputConfigPath() {
+  // The folder name alone is not unique once non-ASCII characters are dropped, so add a path hash.
+  uint32_t h = 2166136261u;
+  for (unsigned char c : g_gameDir) h = (h ^ c) * 16777619u;
+  char buf[16];
+  snprintf(buf, sizeof(buf), "-%08x.ini", static_cast<unsigned>(h));
+  return g_launcherDir + "/config/wolf/" + g_projectId + buf;
+}
+
+void loadInputMode() {
+  FILE* f = fopen(inputConfigPath().c_str(), "rb");
+  if (f) {
+    char buf[64] {};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    buf[n] = 0;
+    fclose(f);
+    if (strstr(buf, "input=gamepad")) g_inputMode = InputMode::Gamepad;
+  }
+  g_gamepadExposed = g_inputMode == InputMode::Gamepad;
+  logMsg("[input] mode: %s", g_inputMode == InputMode::Gamepad ? "gamepad" : "keyboard");
+}
+
+void toggleInputMode() {
+  releaseAllHeldKeys();
+  g_gamepad = {};
+  g_minusTapFrames = 0;
+  g_inputMode = g_inputMode == InputMode::Gamepad ? InputMode::Keyboard : InputMode::Gamepad;
+  if (g_inputMode == InputMode::Gamepad) g_gamepadExposed = true;
+  const char* name = g_inputMode == InputMode::Gamepad ? "gamepad" : "keyboard";
+  mkdirsHost(g_launcherDir + "/config/wolf");
+  FILE* f = fopen(inputConfigPath().c_str(), "wb");
+  if (f) {
+    fprintf(f, "input=%s\n", name);
+    fclose(f);
+  }
+  logMsg("[input] switched to %s%s", name, f ? "" : " (could not save the setting)");
+}
+
 void executeQuickMenuAction(int idx) {
   switch (idx) {
     case 0: g_quickMenuOpen = false; break;
     case 1: g_scaleMode = static_cast<ScaleMode>((static_cast<int>(g_scaleMode) + 1) % 3); break;
     case 2: g_smoothFilter = !g_smoothFilter; break;
-    case 3: g_showPerfHud = !g_showPerfHud; break;
-    case 4:
+    case 3: toggleInputMode(); break;
+    case 4: g_showPerfHud = !g_showPerfHud; break;
+    case 5:
       g_quickMenuOpen = false;
       emitKeyEvent(true, 123, "F12", "F12", false, false);
       g_pendingF12ReleaseFrames = 3;
       break;
-    case 5:
+    case 6:
       if (!g_returnNro.empty()) {
         g_returnToLauncher = true;
         g_shouldExit = true;
         g_quickMenuOpen = false;
       }
       break;
-    case 6:
+    case 7:
       g_returnToLauncher = false;
       g_shouldExit = true;
       g_quickMenuOpen = false;
@@ -1089,7 +1145,7 @@ void executeQuickMenuAction(int idx) {
 void pollSwitchInput() {
   if (!g_padsInited) return;
   u64 kDown = 0, kHeld = 0;
-  HidAnalogStickState stickL {0, 0};
+  HidAnalogStickState stickL {0, 0}, stickR {0, 0};
   for (int i = 0; i < 8; i++) {
     padUpdate(&g_pads[i]);
     kDown |= padGetButtonsDown(&g_pads[i]);
@@ -1097,7 +1153,14 @@ void pollSwitchInput() {
     HidAnalogStickState s = padGetStickPos(&g_pads[i], 0);
     if (std::abs(s.x) > std::abs(stickL.x)) stickL.x = s.x;
     if (std::abs(s.y) > std::abs(stickL.y)) stickL.y = s.y;
+    s = padGetStickPos(&g_pads[i], 1);
+    if (std::abs(s.x) > std::abs(stickR.x)) stickR.x = s.x;
+    if (std::abs(s.y) > std::abs(stickR.y)) stickR.y = s.y;
   }
+  // Neutral unless this poll reaches the gamepad branch at the end (Quick Menu closed, gamepad mode).
+  g_gamepad = {};
+  if (g_quickMenuOpen) g_suppressedButtons = kHeld;
+  else g_suppressedButtons &= kHeld;
 
   if (g_pendingF12ReleaseFrames > 0 && --g_pendingF12ReleaseFrames == 0) {
     emitKeyEvent(false, 123, "F12", "F12", false, false);
@@ -1119,6 +1182,7 @@ void pollSwitchInput() {
       g_minusHoldFired = false;
     }
     if (!minusHeld) {
+      if (g_minusDownMs >= 0.0 && !g_minusHoldFired && g_inputMode == InputMode::Gamepad) g_minusTapFrames = 3;
       if (g_minusHoldProgress > 0.0f) g_gameFrameDirty = true;  // repaint once to clear the hint
       g_minusDownMs = -1.0;
       g_minusHoldProgress = 0.0f;
@@ -1155,7 +1219,7 @@ void pollSwitchInput() {
     }
     if (kDown & HidNpadButton_A) { executeQuickMenuAction(g_quickMenuSel); return; }
     if (touchDown && !g_prevTouchDown) {
-      int mw = 560, mh = 456;
+      int mw = QUICK_MENU_W, mh = QUICK_MENU_H;
       int mx = (SCREEN_W - mw) / 2, my = (SCREEN_H - mh) / 2;
       for (int i = 0; i < QUICK_MENU_COUNT; i++) {
         int ry = my + 74 + i * 48;
@@ -1168,6 +1232,31 @@ void pollSwitchInput() {
     }
     g_prevTouchDown = touchDown;
     return;
+  }
+
+  kHeld &= ~g_suppressedButtons;  // the press that closed the Quick Menu must not reach the game
+  if (g_inputMode == InputMode::Gamepad) {
+    static constexpr struct { u64 npad; int button; } MAP[] = {
+        {HidNpadButton_A, wolfpad::BTN_A}, {HidNpadButton_B, wolfpad::BTN_B},
+        {HidNpadButton_X, wolfpad::BTN_X}, {HidNpadButton_Y, wolfpad::BTN_Y},
+        {HidNpadButton_L, wolfpad::BTN_L}, {HidNpadButton_R, wolfpad::BTN_R},
+        {HidNpadButton_ZL, wolfpad::BTN_ZL}, {HidNpadButton_ZR, wolfpad::BTN_ZR},
+        {HidNpadButton_Plus, wolfpad::BTN_PLUS},
+        {HidNpadButton_StickL, wolfpad::BTN_LSTICK}, {HidNpadButton_StickR, wolfpad::BTN_RSTICK},
+        {HidNpadButton_Up, wolfpad::BTN_UP}, {HidNpadButton_Down, wolfpad::BTN_DOWN},
+        {HidNpadButton_Left, wolfpad::BTN_LEFT}, {HidNpadButton_Right, wolfpad::BTN_RIGHT},
+    };
+    for (const auto& m : MAP) {
+      if (kHeld & m.npad) g_gamepad.buttons |= 1u << m.button;
+    }
+    if (g_minusTapFrames > 0) {
+      g_minusTapFrames--;
+      g_gamepad.buttons |= 1u << wolfpad::BTN_MINUS;
+    }
+    wolfpad::stickToAxes(stickL.x, stickL.y, g_gamepad.axes[0], g_gamepad.axes[1]);
+    wolfpad::stickToAxes(stickR.x, stickR.y, g_gamepad.axes[2], g_gamepad.axes[3]);
+    kHeld = 0;  // no emulated keys in gamepad mode
+    stickL = {0, 0};
   }
 
   bool nowHeld[13] = {
@@ -1384,8 +1473,16 @@ void w2c_env_emscripten_sleep(struct w2c_env*, u32 ms) {
 }
 
 u32 w2c_env_emscripten_sample_gamepad_data(struct w2c_env*) { return 0; }
-u32 w2c_env_emscripten_get_num_gamepads(struct w2c_env*) { return 0; }
-u32 w2c_env_emscripten_get_gamepad_status(struct w2c_env*, u32, u32) { return static_cast<u32>(-7); }
+u32 w2c_env_emscripten_get_num_gamepads(struct w2c_env*) { return g_gamepadExposed ? 1 : 0; }
+u32 w2c_env_emscripten_get_gamepad_status(struct w2c_env*, u32 index, u32 ptr) {
+  if (!g_gamepadExposed || index != 0) return static_cast<u32>(-7);  // EMSCRIPTEN_RESULT_NO_DATA
+  if (!g_gamepadReadLogged) {
+    g_gamepadReadLogged = true;
+    logMsg("[input] runtime reads the gamepad");
+  }
+  wolfpad::fillEvent(wasmPtr(ptr), g_gamepad, nowMs());
+  return 0;
+}
 u32 w2c_env_emscripten_set_gamepadconnected_callback_on_thread(struct w2c_env*, u32, u32, u32, u32) { return 0; }
 u32 w2c_env_emscripten_set_gamepaddisconnected_callback_on_thread(struct w2c_env*, u32, u32, u32, u32) { return 0; }
 
@@ -2296,6 +2393,7 @@ int main(int argc, char* argv[]) {
   }
 
   initSwitchPads();
+  loadInputMode();
 
   renderBootLoadingFrame(0.15f, "Mounting WOLF RPG archives in memory\xE2\x80\xA6", g_gameDir);
   g_vfs.init(g_gameDir, "romfs:", g_projectId);

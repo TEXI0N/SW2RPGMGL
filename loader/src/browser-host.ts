@@ -1449,6 +1449,9 @@ export function createBrowserHost(
     focus() {}
     blur() {}
     select() {}
+    // JSON.stringify of a real element is `{}` (its properties are accessors). Live2D plugins keep the game
+    // canvas in an object that goes into the save file; parentNode/children would make that circular.
+    toJSON(): Record<string, never> { return {}; }
   }
 
   class ScriptNode extends DomNode {
