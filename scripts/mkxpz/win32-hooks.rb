@@ -581,14 +581,44 @@ module SwitchControls
 end
 
 if defined?(Input) && Input.respond_to?(:text_input=)
+	SW2_INPUT_C = Input::C # games redefine the constant
 	class << Input
 		alias_method :__sw2_set_text_input, :text_input=
 		def text_input=(v)
 			@sw2_text_wanted = v ? true : false
+			@sw2_text_got = false
+			@sw2_text_kept = nil
+			@sw2_text_frame = Graphics.frame_count
 			__sw2_set_text_input(v)
 		end
 		def sw2_text_wanted?
 			@sw2_text_wanted ? true : false
+		end
+
+		# SDL's own state stays off with the system keyboard. Pokemon Insurgence switches text input on again
+		# in every frame it reads as off, which opened the keyboard over and over: answer what was requested.
+		# If the keyboard was closed without any text, A makes it read as off once, so such a game reopens it.
+		if method_defined?(:text_input) && method_defined?(:gets) && method_defined?(:trigger?)
+			alias_method :__sw2_text_gets, :gets
+			alias_method :__sw2_text_trigger?, :trigger?
+			def text_input
+				return false unless @sw2_text_wanted
+				return true if @sw2_text_got || (Graphics.frame_count - @sw2_text_frame).between?(0, 20)
+				return true unless __sw2_text_trigger?(SW2_INPUT_C)
+				text = __sw2_text_gets.to_s
+				return false if text.empty?
+				@sw2_text_kept = text
+				@sw2_text_got = true
+			end
+			def gets
+				text = __sw2_text_gets
+				if @sw2_text_kept
+					text = @sw2_text_kept + text.to_s
+					@sw2_text_kept = nil
+				end
+				@sw2_text_got = true unless text.nil? || text.empty?
+				text
+			end
 		end
 	end
 end
@@ -644,5 +674,117 @@ unless defined?(::RGSS_VERSION)
 		rescue StandardError => e
 			System.puts("[screen] resolution check failed: #{e.class}: #{e.message}") rescue nil
 		end
+	end
+end
+
+# --- Missing pictures. The engine shows an empty picture instead of stopping the game, but scripts also use
+#     "load it and rescue the error" to find out whether a picture exists (Victor Engine's file_test: LISA: The
+#     Joyful then walked with an empty "[wlk]" picture). Code that rescues the error gets the error.
+module SW2MissingPicture
+	EXTS = ["", ".png", ".jpg", ".jpeg", ".bmp", ".gif"].freeze
+	CACHE = {}
+
+	def self.exists?(name)
+		return true unless System.respond_to?(:file_exist?)
+		EXTS.any? { |e| System.file_exist?(name + e) }
+	rescue StandardError
+		true
+	end
+
+	def self.rescued?(locations)
+		seen = 0
+		(locations || []).each do |l|
+			next if l.label == "new"
+			break if l.label =~ /main/ || (seen += 1) > 4
+			return true if rescues_at?(l.path.to_s, l.lineno)
+		end
+		false
+	rescue StandardError
+		false
+	end
+
+	def self.rescues_at?(path, lineno)
+		key = "#{path}|#{lineno}"
+		return CACHE[key] if CACHE.key?(key)
+		CACHE[key] = scan(path, lineno)
+	end
+
+	def self.scan(path, lineno)
+		return false unless path =~ /\A(\d+):/ && defined?($RGSS_SCRIPTS) && $RGSS_SCRIPTS
+		src = ($RGSS_SCRIPTS[$1.to_i] || [])[3]
+		return false unless src.is_a?(String)
+		lines = src.dup.force_encoding(Encoding::BINARY).split("\n")
+		at = lineno - 1
+		return false unless lines[at]
+		return true if lines[at].sub(/#.*/n, "") =~ /\S\s+rescue\b/n
+		first = at
+		first -= 1 while first > 0 && at - first < 80 && lines[first] !~ /\A\s*def\b/n
+		return false unless lines[first] =~ /\A(\s*)def\b/n
+		close = /\A#{Regexp.escape($1)}end\b/n
+		last = at
+		last += 1 while last < lines.length - 1 && last - at < 80 && lines[last] !~ close
+		handler = (at..last).find { |i| lines[i] =~ /\A\s*rescue\b/n }
+		# a "begin" in between: the rescue belongs to a later part
+		handler = nil if handler && (at + 1...handler).any? { |i| lines[i] =~ /\A\s*begin\b/n }
+		# a handler that reports the error would stop the game: the empty picture is better there
+		!!handler && lines[handler..last].none? { |l| l =~ /\b(?:print|p|msgbox|msgbox_p|exit|raise|abort|retry)\b/n }
+	end
+end
+
+class Bitmap
+	alias_method :sw2_missing_initialize, :initialize
+	def initialize(*a)
+		if a.length == 1 && a[0].is_a?(String) && !SW2MissingPicture.exists?(a[0]) &&
+				SW2MissingPicture.rescued?(caller_locations(1, 10))
+			raise Errno::ENOENT, a[0]
+		end
+		sw2_missing_initialize(*a)
+	end
+end
+
+# --- Freebird's own player takes true/false here (Impostor Factory); mkxp-z wants a number.
+if defined?(Graphics) && Graphics.respond_to?(:smooth_scaling=)
+	class << Graphics
+		[:smooth_scaling=, :bitmap_smooth_scaling=].each do |m|
+			next unless method_defined?(m)
+			old = :"sw2_number_#{m.to_s.chomp('=')}"
+			alias_method old, m
+			define_method(m) { |v| __send__(old, v == true ? 1 : (v ? v : 0)) }
+		end
+	end
+end
+
+# --- Functions only Freebird's own player has (Impostor Factory)
+module Kernel
+	unless method_defined?(:_mkxp_set_default_font_family) || private_method_defined?(:_mkxp_set_default_font_family)
+		def _mkxp_set_default_font_family(name)
+			name = name.first if name.is_a?(Array)
+			System.default_font_family = name.to_s if name && System.respond_to?(:default_font_family=)
+			nil
+		rescue StandardError => e
+			System.puts("[font] default family #{name.inspect}: #{e.message}")
+			nil
+		end
+
+		def _mkxp_set_message_text_scale(*)
+			nil
+		end
+
+		def _steam_achievement_unlock(*)
+			nil
+		end
+	end
+end
+
+# --- A game that ends without an error leaves nothing in the log: say what ended it.
+at_exit do
+	begin
+		err = $!
+		if err.is_a?(SystemExit)
+			System.puts("[exit] the game called exit: #{(err.backtrace || []).first(6).join('  <-  ')}")
+		elsif err.nil?
+			System.puts("[exit] the game's scripts ended normally (scene: #{$scene.class})")
+		end
+	rescue StandardError
 	end
 end

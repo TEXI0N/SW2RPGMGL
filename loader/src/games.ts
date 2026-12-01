@@ -27,6 +27,8 @@ export interface GameConfig {
   audioFormat?: 'auto' | 'ogg' | 'm4a';
   displayMode?: DisplayMode;
   filterMode?: FilterMode;
+  /** MV/MZ: output size for this game; the default is the Quick Menu setting (1080p). */
+  output?: '1080p' | '720p';
   /** MV: reuse map data + Spriteset_Map across pause-menu round-trips (default true). */
   fastMenu?: boolean;
   /** MV Live2D: Cubism Core mesh update rate — 'auto' (halve when it is slow, default), 'half', 'full'. */
@@ -236,6 +238,9 @@ function parseGameConfig(
       parsed.filterMode === 'bicubic'
     ) {
       cfg.filterMode = parsed.filterMode;
+    }
+    if (parsed.output === '1080p' || parsed.output === '720p') {
+      cfg.output = parsed.output;
     }
     if (typeof parsed.fastMenu === 'boolean') {
       cfg.fastMenu = parsed.fastMenu;

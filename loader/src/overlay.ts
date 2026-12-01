@@ -5,6 +5,7 @@ import type { BrowserHost, DisplayMode, FilterMode } from './browser-host';
 import type { GameEntry } from './games';
 import type { InputBridge } from './input';
 import { getSwitch, log } from './log';
+import { outputLabel, toggleOutputSize, uiScale } from './output-size';
 import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode, type PerfHudSnapshot } from './perf-hud';
 
 export interface OverlayController {
@@ -192,6 +193,13 @@ export function createOverlay(
         },
       },
       {
+        label: outputLabel(),
+        run: () => {
+          toggleOutputSize();
+          lastGlKey = '';
+        },
+      },
+      {
         label: `Performance HUD: ${HUD_MODE_LABELS[hudMode]}`,
         run: () => {
           hudMode = nextHudMode(hudMode);
@@ -223,11 +231,13 @@ export function createOverlay(
   }
 
   function drawMenu(ctx: any) {
-    const sw = ctx.canvas?.width || 1280;
-    const sh = ctx.canvas?.height || 720;
+    const ui = uiScale(ctx.canvas);
+    const sw = (ctx.canvas?.width || 1280) / ui;
+    const sh = (ctx.canvas?.height || 720) / ui;
     const list = items();
 
     ctx.save();
+    if (ui !== 1) ctx.scale(ui, ui);
     ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
     ctx.fillRect(0, 0, sw, sh);
 
@@ -351,7 +361,7 @@ export function createOverlay(
       const holdProgress = open ? 0 : input.getMinusHoldProgress();
       if (ctx) {
         if (holdProgress > 0) {
-          drawMinusHoldHint(ctx, ctx.canvas?.width || 1280, ctx.canvas?.height || 720, holdProgress);
+          drawMinusHoldHint(ctx, ctx.canvas?.width || 1280, ctx.canvas?.height || 720, holdProgress, uiScale(ctx.canvas));
         }
         if (open) {
           drawMenu(ctx);
@@ -362,7 +372,9 @@ export function createOverlay(
             if (typeof ctx.setTransform === 'function') ctx.setTransform(1, 0, 0, 1, 0, 0);
             ctx.globalAlpha = 1;
             ctx.globalCompositeOperation = 'source-over';
-            ctx.drawImage(cached.canvas, 0, 0);
+            const ui = uiScale(ctx.canvas);
+            if (ui === 1) ctx.drawImage(cached.canvas, 0, 0);
+            else ctx.drawImage(cached.canvas, 0, 0, cached.canvas.width * ui, cached.canvas.height * ui);
             ctx.restore();
           } else {
             drawHud(ctx);

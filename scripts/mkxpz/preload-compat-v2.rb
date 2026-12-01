@@ -5,7 +5,7 @@
 # --- Structured MKXP-Z diagnostic summary written to sdmc:/switch/SW2RPGMGL/log/mkxpz.log at boot
 begin
 	module SW2Diag
-		VERSION = "0.3.4"
+		VERSION = "0.3.5"
 		RGSS_NAMES = {
 			1 => "RPG Maker XP (RGSS1)",
 			2 => "RPG Maker VX (RGSS2)",
@@ -144,6 +144,12 @@ module SW2PathFix
 		(p.is_a?(String) && p.include?("\\")) ? p.tr("\\", "/") : p
 	end
 
+	# Dir.glob: an escaped bracket stays one (Hylics: "Parallaxes/" + name + '\[*\].png')
+	def self.fix_glob(p)
+		return p.map { |x| fix_glob(x) } if p.is_a?(Array)
+		(p.is_a?(String) && p.include?("\\")) ? p.gsub(/\\(?![\[\]{}])/, "/") : p
+	end
+
 	OPENERS = [:open, :new].freeze
 
 	# Windows lets a file be opened for writing twice (To the Moon: File.new(f, "w") immediately followed
@@ -175,7 +181,7 @@ module SW2PathFix
 					if all_args
 						a = a.map { |x| SW2PathFix.fix(x) }
 					elsif !a.empty?
-						a[0] = SW2PathFix.fix(a[0])
+						a[0] = (m == :glob || m == :[]) ? SW2PathFix.fix_glob(a[0]) : SW2PathFix.fix(a[0])
 					end
 					if reopen
 						SW2PathFix.with_reopen(a[0], a[1] || k[:mode]) { k.empty? ? super(*a, &b) : super(*a, **k, &b) }

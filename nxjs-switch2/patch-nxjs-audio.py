@@ -199,3 +199,60 @@ bool sum_inputs(nx_audio_graph *g, nx_audio_node *n, double t0,
     ("		zero_bus(n);\n		return;\n	}\n	n->processing = true;\n",
      "		zero_bus(n);\n		n->silent = true;\n		return;\n	}\n	n->processing = true;\n"),
 ])
+
+# decodeAudioData: some encoders end Ogg Vorbis files with an empty packet. FFmpeg answers those with "Invalid
+# argument", and the whole sound was thrown away. Damaged packets are left out, like in browsers.
+p = SRC / "media-decoder.cc"
+s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+if "[switch2] empty packets" not in s:
+    for old, new in [
+        ("""		bool at_eof = ret == AVERROR_EOF;
+		if (ret < 0 && !at_eof) {
+			av_strerror(ret, errbuf, errbuf_size);
+			goto done;
+		}
+		if (!at_eof && pkt->stream_index != stream) {
+""", """		// [switch2] empty packets are skipped; a damaged end is left out
+		bool at_eof = ret == AVERROR_EOF || (ret < 0 && nch > 0);
+		if (ret < 0 && !at_eof) {
+			av_strerror(ret, errbuf, errbuf_size);
+			goto done;
+		}
+		if (!at_eof && (pkt->stream_index != stream || pkt->size <= 0)) {
+"""),
+        ("""		if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
+			av_strerror(ret, errbuf, errbuf_size);
+			goto done;
+		}
+		while (true) {
+			ret = avcodec_receive_frame(ctx, frame);
+			if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+				break;
+			if (ret < 0) {
+				av_strerror(ret, errbuf, errbuf_size);
+				goto done;
+			}
+""", """		if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
+			av_strerror(ret, errbuf, errbuf_size);
+			if (++bad_packets > 200 && nch == 0)
+				goto done;
+			if (!at_eof)
+				continue;
+		}
+		while (true) {
+			ret = avcodec_receive_frame(ctx, frame);
+			if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+				break;
+			if (ret < 0) {
+				av_strerror(ret, errbuf, errbuf_size);
+				if (++bad_packets > 200 && nch == 0)
+					goto done;
+				break;
+			}
+"""),
+        ("	int nch = 0;\n	bool ok = false;\n	// Planar accumulation buffers", "	int nch = 0;\n	int bad_packets = 0;\n	bool ok = false;\n	// Planar accumulation buffers"),
+    ]:
+        assert s.count(old) == 1, (s.count(old), old[:100])
+        s = s.replace(old, new)
+    p.write_text(s, encoding="utf-8", newline="\n")
+    print("[patched] media-decoder.cc (empty packets)")

@@ -31,6 +31,7 @@ import {
   registerGameFonts,
 } from './mv-compat';
 import { installNodeCompat } from './node-compat';
+import { applyOutputSize, uiScale } from './output-size';
 import { createOverlay } from './overlay';
 import { installAsmNative } from './asm-native';
 import { installNativeSaveCodec, installSdSaves } from './saves';
@@ -78,11 +79,12 @@ function drawSplash(
   isError = false,
 ): void {
   if (!ctx) return;
-  const sw = ctx.canvas?.width || 1280;
-  const sh = ctx.canvas?.height || 720;
+  const ui = uiScale(ctx.canvas);
+  const sw = (ctx.canvas?.width || 1280) / ui;
+  const sh = (ctx.canvas?.height || 720) / ui;
 
   ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.setTransform(ui, 0, 0, ui, 0, 0);
   ctx.fillStyle = isError ? '#1a0c12' : '#0d1018';
   ctx.fillRect(0, 0, sw, sh);
 
@@ -484,6 +486,7 @@ async function boot(): Promise<void> {
       return;
     }
     const webglReason = detectMvNeedsWebGL(sw, directGame);
+    applyOutputSize(sw as any, loaderDir, directGame.config.output);
     const screenCtx = webglReason ? null : screen?.getContext?.('2d');
     if (screenCtx) installFontLeakGuard(screenCtx);
     allowPlusExit = false;

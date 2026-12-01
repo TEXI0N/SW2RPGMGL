@@ -54,7 +54,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.4"
+#define SW2RPGMGL_VERSION "0.3.5"
 #endif
 
 namespace {
@@ -336,7 +336,12 @@ bool g_gameFrameDirty = false;
 
 enum class ScaleMode { Fit = 0, IntegerPixel = 1, Stretch = 2 };
 ScaleMode g_scaleMode = ScaleMode::Fit;
-bool g_smoothFilter = false;
+// Sharp: every game pixel is enlarged to a whole number of screen pixels first, then scaled down smoothly, so
+// pixels keep their shape and an equal size (640x480 is 2.25x on a 1080p screen).
+enum class FilterMode { Sharp = 0, Smooth = 1, Crisp = 2 };
+FilterMode g_filterMode = FilterMode::Sharp;
+GLuint g_sharpFbo = 0, g_sharpTex = 0;
+int g_sharpW = 0, g_sharpH = 0;
 bool g_showPerfHud = false;
 bool g_quickMenuOpen = false;
 int g_quickMenuSel = 0;
@@ -617,6 +622,7 @@ bool initUiOverlayGl() {
 
 bool initEglSwitch2() {
   NWindow* win = nwindowGetDefault();
+  nwindowSetDimensions(win, 1920, 1080);  // the system's default is 1280x720
   g_eglDpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
   if (!g_eglDpy) return false;
   if (!eglInitialize(g_eglDpy, nullptr, nullptr)) return false;
@@ -790,6 +796,37 @@ ViewRect computeDestViewport() {
   return {(g_screenW - dw) / 2, (g_screenH - dh) / 2, dw, dh};
 }
 
+// The enlarged copy for the Sharp filter (kept until the sizes change). False when it is not possible.
+bool ensureSharpFbo(const ViewRect& vr) {
+  const int kx = std::max(1, (vr.w + g_gameW - 1) / g_gameW);
+  const int ky = std::max(1, (vr.h + g_gameH - 1) / g_gameH);
+  const int w = g_gameW * kx, h = g_gameH * ky;
+  if (w > 4096 || h > 4096) return false;
+  if (g_sharpFbo && g_sharpW == w && g_sharpH == h) return true;
+  GLint prevTex = 0, prevDraw = 0, prevRead = 0;
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw);
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);
+  if (!g_sharpFbo) glGenFramebuffers(1, &g_sharpFbo);
+  if (!g_sharpTex) glGenTextures(1, &g_sharpTex);
+  glBindTexture(GL_TEXTURE_2D, g_sharpTex);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glBindFramebuffer(GL_FRAMEBUFFER, g_sharpFbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_sharpTex, 0);
+  const bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  g_sharpW = w;
+  g_sharpH = h;
+  glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDraw));
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevRead));
+  logMsg("[gl] Sharp filter: %dx%d -> %dx%d -> %dx%d%s", g_gameW, g_gameH, w, h, vr.w, vr.h,
+         ok ? "" : " (not available)");
+  if (!ok) g_filterMode = FilterMode::Smooth;
+  return ok;
+}
+
 constexpr int QUICK_MENU_COUNT = 8;
 constexpr int QUICK_MENU_W = 560;
 constexpr int QUICK_MENU_H = 504;
@@ -819,8 +856,19 @@ void presentGameAndOverlay() {
   glClear(GL_COLOR_BUFFER_BIT);
 
   glBindFramebuffer(GL_READ_FRAMEBUFFER, g_gameFbo);
-  GLenum filt = (g_smoothFilter && g_scaleMode != ScaleMode::IntegerPixel) ? GL_LINEAR : GL_NEAREST;
-  glBlitFramebuffer(0, 0, g_gameW, g_gameH, vr.x, glY0, vr.x + vr.w, glY1, GL_COLOR_BUFFER_BIT, filt);
+  const bool whole = vr.w % g_gameW == 0 && vr.h % g_gameH == 0;
+  const FilterMode fm = (whole || g_scaleMode == ScaleMode::IntegerPixel) ? FilterMode::Crisp : g_filterMode;
+  if (fm == FilterMode::Sharp && ensureSharpFbo(vr)) {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_gameFbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_sharpFbo);
+    glBlitFramebuffer(0, 0, g_gameW, g_gameH, 0, 0, g_sharpW, g_sharpH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_sharpFbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, g_sharpW, g_sharpH, vr.x, glY0, vr.x + vr.w, glY1, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+  } else {
+    glBlitFramebuffer(0, 0, g_gameW, g_gameH, vr.x, glY0, vr.x + vr.w, glY1, GL_COLOR_BUFFER_BIT,
+                      fm == FilterMode::Crisp ? GL_NEAREST : GL_LINEAR);
+  }
 
   if (g_showPerfHud && !g_quickMenuOpen) {
     int hw = 250, hh = 34;
@@ -829,10 +877,10 @@ void presentGameAndOverlay() {
     char buf[96];
     snprintf(buf, sizeof(buf), "%.0f FPS  \xE2\x80\xA2  %dx%d  WOLF", g_fpsValue, g_gameW, g_gameH);
     g_font.draw(g_uiPixels.data(), hw, hh, buf, 12, 7, 15, 0x8EF5B8FFu, 0);
-    float x0 = -1.0f + 2.0f * (16.0f / g_screenW);
-    float x1 = -1.0f + 2.0f * ((16.0f + hw) / g_screenW);
-    float y1 = 1.0f - 2.0f * (14.0f / g_screenH);
-    float y0 = 1.0f - 2.0f * ((14.0f + hh) / g_screenH);
+    float x0 = -1.0f + 2.0f * (16.0f / SCREEN_W);
+    float x1 = -1.0f + 2.0f * ((16.0f + hw) / SCREEN_W);
+    float y1 = 1.0f - 2.0f * (14.0f / SCREEN_H);
+    float y0 = 1.0f - 2.0f * ((14.0f + hh) / SCREEN_H);
     drawOverlayBuffer(hw, hh, x0, y0, x1, y1);
   }
 
@@ -844,12 +892,12 @@ void presentGameAndOverlay() {
     fillOverlayRect(g_uiPixels.data(), hw, hh, 14, 30, hw - 28, 8, 0x464646FFu);
     int fillW = static_cast<int>((hw - 28) * g_minusHoldProgress);
     if (fillW > 0) fillOverlayRect(g_uiPixels.data(), hw, hh, 14, 30, fillW, 8, 0xF0B5FFFFu);
-    float px0 = static_cast<float>((g_screenW - hw) / 2);
-    float py0 = static_cast<float>(g_screenH - hh - 28);
-    float x0 = -1.0f + 2.0f * (px0 / g_screenW);
-    float x1 = -1.0f + 2.0f * ((px0 + hw) / g_screenW);
-    float y1 = 1.0f - 2.0f * (py0 / g_screenH);
-    float y0 = 1.0f - 2.0f * ((py0 + hh) / g_screenH);
+    float px0 = static_cast<float>((SCREEN_W - hw) / 2);
+    float py0 = static_cast<float>(SCREEN_H - hh - 28);
+    float x0 = -1.0f + 2.0f * (px0 / SCREEN_W);
+    float x1 = -1.0f + 2.0f * ((px0 + hw) / SCREEN_W);
+    float y1 = 1.0f - 2.0f * (py0 / SCREEN_H);
+    float y0 = 1.0f - 2.0f * ((py0 + hh) / SCREEN_H);
     drawOverlayBuffer(hw, hh, x0, y0, x1, y1);
   }
 
@@ -871,7 +919,8 @@ void presentGameAndOverlay() {
     const char* scaleLabel = (g_scaleMode == ScaleMode::Fit)
         ? "Display Mode: Fit Aspect"
         : (g_scaleMode == ScaleMode::IntegerPixel ? "Display Mode: Integer Pixel" : "Display Mode: Stretch 16:9");
-    const char* filtLabel = g_smoothFilter ? "Scaling Filter: Smooth (Bilinear)" : "Scaling Filter: Crisp (Nearest)";
+    const char* filtLabel = g_filterMode == FilterMode::Sharp ? "Scaling Filter: Sharp"
+        : (g_filterMode == FilterMode::Smooth ? "Scaling Filter: Smooth (Bilinear)" : "Scaling Filter: Crisp (Nearest)");
     const char* inputLabel = g_inputMode == InputMode::Gamepad ? "Input: Gamepad" : "Input: Keyboard";
     const char* hudLabel = g_showPerfHud ? "Performance HUD: On" : "Performance HUD: Off";
 
@@ -1119,7 +1168,7 @@ void executeQuickMenuAction(int idx) {
   switch (idx) {
     case 0: g_quickMenuOpen = false; break;
     case 1: g_scaleMode = static_cast<ScaleMode>((static_cast<int>(g_scaleMode) + 1) % 3); break;
-    case 2: g_smoothFilter = !g_smoothFilter; break;
+    case 2: g_filterMode = static_cast<FilterMode>((static_cast<int>(g_filterMode) + 1) % 3); break;
     case 3: toggleInputMode(); break;
     case 4: g_showPerfHud = !g_showPerfHud; break;
     case 5:
@@ -1286,6 +1335,8 @@ void pollSwitchInput() {
 
   if (touchDown) {
     const ViewRect& vr = g_lastViewRect;
+    tx = tx * g_screenW / SCREEN_W;  // touch positions are in 1280x720
+    ty = ty * g_screenH / SCREEN_H;
     int gx = std::clamp((tx - vr.x) * g_gameW / std::max(1, vr.w), 0, std::max(0, g_gameW - 1));
     int gy = std::clamp((ty - vr.y) * g_gameH / std::max(1, vr.h), 0, std::max(0, g_gameH - 1));
     g_lastGameTouchX = gx; g_lastGameTouchY = gy;

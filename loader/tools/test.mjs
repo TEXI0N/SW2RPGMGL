@@ -4330,7 +4330,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.4', 'SW2RPGMGL_VERSION must be bumped to 0.3.4');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.5', 'SW2RPGMGL_VERSION must be bumped to 0.3.5');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4420,7 +4420,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.4 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.5 — RPG Maker MV Engine (mv.log)'));
     assert.ok(mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'));
 
     // Verify OMORI custom encryption detection
@@ -4452,7 +4452,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.4 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.5 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4461,7 +4461,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.4 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.5 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -5083,6 +5083,198 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   console.log('[PASS] Unchanged HUD texts');
 }
 
+// crypto: native AES / GHASH / SHA-256 (stand-ins made with node:crypto) and JavaScript give the same results
+{
+  const nodeCrypto = await import('node:crypto');
+  const target = {};
+  mod.installNodeCompat(target, null, 'sdmc:/g/www', 'sdmc:/g/save');
+  const shim = target.require('crypto');
+  const calls = { aes: 0, ghash: 0, sha: 0 };
+  const keyOf = (rk) => {
+    const key = Buffer.alloc(rk.length === 44 ? 16 : rk.length === 52 ? 24 : 32);
+    for (let i = 0; i < key.length / 4; i++) key.writeUInt32BE(rk[i], i * 4);
+    return key;
+  };
+  const native = {
+    aesBlocks(mode, rk, chain, src, so, dst, d0, blocks) {
+      calls.aes++;
+      const key = keyOf(rk);
+      const n = blocks * 16;
+      const data = Buffer.from(src.subarray(so, so + n));
+      assert.equal(data.length, n);
+      const iv = Buffer.from(chain);
+      let out;
+      if (mode < 2) {
+        const ecb = nodeCrypto.createCipheriv(`aes-${key.length * 8}-ecb`, key, null);
+        ecb.setAutoPadding(false);
+        out = Buffer.alloc(n);
+        let c = BigInt('0x' + iv.toString('hex'));
+        const low = mode === 1 ? 0xffffffffn : (1n << 128n) - 1n;
+        for (let b = 0; b < blocks; b++) {
+          const ks = ecb.update(Buffer.from(c.toString(16).padStart(32, '0'), 'hex'));
+          for (let k = 0; k < 16; k++) out[b * 16 + k] = data[b * 16 + k] ^ ks[k];
+          c = (c & ~low) | ((c + 1n) & low);
+        }
+        chain.set(Buffer.from(c.toString(16).padStart(32, '0'), 'hex'));
+      } else {
+        const alg = `aes-${key.length * 8}-cbc`;
+        const c = mode === 2 ? nodeCrypto.createDecipheriv(alg, key, iv) : nodeCrypto.createCipheriv(alg, key, iv);
+        c.setAutoPadding(false);
+        out = Buffer.concat([c.update(data), c.final()]);
+        if (n) chain.set((mode === 2 ? data : out).subarray(n - 16));
+      }
+      dst.set(out, d0);
+      return true;
+    },
+    ghash(state, h, data) {
+      calls.ghash++;
+      const R = 0xe1n << 120n;
+      const big = (b) => BigInt('0x' + Buffer.from(b).toString('hex'));
+      let x = big(state);
+      for (let off = 0; off < data.length; off += 16) {
+        const blk = Buffer.alloc(16);
+        blk.set(data.subarray(off, off + 16));
+        x ^= big(blk);
+        let z = 0n;
+        let v = big(h);
+        for (let i = 127n; i >= 0n; i--) {
+          if ((x >> i) & 1n) z ^= v;
+          v = v & 1n ? (v >> 1n) ^ R : v >> 1n;
+        }
+        x = z;
+      }
+      state.set(Buffer.from(x.toString(16).padStart(32, '0'), 'hex'));
+      return true;
+    },
+    sha256(data, out) {
+      calls.sha++;
+      out.set(nodeCrypto.createHash('sha256').update(data).digest());
+      return true;
+    },
+  };
+  const run = (decode) => {
+    for (let k = 0; k < 60; k++) {
+      const bits = [128, 192, 256][k % 3];
+      const key = nodeCrypto.randomBytes(bits / 8);
+      const iv = nodeCrypto.randomBytes(16);
+      if (k % 4 === 0) iv.fill(255, 3);
+      const plain = nodeCrypto.randomBytes(1 + k * 13);
+      for (const name of ['ctr', 'gcm', 'cbc']) {
+        const alg = `aes-${bits}-${name}`;
+        const v = name === 'gcm' && k % 2 ? iv.subarray(0, 12) : iv;
+        const enc = nodeCrypto.createCipheriv(alg, key, v);
+        const aad = nodeCrypto.randomBytes(k);
+        if (name === 'gcm') enc.setAAD(aad);
+        const ct = Buffer.concat([enc.update(plain), enc.final()]);
+        const d = shim.createDecipheriv(alg, key, v);
+        if (name === 'gcm') d.setAAD(aad).setAuthTag(enc.getAuthTag());
+        const cut = k % 2 ? Math.min(ct.length, 7 + k) : 0; // several parts, in the middle of a block
+        const out = target.Buffer.concat([d.update(ct.subarray(0, cut)), d.update(ct.subarray(cut)), d.final()]);
+        assert.equal(out.toString('hex'), plain.toString('hex'), `${decode} ${alg} ${k}`);
+        const e = shim.createCipheriv(alg, key, v);
+        if (name === 'gcm') e.setAAD(aad);
+        assert.equal(target.Buffer.concat([e.update(plain), e.final()]).toString('hex'), ct.toString('hex'), `${decode} encrypt ${alg} ${k}`);
+        if (name === 'gcm') {
+          const wrong = shim.createDecipheriv(alg, key, v);
+          const tag = enc.getAuthTag();
+          tag[3] ^= 1;
+          wrong.setAAD(aad).setAuthTag(tag);
+          wrong.update(ct);
+          assert.throws(() => wrong.final());
+        }
+      }
+      assert.equal(shim.createHash('sha256').update(plain).digest('hex'), nodeCrypto.createHash('sha256').update(plain).digest('hex'));
+    }
+  };
+  const before = globalThis.__drNative;
+  delete globalThis.__drNative;
+  run('js');
+  assert.equal(calls.aes, 0);
+  globalThis.__drNative = native;
+  run('native');
+  assert.ok(calls.aes > 100 && calls.ghash > 50 && calls.sha > 20, JSON.stringify(calls));
+  // A native version with wrong results is not used
+  let used = 0;
+  globalThis.__drNative = { ...native, sha256: (d, out) => { used++; out.fill(1); return true; } };
+  run('broken native');
+  assert.equal(used, 1);
+  if (before === undefined) delete globalThis.__drNative;
+  else globalThis.__drNative = before;
+  console.log('[PASS] Native AES / SHA-256');
+}
+
+// OMORI: language files are read when they are used
+{
+  const src = `this._data[language] = {text: {}};
+			for(let directory of dirList) {
+				let filename = directory; let format = '.HERO';
+				if(format === ".HERO") {
+					let buff = fs.readFileSync(filePath + '/' + filename + format);
+					buff = Encryption.decrypt(buff);
+					this._data[language].text[filename] = yaml.safeLoad(buff.toString());
+				}
+			}`;
+  const out = mod.createScriptPreparer()('js/plugins/GTP_OmoriFixes.OMORI', src);
+  const read = [];
+  const self = { _data: {} };
+  new Function('language', 'dirList', 'fs', 'filePath', 'Encryption', 'yaml', out).call(self, 'en', ['a', 'b', 'c'],
+    { readFileSync: (p) => { read.push(p); return p; } }, '/l', { decrypt: (b) => `${b}!` }, { safeLoad: (t) => ({ t }) });
+  const text = self._data.en.text;
+  assert.deepEqual(read, []);
+  assert.deepEqual([text.b.t, text.b === text.b, read], ['/l/b.HERO!', true, ['/l/b.HERO']]);
+  text.c = { t: 'new' };
+  text.b = 5;
+  assert.deepEqual([text.c.t, text.b, Object.keys(text), text.none, read.length], ['new', 5, ['a', 'b', 'c'], undefined, 1]);
+  console.log('[PASS] OMORI language files on demand');
+}
+
+// Canvas MV: the menu background is a copy of the screen that stays on the GPU
+{
+  const before = globalThis.__drNative;
+  for (const [kind, native] of [['on the GPU', { canvasUseGpu: (c) => { c.gpu = true; return true; } }], ['in memory', undefined], ['in memory', { canvasUseGpu: () => false }]]) {
+    globalThis.__drNative = native;
+    const draws = [];
+    function Bitmap(w, h) {
+      this.width = w;
+      this.height = h;
+      const surf = { width: w, height: h };
+      this._canvas = { surface: () => surf };
+      this._context = { save() {}, restore() {}, drawImage: (...a) => draws.push([surf.gpu === true, ...a]) };
+    }
+    Bitmap.prototype._setDirty = function () {};
+    let stock = 0;
+    Bitmap.snap = () => { stock++; return new Bitmap(1, 1); };
+    const scene = {};
+    const surf = { name: 'screen' };
+    const host = new Proxy({
+      isDirectGpu: () => true, getScreenContext: () => ({ canvas: surf }), getViewport: () => ({ x: 160, y: 0, w: 960, h: 720 }),
+    }, { get: (t, k) => t[k] ?? (() => undefined) });
+    const rt = {
+      document: globalThis.document,
+      Graphics: { width: 640, height: 480, frameCount: 1, isWebGL: () => false, _createRenderer() {} },
+      PIXI: { VERSION: '4.8.9' }, Bitmap, SceneManager: { _scene: scene },
+    };
+    const lines = [];
+    const log0 = console.log;
+    console.log = (...a) => lines.push(a.join(' '));
+    try {
+      mod.installMvCompat(rt, host, {});
+      const a = Bitmap.snap(scene);
+      rt.Graphics.frameCount = 2;
+      assert.equal(Bitmap.snap(scene), a, 'one target for all snapshots');
+    } finally {
+      console.log = log0;
+    }
+    assert.equal(stock, 0);
+    assert.equal(draws.length, 2);
+    assert.deepEqual(draws[0], [kind === 'on the GPU', surf, 160, 0, 960, 720, 0, 0, 640, 480]);
+    assert.equal(lines.filter((l) => l.includes(`menu background copies stay ${kind}`)).length, 1);
+  }
+  if (before === undefined) delete globalThis.__drNative;
+  else globalThis.__drNative = before;
+  console.log('[PASS] MV menu background on the GPU');
+}
+
 // Look Outside (FilterControllerMZ): the stock tile drawing was moved to _render
 {
   const src = readFileSync(join(loaderDir, 'src', 'mz-compat.ts'), 'utf8');
@@ -5532,6 +5724,37 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.__drUndeclaredFontFamilies = prev;
   }
   console.log('[PASS] Undeclared font files fall back to the default font like on PC');
+}
+
+// Output size: 1080p unless output.txt says 720; set before the screen is used; the interface scales with it
+{
+  const prevScreen = globalThis.screen;
+  const built = await build({
+    entryPoints: [new URL('../src/output-size.ts', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')],
+    bundle: true, format: 'esm', write: false, logLevel: 'silent',
+  });
+  const out = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
+  try {
+    let file = null;
+    const sw = { readFileSync: () => file, writeFileSync: (_p, b) => { file = b; } };
+    globalThis.screen = { width: 1280, height: 720 };
+    assert.equal(out.applyOutputSize(sw, '/x'), '1080p');
+    assert.deepEqual([globalThis.screen.width, globalThis.screen.height], [1920, 1080]);
+    assert.equal(out.uiScale(globalThis.screen), 1.5);
+    assert.equal(out.uiScale({ width: 1920, height: 1080 }), 1, 'other canvases are not scaled');
+    out.toggleOutputSize();
+    assert.equal(out.outputLabel(), 'Output: 720p (next start)');
+    globalThis.screen = { width: 1280, height: 720 };
+    assert.equal(out.applyOutputSize(sw, '/x'), '720p');
+    assert.equal(globalThis.screen.width, 1280);
+    assert.equal(out.uiScale(globalThis.screen), 1);
+    assert.equal(out.applyOutputSize(sw, '/x', '1080p'), '1080p', 'mv-loader.json wins');
+    globalThis.screen = Object.freeze({ width: 1280, height: 720 });
+    assert.equal(out.applyOutputSize(sw, '/x', '1080p'), '720p', 'a screen that cannot change stays 720p');
+  } finally {
+    globalThis.screen = prevScreen;
+  }
+  console.log('[PASS] Output size 1080p / 720p setting');
 }
 
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

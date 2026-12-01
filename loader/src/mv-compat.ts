@@ -12,6 +12,7 @@
  *  - Direct GPU screen rendering & MV performance fast-paths (`WindowLayer`, `ScreenSprite`,
  *    `Tilemap` toroidal cache, fast zero-alloc `rotateHue`, `Sprite_Character` revision caching)
  */
+import { textStatsSinceLast } from './text-stats';
 import { wrapAsmFactory } from './asm-native';
 import { installCanvasGradientWipe } from './gradient-wipe';
 import { installFastPicText } from './pic-text';
@@ -1228,6 +1229,16 @@ export function createScriptPreparer(extraSkipPlugins?: string[]): ScriptFilter 
           'Object.defineProperty(Yanfly.PreloadedMaps, mapId, { configurable: true, enumerable: true, get: function() { var p = null; try { var raw = fs.readFileSync(base + "/data/" + filename); p = JSON.parse(Encryption.decrypt(raw).toString()); } catch (_) {} Object.defineProperty(Yanfly.PreloadedMaps, mapId, { value: p, writable: true, configurable: true, enumerable: true }); return p; } });',
         );
       }
+    }
+    // OMORI reads all of its 208 language files (YAML) at the start; each one is read when it is used instead.
+    if (stripped.includes('.HERO') && stripped.includes('yaml.safeLoad(buff.toString())')) {
+      stripped = stripped.replace(
+        /let\s+buff\s*=\s*fs\.readFileSync\(filePath \+ '\/' \+ filename \+ format\);\s*buff\s*=\s*Encryption\.decrypt\(buff\);\s*this\._data\[language\]\.text\[filename\]\s*=\s*yaml\.safeLoad\(buff\.toString\(\)\);/g,
+        () => `Object.defineProperty(this._data[language].text, filename, { configurable: true, enumerable: true,
+          get() { const v = yaml.safeLoad(Encryption.decrypt(fs.readFileSync(filePath + '/' + filename + format)).toString());
+            Object.defineProperty(this, filename, { configurable: true, enumerable: true, writable: true, value: v }); return v; },
+          set(v) { Object.defineProperty(this, filename, { configurable: true, enumerable: true, writable: true, value: v }); } });`,
+      );
     }
     // Guard YEP_X_MoreQuests against non-JSON separator strings in `Quest N` plugin parameters (e.g. Nightmare Knight)
     if (stripped.includes('DataManager.questDatabaseCreate') && stripped.includes("JSON.parse(Yanfly.Parameters['Quest ' + i]")) {
@@ -2535,6 +2546,7 @@ export function installMvCompat(
     let lastSnapStage: any = null;
     let lastSnapBitmap: any = null;
     let snapLogCount = 0;
+    let snapKindLogged = false;
     const snapLog = (msg: string, isWarn = false) => {
       if (isWarn && snapLogCount < 4) {
         snapLogCount++;
@@ -2630,6 +2642,16 @@ export function installMvCompat(
             if (!reused) {
               const bmp = new BitmapClass(gw, gh);
               c = snapCache = bmp?._context ? { mode: '2d', w: gw, h: gh, bitmap: bmp } : null;
+              // Reading the screen back into a canvas in memory takes ~75 ms: keep the copy on the GPU
+              let onGpu = false;
+              try {
+                const own = (bmp?._canvas || bmp?.__canvas || bmp?.canvas)?.surface?.();
+                onGpu = Boolean(own && own.width === gw && own.height === gh && (globalThis as any).__drNative?.canvasUseGpu?.(own));
+              } catch { /* ordinary canvas */ }
+              if (!snapKindLogged) {
+                snapKindLogged = true;
+                log(`[snap] menu background copies stay ${onGpu ? 'on the GPU' : 'in memory'}`);
+              }
             }
             const t1 = performance.now();
             const ctx = c?.bitmap?._context;
@@ -7906,6 +7928,7 @@ export function installMvCompat(
         }
       }
       if (hitchDetailsLogged < 80) {
+        const textInfo = textStatsSinceLast(rawFrameDelta > 40);
         // Sampled once per frame: the heap delta covers the whole frame interval, including any
         // garbage collection that ran between frames. A drop of more than 1 MiB is marked (GC).
         const heapNow = heapUsedMiB();
@@ -7924,7 +7947,7 @@ export function installMvCompat(
           const self = deepThisFrame ? transitionProf.deepTop() : '';
           log(
             `[mv-hitch] ${rawFrameDelta.toFixed(0)}ms: update=${udt.toFixed(1)}ms render=${rdt.toFixed(1)}ms other=${other.toFixed(1)}ms` +
-            `${texInfo}${heapInfo} scene=${this._scene?.constructor?.name || 'none'}${top ? ` | ${top}` : ''}` +
+            `${texInfo}${heapInfo}${textInfo} scene=${this._scene?.constructor?.name || 'none'}${top ? ` | ${top}` : ''}` +
             `${self ? ` | self: ${self}` : ''}`,
           );
         }

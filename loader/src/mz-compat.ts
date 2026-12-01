@@ -2,9 +2,11 @@
  * Universal RPG Maker MZ compatibility & hardware WebGL2 (OunceVK / GLES3) layer
  * for Nintendo Switch 2 (kaiHEN / nx.js).
  */
+import { textStatsSinceLast } from './text-stats';
 import type { AssetReader } from './assets';
 import { syncCanvas2DPluginPrototypes, type BrowserHost, type DisplayMode, type ScriptFilter } from './browser-host';
 import type { GameEntry } from './games';
+import { outputLabel, toggleOutputSize } from './output-size';
 import type { InputBridge } from './input';
 import { errorText, getSwitch, log } from './log';
 import { wrapAsmFactory } from './asm-native';
@@ -2703,7 +2705,14 @@ export function installMzCompat(
         log(`[mz-overlay] displayMode -> ${DISPLAY_MODES[idx]}`);
       },
     },
-      {
+    {
+      label: outputLabel(),
+      run: () => {
+        toggleOutputSize();
+        lastOverlayRenderKey = '';
+      },
+    },
+    {
       label: `Performance HUD: ${HUD_MODE_LABELS[hudMode]}`,
       run: () => {
         hudMode = nextHudMode(hudMode);
@@ -2936,6 +2945,7 @@ export function installMzCompat(
       };
       timeIt('updateScene', (ms) => { perfUpdMs += ms; });
     }
+    let mzDrewFrame = false;
     const origOnTick = Graphics._onTick;
     Graphics._onTick = function (deltaTime: number) {
       if (fatalLatched) return;
@@ -2958,7 +2968,19 @@ export function installMzCompat(
       }
 
       const gl = host.getWebGLContext();
-      gl?.__drClearScreen?.();
+      // Clear only right before drawing. Between two scenes nothing is drawn and the last picture has to stay,
+      // like in browsers; clearing every frame showed black until the next scene was ready.
+      const app = this._app;
+      if (app && !app.__drClearsFirst && typeof app.render === 'function') {
+        app.__drClearsFirst = true;
+        const origRender = app.render;
+        app.render = function () {
+          mzDrewFrame = true;
+          host.getWebGLContext()?.__drClearScreen?.();
+          return origRender.apply(this, arguments);
+        };
+      }
+      mzDrewFrame = false;
 
       if (overlayOpen) {
         if (this._canRender?.() && this._app?.renderer) {
@@ -2982,6 +3004,7 @@ export function installMzCompat(
       const tc1 = gl?.__drTexCounters?.();
       const texDt = tc0 && tc1 ? tc1[1] - tc0[1] : 0;
       perfTexMs += texDt;
+      const textInfo = hitchDetailsLogged < 60 ? textStatsSinceLast(tickDt > 40) : '';
       if (tickDt > 40) {
         perfHitches++;
         if (tickDt > perfHitchMax) perfHitchMax = tickDt;
@@ -2998,7 +3021,7 @@ export function installMzCompat(
             : '';
           log(
             `[mz-hitch] ${tickDt.toFixed(0)}ms: update=${updDt.toFixed(1)}ms render=${Math.max(0, tickDt - updDt).toFixed(1)}ms` +
-            `${texInfo}${heapInfo} scene=${SceneManager?._scene?.constructor?.name || 'none'}`,
+            `${texInfo}${heapInfo}${textInfo} scene=${SceneManager?._scene?.constructor?.name || 'none'}`,
           );
         }
       }
@@ -3033,7 +3056,7 @@ export function installMzCompat(
         mzHudLastMs = mzHudPrevFrameMs;
       }
 
-      if (this._app?.renderer) {
+      if (mzDrewFrame && this._app?.renderer) {
         drawOverlayAndHud(this._app.renderer);
       }
 

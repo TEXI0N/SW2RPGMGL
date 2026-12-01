@@ -589,8 +589,10 @@ export function createInputBridge(): InputBridge {
     if (TouchInput && !touchInstalled && touchTarget) {
       touchInstalled = true;
       const mapCoords = (touch: any) => {
-        const clientX = Number(touch?.clientX ?? touch?.pageX ?? touch?.x ?? 0);
-        const clientY = Number(touch?.clientY ?? touch?.pageY ?? touch?.y ?? 0);
+        // the touch screen reports 1280x720 positions, whatever the output size is
+        const k = (Number((globalThis as any).screen?.width) || 1280) / 1280;
+        const clientX = Number(touch?.clientX ?? touch?.pageX ?? touch?.x ?? 0) * k;
+        const clientY = Number(touch?.clientY ?? touch?.pageY ?? touch?.y ?? 0) * k;
         const vp = getViewport();
         const x = Math.round(((clientX - vp.x) / Math.max(1, vp.w)) * vp.gw);
         const y = Math.round(((clientY - vp.y) / Math.max(1, vp.h)) * vp.gh);

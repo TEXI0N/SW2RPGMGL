@@ -4,7 +4,7 @@
 
 <h1 align="center">SW2RPGMGL</h1>
 <p align="center">
-  <strong>Switch 2 RPG Maker Game Launcher &bull; v0.3.4</strong><br />
+  <strong>Switch 2 RPG Maker Game Launcher &bull; v0.3.5</strong><br />
   Native Nintendo Switch 2 launcher &amp; runtime suite for <strong>RPG Maker MV</strong>, <strong>MZ</strong>, <strong>VX Ace / VX / XP</strong>, and <strong>WOLF RPG Editor</strong> on <strong>kaiHEN</strong> (<code>libounce</code> + <code>OunceVK</code>).
 </p>
 
@@ -94,7 +94,7 @@ To use your own icon, put an `icon.png` in the game folder (or `www/icon/icon.pn
 
 | Engine | Auto-Detected Layout | Saves |Supported Encryption & Features |
 |---|---|---|---|
-| **RPG Maker MV** | `www/index.html` or flat `index.html` + `js/rpg_core.js` | `<game>/save/*.rpgsave` | Standard MV (`.rpgmvp`/`.rpgmvo`/`.rpgmvm`), *OMORI* AES-256-CTR (`.OMORI`/`.AUBREY`/`.KEL`/`.HERO`/`.PLUTO` via user's `Riruka24.ini`), KageDesu / PKD Protector (AES-GCM/CBC), `.ogg` & `.m4a` audio, Canvas2D & hardware WebGL2 (PixiJS v4/v5, Spine, Live2D Cubism 4). |
+| **RPG Maker MV** | `www/index.html` or flat `index.html` + `js/rpg_core.js` | `<game>/save/*.rpgsave` | Standard MV (`.rpgmvp`/`.rpgmvo`/`.rpgmvm`), AES-256-CTR script and data files (key from the user's own `Riruka24.ini`), KageDesu / PKD Protector (AES-GCM/CBC), `.ogg` & `.m4a` audio, Canvas2D & hardware WebGL2 (PixiJS v4/v5, Spine, Live2D Cubism 4). |
 | **RPG Maker MZ** | `index.html` + `js/rmmz_core.js` | `<game>/save/*.rmmzsave` | Standard MZ (`.png_`/`.ogg_`/`.m4a_`), KageDesu / PKD Protector (AES-GCM/CBC), hardware WebGL2 (`OunceVK` ES3), WOFF 1.0 → TTF decoding, `OpenTypePixelFont.js` pixel fonts, VisuStella MZ compatibility, lightweight Effekseer shim. |
 | **RPG Maker VX Ace / VX / XP** | `Game.ini` / `.rgss3a` / `.rgss2a` / `.rgssad` | `<game>/Save*.rvdata2` | Experimental Switch 2 port of `mkxp-z`. Reads encrypted `.rgss3a` / `.rgss2a` / `.rgssad` archives directly; auto-detects shared RTP in `SW2RPGMGL/RPGVXAce/` or `games/RPGVXAce/`. |
 | **WOLF RPG Editor** | `Data.wolf`, `Data/*.wolf` / `.dxa`, or `Data/BasicData/Game.dat` | `<game>/Save/` | Experimental. Mounts DXArchive v1–v8, WOLF 2.x keys, WolfCrypt, and ChaCha20 archives in memory (so Japanese filenames inside archives never touch the SD card) and loads custom `.ttf`/`.otf` fonts automatically. Newer WOLF 3.x archives may not open yet. |
@@ -126,7 +126,7 @@ To use your own icon, put an `icon.png` in the game folder (or `www/icon/icon.pn
 | **L / R** | Page Up / Page Down (`pageup` / `pagedown`) |
 | **ZL / ZR** | Plugin hotkeys (`tab` / `control`) |
 | **L3 / R3** | Extra plugin hotkeys |
-| **- (Minus), hold** | Open **SW2RPGMGL Quick Menu** (Display Mode, Texture Filter, Off / Basic / Pro Performance HUD, Manual GC, Return to Game Select, Exit to hbmenu) |
+| **- (Minus), hold** | Open **SW2RPGMGL Quick Menu** (Display Mode, Texture Filter (MV), Output 1080p / 720p, Off / Basic / Pro Performance HUD, Manual GC, Return to Game Select, Exit to hbmenu) |
 | **- (Minus), tap** | Gamepad button 8 for games/plugins that bind it (e.g. NEO_InputConfig); that action is also on ZL when ZL is unbound |
 | **Touchscreen** | Tap & drag mapped to the active game resolution |
 
@@ -134,14 +134,14 @@ To use your own icon, put an `icon.png` in the game folder (or `www/icon/icon.pn
 | Input | Action |
 |---|---|
 | **D-Pad / Left Stick** | Move / Navigate |
-| **A** | Confirm (`C`) |
+| **A** | Confirm (`C`); in a text entry it opens the Switch keyboard again while nothing is typed |
 | **B** | Cancel / Menu (`B`) |
 | **X** | Menu / Action (`X`) |
 | **Y** | Dash / Shift (`A`) |
 | **L / R** | Page Up / Page Down (`L` / `R`) |
-| **ZL** | Left trigger / `Alt` key (e.g. LonaRPG: LT + direction to look around). No longer a soft-reset button — Soft Reset is in the Quick Menu |
+| **ZL** | Left trigger / `Alt` key (e.g. LT + direction to look around). No longer a soft-reset button — Soft Reset is in the Quick Menu |
 | **- (Minus), hold** | Open **SW2RPGMGL Quick Menu** (Resume, Performance HUD `SW2RPGMGL (VX) \| XX FPS`, Soft Reset, Return to Game Select, Exit to hbmenu) |
-| **- (Minus), tap** | Xbox *Back* for games with their own controller support (e.g. LonaRPG's default Menu button) |
+| **- (Minus), tap** | Xbox *Back* for games with their own controller support (e.g. as their Menu button) |
 
 Games with their own XInput controller support read the controller directly as an Xbox pad: A/B/X/Y keep their Switch labels, ZL/ZR are LT/RT, the sticks are analog, and buttons no longer also press keyboard keys. The log shows `[input] Game reads the controller via XInput…` when this applies.
 
@@ -160,7 +160,7 @@ By default, buttons are mapped to the standard PC WOLF keyboard controls:
 | **ZR** | `Enter` | Confirm (alternate) |
 | **+ (Plus)** | `Esc` | Cancel / Menu (alternate) |
 | **Touchscreen** | Mouse | Tap / click for games with mouse support |
-| **- (Minus), hold** | — | Open **SW2RPGMGL Quick Menu** (Resume, Display Mode, Scaling Filter, Input, Performance HUD, Soft Reset (`F12`), Return to Game Select, Exit to hbmenu) |
+| **- (Minus), hold** | — | Open **SW2RPGMGL Quick Menu** (Resume, Display Mode, Scaling Filter (Sharp / Smooth / Crisp), Input, Performance HUD, Soft Reset (`F12`), Return to Game Select, Exit to hbmenu) |
 
 **Input: Keyboard / Gamepad** (Quick Menu, saved per game): in Gamepad mode the game sees a real controller instead of the keys above, with both sticks, stick clicks and a short **-** tap as buttons. **A / B** are gamepad buttons 1 / 2 (usually Confirm / Cancel). Use it for games that support a controller; if a game does not react, hold **-** and switch back to Keyboard.
 
@@ -168,37 +168,37 @@ By default, buttons are mapped to the standard PC WOLF keyboard controls:
 
 ## Key Features
 
-- **Universal MV & MZ Compatibility Layer (`loader/src/`):**
-  - Automatic font discovery (`gamefont.css`, `.ttf`, `.otf`, `.woff` → SFNT TTF decoding via `pako`, `FontLoad` plugin aliasing, non-Latin glyph fallback, and `OpenTypePixelFont.js` `OffscreenCanvas` pixel-font support). Font files a game ships but never declares fall back to the default font, like on PC, so text laid out for that font fits its windows.
-  - Full NW.js & browser shims: non-truncating UTF-8 `TextEncoder` / multi-encoding `TextDecoder` (`utf-8`, `utf-16le`, `utf-16be`, `latin1`), isolated per-game `fs` / `path` / `nw.App` / `nw.Window` / `localStorage`, `MediaRecorder`, `StereoPannerNode`, custom `index.html` `<canvas>` pre-mounting, and native Switch 2 Software Keyboard (`swkbd`) text input.
-  - Saves never contain the loader's own runtime data (and old saves that do are cleaned on load).
-  - Plugins with custom rendering: `GradientWipe` on Canvas2D (*Noel*), `KHAS` lighting, `FilterControllerMZ`, `TF_Billboard`, `TerraxLighting` / `UltraMode7`.
-  - V8-no-i18n Unicode property regex rewriting (`\p{...}`), top-level lexical hoisting for indirect script evaluation, WebGLSL `highp` promotion (eliminating 16-bit atlas seam lines), and GLES3 FBO viewport/scissor state shadowing.
-- **Switch 2 (`--jitless` V8 + `OunceVK`) Performance Fast-Paths:**
-  - **Native helpers (C++):** Live2D Cubism Core (asm.js builds) runs in a small native interpreter whose first results are checked byte for byte against the JavaScript version; save compression, text decoding, and pixel conversion are native too.
-  - **Tilemaps:** incremental MV & MZ map painting (only new rows/columns while scrolling), baked `YED_Tiled` layers, flat `Float32Array` MZ `Tilemap.Layer` VBO uploads, in-place animated water tiles, animated-tile idle skip, and `TF_LayeredMap` row reuse.
-  - **Plugins & Battle:** MZ grid-battle and HUD-text fast-paths, `MPP_MapLight` map lights, VisuStella MZ hoisted `_0x` string-table constant folding, `liply_MobileLight` & half-res GPU `Lightmask` fast-paths, Live2D Cubism 4 per-drawable VBO pooling, `ColorFilter`/`Hue`/`AlphaFilter` caching, `WindowLayer` stencil-skip/pooling, `OpenTypePixelFont` packed glyph-path cache, and `BaseTexture.update()` frame coalescing.
-  - **Map & Menus:** selective dependency-indexed `Game_Map.refresh()`, compiled `Game_Interpreter` script cache, `O(1)` spatial character grid, typed-array A* pathfinding, fast pause-menu round-trip (`fastMenu`), and WebGL splash database preloading.
-- **Optional Per-Game Config (`<game>/mv-loader.json`):**
-  Every game works out of the box, or you can place an optional `mv-loader.json` in the game's root folder to override defaults:
-  ```json
-  {
-    "title": "Custom Display Name",
-    "skipPlugins": ["SomeBrokenPCPlugin.js"],
-    "audioFormat": "auto",
-    "displayMode": "fit",
-    "filterMode": "auto",
-    "fastMenu": true,
-    "live2dUpdateRate": "auto"
-  }
-  ```
-  - `fastMenu` (MV, default `true`): keeps `$dataMap` and `Spriteset_Map` alive across pause menus so closing the menu is instant. Set to `false` if a plugin expects `Scene_Map` to rebuild from scratch.
-  - `live2dUpdateRate` (MV Live2D games, default `"auto"`): `"auto"` halves Live2D CPU mesh deformation to 30 Hz only when measured as heavy while keeping the game itself at 60 FPS; `"half"` forces 30 Hz mesh updates; `"full"` updates meshes every frame.
-- **FTP-Safe ASCII Helper (`make-ftp-safe.bat` / `scripts/make-ftp-safe.py`):**
-  Some Switch FTP servers reject Japanese/non-ASCII filenames. Copying via an SD card reader avoids this completely, or if you use FTP *(requires **Python**)*:
-  1. Upload your game folder to `sdmc:/switch/SW2RPGMGL/games/<Game>/` via FTP (skipping any non-ASCII files that fail).
-  2. On PC, drag and drop your original game folder onto `make-ftp-safe.bat` (or run `python scripts/make-ftp-safe.py "C:\path\to\Game"`), creating `<Game>_ftp_patch` with ASCII-safe filenames + `_jp_map.txt`.
-  3. Upload the contents of `<Game>_ftp_patch` into `sdmc:/switch/SW2RPGMGL/games/<Game>/` (overwriting if prompted).
+- **1080p output** in all engines. MV & MZ can be set to 720p with **Output** in the Quick Menu (from the next start of a game); WOLF has a **Sharp** scaling filter.
+- **MV & MZ compatibility:** NW.js and browser functions, fonts as on PC (including WOFF and pixel fonts), WebGL2, Live2D, Spine, videos, custom encryption, and the Switch keyboard for text input.
+- **Performance:** fast paths for maps, battles, menus, text, lighting and common plugins (e.g. VisuStella MZ), with native C++ code for Live2D, saves, decryption and pixel work.
+- **VX Ace / VX / XP:** encrypted archives, shared RTP, common Windows DLL calls, XInput, and games made for their own mkxp player.
+- **WOLF:** archives are opened directly, custom fonts, keyboard or gamepad mode.
+- **PC-compatible saves**, and one log file per engine for bug reports.
+
+### Per-Game Settings (optional)
+Games work without it, but a `mv-loader.json` in the folder of an MV or MZ game can override defaults:
+
+```json
+{
+  "title": "Custom Display Name",
+  "skipPlugins": ["SomeBrokenPCPlugin.js"],
+  "audioFormat": "auto",
+  "displayMode": "fit",
+  "filterMode": "auto",
+  "fastMenu": true,
+  "live2dUpdateRate": "auto"
+}
+```
+
+- `output`: `"1080p"` or `"720p"` for this game. Without it, the Quick Menu setting is used.
+- `fastMenu` (MV): keeps the map while the pause menu is open. Set it to `false` if a plugin needs the map to be rebuilt.
+- `live2dUpdateRate` (MV): `"auto"` updates Live2D 30 times a second when it is slow, `"half"` always does, `"full"` never does.
+
+### FTP and Japanese File Names
+Some FTP servers reject non-ASCII file names. An SD card reader avoids this. For FTP (needs **Python** on the PC):
+1. Upload the game folder to `sdmc:/switch/SW2RPGMGL/games/<Game>/`, skipping files that fail.
+2. Drop the original game folder onto `make-ftp-safe.bat` (or run `python scripts/make-ftp-safe.py "C:\path\to\Game"`). It creates `<Game>_ftp_patch`.
+3. Upload the contents of `<Game>_ftp_patch` into the same game folder, overwriting if asked.
 
 ---
 
@@ -264,6 +264,10 @@ Each component writes its own dedicated log file inside `sdmc:/switch/SW2RPGMGL/
   A harmless debug log hardcoded in the prebuilt upstream `switch-v8` (`horizon_mman`) memory allocator inside `nxjs-switch2.nro`. It is overwritten on each MV/MZ launch and safe to ignore or delete.
 - **Slow FPS in Live2D MV games?**
   Games whose Live2D core is an asm.js build use the native interpreter automatically (see `log/mv.log`). Where it can't be used, mesh deformation is heavy under V8 `jit = off`: `live2dUpdateRate` defaults to `"auto"` (30 Hz mesh updates while keeping 60 FPS gameplay), or disable Live2D in the game's own options.
+- **An MV or MZ game is slower than expected?**
+  Try **Output: 720p** in the Quick Menu, start the game again and compare with the HUD.
+- **A VX Ace / VX / XP game closes by itself?**
+  An `[exit]` line in `log/mkxpz.log` means the game ended itself, for example after an answer in a question at the start of a new game.
 - **WOLF game closes right away?**
   Check `log/wolf.log`. A message saying the game data is "too old" or "could not be read" usually means the game uses a newer WOLF 3.x archive encryption not yet supported; unpacking the game on PC into `Data/BasicData/Game.dat` often works around it.
 

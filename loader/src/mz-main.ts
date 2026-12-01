@@ -31,6 +31,7 @@ import {
   installMzFontCompat,
 } from './mz-compat';
 import { installNodeCompat } from './node-compat';
+import { applyOutputSize } from './output-size';
 import { createWebGLSplash } from './webgl-splash';
 
 declare const screen: any;
@@ -320,6 +321,7 @@ async function boot(): Promise<void> {
     }
   }
 
+  applyOutputSize(sw as any, loaderDir, game.config.output);
   await launchMzGame(sw, game, returnNroPath);
 }
 

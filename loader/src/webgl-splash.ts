@@ -19,8 +19,8 @@ export function createWebGLSplash(
 ): WebGLSplash | null {
   if (!gl) return null;
   try {
-    const sw = screen?.width || 1280;
-    const sh = screen?.height || 720;
+    const sw = 1280;
+    const sh = 720;
     const canvas = new OffscreenCanvas(sw, sh);
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
@@ -117,7 +117,7 @@ export function createWebGLSplash(
         gl.disable(gl.STENCIL_TEST);
         gl.disable(gl.CULL_FACE);
         gl.disable(gl.BLEND);
-        gl.viewport(0, 0, sw, sh);
+        gl.viewport(0, 0, gl.drawingBufferWidth || screen?.width || sw, gl.drawingBufferHeight || screen?.height || sh);
         gl.clearColor(0.05, 0.06, 0.09, 1.0);
         gl.clear(gl.COLOR_BUFFER_BIT);
 

@@ -1785,6 +1785,17 @@ bool WolfVfs::listDirectory(const std::string& normVPath, std::vector<VfsDirEntr
   return finalizeInodes();
 }
 
+// Game.dat of WOLF 2.x: option 17 is the language of the text. BrowserWoditor only knows 0 and 1 (Shift_JIS); with
+// any other value it corrupts its memory while reading the databases (One Way Heroics: 5). The text of those games
+// is ASCII and Shift_JIS.
+static void fixGameDatLanguage(std::vector<uint8_t>& d) {
+  static const uint8_t kMagic[10] = {0x00, 'W', 0x00, 0x00, 'O', 'L', 0x00, 'F', 'M', 0x00};
+  if (d.size() < 14 + 18 || memcmp(d.data(), kMagic, sizeof(kMagic)) != 0) return;
+  const uint32_t count = d[10] | (d[11] << 8) | (d[12] << 16) | (static_cast<uint32_t>(d[13]) << 24);
+  if (count < 18 || count > 64) return;
+  if (d[14 + 17] > 1) d[14 + 17] = 1;
+}
+
 std::shared_ptr<std::vector<uint8_t>> WolfVfs::readFile(const std::string& normVPath) {
   if (!impl_) return nullptr;
   auto r = impl_->route(normVPath);
@@ -1807,7 +1818,13 @@ std::shared_ptr<std::vector<uint8_t>> WolfVfs::readFile(const std::string& normV
   if (mfit != impl_->memFiles.end()) return mfit->second.data;
 
   if (r.kind == Impl::RouteKind::WorkingSave) return nullptr;
-  return impl_->getCachedOrLoad(r.lowRel);
+  auto loaded = impl_->getCachedOrLoad(r.lowRel);
+  static const std::string kGameDat = "basicdata/game.dat";
+  if (loaded && r.lowRel.size() >= kGameDat.size() &&
+      r.lowRel.compare(r.lowRel.size() - kGameDat.size(), kGameDat.size(), kGameDat) == 0) {
+    fixGameDatLanguage(*loaded);
+  }
+  return loaded;
 }
 
 bool WolfVfs::writeMemFile(const std::string& normVPath, const uint8_t* data, size_t len) {

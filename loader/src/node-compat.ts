@@ -3,7 +3,7 @@
  *   - path, fs, nw.gui, child_process, process, Buffer
  *   - Confines all plugin file writes safely inside the active game's directory & save folder.
  */
-import { ensureDir, type SwitchApi } from './log';
+import { ensureDir, log, type SwitchApi } from './log';
 
 const S_IFDIR = 0o040000;
 const S_IFREG = 0o100000;
@@ -354,7 +354,44 @@ const SHA256_K = new Uint32Array([
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 
+// The same code natively (nxjs-switch2/source/crypto-switch.h): without a JIT the JavaScript below needs some 2 s
+// per MiB on the Switch (OMORI's start and map changes). Used only if it gives the standard's own example results.
+let nativeCryptoOf: any = null;
+let nativeCryptoOk = false;
+function nativeCrypto(): any {
+  const native = (globalThis as any).__drNative;
+  if (!native || typeof native.aesBlocks !== 'function') return null;
+  if (nativeCryptoOf !== native) {
+    nativeCryptoOf = native;
+    nativeCryptoOk = false;
+    try {
+      const bytes = (hex: string): Uint8Array => Uint8Array.from(hex.match(/../g)!, (h) => parseInt(h, 16));
+      const same = (a: Uint8Array, hex: string): boolean => bytes(hex).every((b, i) => a[i] === b);
+      const key = aesExpandEncKey(Uint8Array.from({ length: 32 }, (_, i) => i));
+      const block = new Uint8Array(16);
+      const sha = new Uint8Array(32);
+      const hash = new Uint8Array(16);
+      nativeCryptoOk = native.aesBlocks(0, key, bytes('00112233445566778899aabbccddeeff'), block, 0, block, 0, 1) &&
+        same(block, '8ea2b7ca516745bfeafc49904b496089') &&
+        native.sha256(bytes('616263'), sha) &&
+        same(sha, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad') &&
+        native.ghash(hash, bytes('66e94bd4ef8a2c3b884cfa59ca342b2e'), bytes('0388dace60b6a392f328c2b971b2fe78')) &&
+        same(hash, '5e2ec746917062882c85b0685353deb7');
+      if (nativeCryptoOk) log('[node-compat] native C++ AES / SHA-256 enabled');
+      else log('[node-compat] native AES / SHA-256 gave wrong results: JavaScript is used');
+    } catch (err) {
+      log(`[node-compat] native AES / SHA-256 failed: ${String(err)}`);
+    }
+  }
+  return nativeCryptoOk ? native : null;
+}
+
 export function sha256Bytes(msg: Uint8Array): MiniBuffer {
+  const native = msg.length >= 64 ? nativeCrypto() : null;
+  if (native) {
+    const digest = new MiniBuffer(32);
+    if (native.sha256(msg, digest)) return digest;
+  }
   let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
   let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
   const len = msg.length;
@@ -581,6 +618,17 @@ function ghashMul(x: Uint8Array, h: Uint8Array): void {
   x.set(z);
 }
 
+/** GHASH over data, the last block filled up with zeros */
+function ghashUpdate(x: Uint8Array, h: Uint8Array, data: Uint8Array): void {
+  const native = data.length >= 16 ? nativeCrypto() : null;
+  if (native && native.ghash(x, h, data)) return;
+  for (let off = 0; off < data.length; off += 16) {
+    const end = Math.min(16, data.length - off);
+    for (let k = 0; k < end; k++) x[k] ^= data[off + k];
+    ghashMul(x, h);
+  }
+}
+
 function ghashDeriveJ0(h: Uint8Array, iv: Uint8Array): Uint8Array {
   const j0 = new Uint8Array(16);
   if (iv.length === 12) {
@@ -588,11 +636,7 @@ function ghashDeriveJ0(h: Uint8Array, iv: Uint8Array): Uint8Array {
     j0[15] = 1;
     return j0;
   }
-  for (let off = 0; off < iv.length; off += 16) {
-    const end = Math.min(16, iv.length - off);
-    for (let k = 0; k < end; k++) j0[k] ^= iv[off + k];
-    ghashMul(j0, h);
-  }
+  ghashUpdate(j0, h, iv);
   const bitLenHi = Math.floor((iv.length * 8) / 0x100000000) >>> 0;
   const bitLenLo = (iv.length * 8) >>> 0;
   const lenBlk = new Uint8Array(16);
@@ -638,7 +682,9 @@ export function createAesCtrStream(algorithm: string, keyRaw: any, ivRaw: any, i
           if (all.length % 16 !== 0) throw new Error('Invalid AES-CBC ciphertext length');
           const out = new MiniBuffer(all.length);
           const dec = new Uint8Array(16);
-          for (let off = 0; off < all.length; off += 16) {
+          const native = nativeCrypto();
+          const done = native && native.aesBlocks(2, rk, prev, all, 0, out, 0, all.length >>> 4) ? all.length : 0;
+          for (let off = done; off < all.length; off += 16) {
             const blk = all.subarray(off, off + 16);
             aesInvSubMixBlock(rk, blk, dec);
             for (let k = 0; k < 16; k++) out[off + k] = dec[k] ^ prev[k];
@@ -660,7 +706,9 @@ export function createAesCtrStream(algorithm: string, keyRaw: any, ivRaw: any, i
         out.set(all, 0);
         if (autoPad) out.fill(padLen, all.length);
         const blk = new Uint8Array(16);
-        for (let off = 0; off < out.length; off += 16) {
+        const native = out.length % 16 === 0 ? nativeCrypto() : null;
+        const done = native && native.aesBlocks(3, rk, prev, out, 0, out, 0, out.length >>> 4) ? out.length : 0;
+        for (let off = done; off < out.length; off += 16) {
           for (let k = 0; k < 16; k++) blk[k] = out[off + k] ^ prev[k];
           aesEncryptBlock(rk, blk, prev);
           out.set(prev, off);
@@ -706,16 +754,8 @@ export function createAesCtrStream(algorithm: string, keyRaw: any, ivRaw: any, i
 
   const computeGcmTag = (cipherBytes: Uint8Array): MiniBuffer => {
     const s = new Uint8Array(16);
-    for (let off = 0; off < gcmAad.length; off += 16) {
-      const end = Math.min(16, gcmAad.length - off);
-      for (let k = 0; k < end; k++) s[k] ^= gcmAad[off + k];
-      ghashMul(s, gcmH!);
-    }
-    for (let off = 0; off < cipherBytes.length; off += 16) {
-      const end = Math.min(16, cipherBytes.length - off);
-      for (let k = 0; k < end; k++) s[k] ^= cipherBytes[off + k];
-      ghashMul(s, gcmH!);
-    }
+    ghashUpdate(s, gcmH!, gcmAad);
+    ghashUpdate(s, gcmH!, cipherBytes);
     const lenBlk = new Uint8Array(16);
     const dv = new DataView(lenBlk.buffer);
     dv.setUint32(0, Math.floor((gcmAad.length * 8) / 0x100000000) >>> 0, false);
@@ -755,6 +795,23 @@ export function createAesCtrStream(algorithm: string, keyRaw: any, ivRaw: any, i
       // Hot 16-byte aligned block loop (zero intermediate array writes/reads)
       const rk0 = rk[0], rk1 = rk[1], rk2 = rk[2], rk3 = rk[3];
       const lastOff = nr << 2;
+      const blocks = (len - i) >>> 4;
+      const native = blocks >= 4 ? nativeCrypto() : null;
+      if (native) {
+        const chain = new Uint8Array(16);
+        const dv = new DataView(chain.buffer);
+        dv.setUint32(0, c0);
+        dv.setUint32(4, c1);
+        dv.setUint32(8, c2);
+        dv.setUint32(12, c3);
+        if (native.aesBlocks(isGcm ? 1 : 0, rk, chain, src, i, out, i, blocks)) {
+          c0 = dv.getUint32(0);
+          c1 = dv.getUint32(4);
+          c2 = dv.getUint32(8);
+          c3 = dv.getUint32(12);
+          i += blocks * 16;
+        }
+      }
       while (i + 16 <= len) {
         let s0 = (c0 ^ rk0) >>> 0;
         let s1 = (c1 ^ rk1) >>> 0;
