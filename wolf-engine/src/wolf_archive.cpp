@@ -155,6 +155,39 @@ bool readWholeHostFile(const std::string& path, std::vector<uint8_t>& out) {
   return ok;
 }
 
+// Writes a whole file so that a crash or power loss never leaves a half-written one: the data goes to "<path>.tmp"
+// first, which then replaces the file (a rename does not replace an existing file on the Switch, so it is removed
+// first; recoverTempFiles() finishes a swap that was cut off between the two).
+bool writeHostFileSafe(const std::string& path, const uint8_t* data, size_t len) {
+  const std::string tmp = path + ".tmp";
+  FILE* fp = fopen(tmp.c_str(), "wb");
+  if (!fp) return false;
+  bool ok = (len == 0) || (fwrite(data, 1, len, fp) == len);
+  ok = (fflush(fp) == 0) && ok;
+  ok = (fclose(fp) == 0) && ok;
+  if (!ok) { unlink(tmp.c_str()); return false; }
+  if (rename(tmp.c_str(), path.c_str()) == 0) return true;
+  unlink(path.c_str());
+  if (rename(tmp.c_str(), path.c_str()) == 0) return true;
+  unlink(tmp.c_str());
+  return false;
+}
+
+// "<file>.tmp" left by writeHostFileSafe: complete if <file> is gone (cut off during the swap), otherwise unfinished.
+void recoverTempFiles(const std::string& dir, int depth = 0) {
+  for (const auto& n : listHostDir(dir)) {
+    const std::string p = dir + "/" + n;
+    if (isHostDir(p)) {
+      if (depth < 2) recoverTempFiles(p, depth + 1);
+      continue;
+    }
+    if (n.size() <= 4 || n.compare(n.size() - 4, 4, ".tmp") != 0) continue;
+    const std::string base = p.substr(0, p.size() - 4);
+    if (isHostFile(base)) unlink(p.c_str());
+    else rename(p.c_str(), base.c_str());
+  }
+}
+
 std::string sanitizeEntryName(const std::string& name) {
   if (name.empty() || name == "." || name == "..") return {};
   for (char c : name) {
@@ -833,6 +866,7 @@ struct ArchiveEntryRef {
 struct WolfVfs::Impl {
   std::string gameDir;
   std::string saveDir;
+  std::map<std::string, std::shared_ptr<std::vector<uint8_t>>> syncedSaves;
   std::string romfsDir;
   std::string projectId;
 
@@ -1390,10 +1424,12 @@ struct WolfVfs::Impl {
       size_t sl = normVPath.find('/', 7);
       std::string bucket = (sl == std::string::npos) ? normVPath.substr(7) : normVPath.substr(7, sl - 7);
       std::string rest = (sl == std::string::npos) ? "" : normVPath.substr(sl + 1);
-      if (bucket.size() > 5 && bucket.substr(bucket.size() - 5) == "-Save") {
+      // Any case: the engine opens save files through an all-lowercase path ("/data0/<id>-gamecache/save/...")
+      const std::string lowBucket = toLower(bucket);
+      if (lowBucket.size() > 5 && lowBucket.compare(lowBucket.size() - 5, 5, "-save") == 0) {
         return {RouteKind::PersistSave, rest, toLower(rest), 3};
       }
-      if (bucket.size() > 10 && bucket.substr(bucket.size() - 10) == "-GameCache") {
+      if (lowBucket.size() > 10 && lowBucket.compare(lowBucket.size() - 10, 10, "-gamecache") == 0) {
         return {RouteKind::GameCacheAssets, rest, toLower(rest), 4};
       }
     }
@@ -1404,6 +1440,25 @@ struct WolfVfs::Impl {
       return {RouteKind::WorkingSave, rel, low, 2};
     }
     return {RouteKind::RootAssets, rel, low, 1};
+  }
+
+  // The engine keeps saves as "<id>-Save/Save/<file>". They live in <gameDir>/Save/<file>, like on PC. Versions up
+  // to 0.3.6 put them in <gameDir>/Save/Save/<file>; those are still found when there is no newer place for them.
+  // Returns the real path (of an existing file or folder in any case, otherwise where it would be created).
+  std::string persistHostPath(const RoutedPath& r) const {
+    std::string sub = r.rel, low = r.lowRel;
+    if (low == "save") return saveDir;
+    if (low.compare(0, 5, "save/") == 0) { sub = sub.substr(5); low = low.substr(5); }
+    if (low.empty()) return saveDir;
+    for (const std::string& dir : {saveDir, saveDir + "/Save", saveDir + "/save"}) {
+      const std::string direct = dir + "/" + sub;
+      struct stat st {};
+      if (stat(direct.c_str(), &st) == 0) return direct;
+      for (const auto& n : listHostDir(dir)) {
+        if (toLower(n) == low) return dir + "/" + n;
+      }
+    }
+    return saveDir + "/" + sub;
   }
 
   // Single source of truth for inode numbers so stat()/fstat() and getdents64() always agree
@@ -1457,6 +1512,7 @@ bool WolfVfs::init(const std::string& gameDir, const std::string& romfsDir, cons
   ftpSafeAliasCount_ = 0;
 
   mkdirsHost(impl_->saveDir);
+  recoverTempFiles(impl_->saveDir);
 
   // Initialize virtual root & working /Save directory
   impl_->virtualDirs[""];
@@ -1624,13 +1680,16 @@ void WolfVfs::syncWorkingSavesToDisk() {
     if (low.compare(0, 5, "save/") != 0 || !mf.data) continue;
     std::string sub = mf.origRelPath.substr(5);
     if (sub.empty() || sub.find('/') != std::string::npos) continue;
+    auto& done = impl_->syncedSaves[low];
+    if (done == mf.data) continue;
+    done = mf.data;
     std::string dst = impl_->saveDir + "/" + sub;
-    FILE* fp = fopen(dst.c_str(), "wb");
-    if (fp) {
-      if (!mf.data->empty()) fwrite(mf.data->data(), 1, mf.data->size(), fp);
-      fflush(fp);
-      fclose(fp);
+    for (const auto& n : listHostDir(impl_->saveDir)) {
+      if (toLower(n) == toLower(sub)) { dst = impl_->saveDir + "/" + n; break; }
     }
+    std::vector<uint8_t> have;
+    if (readWholeHostFile(dst, have) && have == *mf.data) continue;
+    if (!writeHostFileSafe(dst, mf.data->data(), mf.data->size())) done.reset();
   }
 }
 
@@ -1638,7 +1697,7 @@ bool WolfVfs::isPersistentSavePath(const std::string& normVPath, std::string& ou
   if (!impl_) return false;
   auto r = impl_->route(normVPath);
   if (r.kind != Impl::RouteKind::PersistSave) return false;
-  outHostPath = r.rel.empty() ? impl_->saveDir : (impl_->saveDir + "/" + r.rel);
+  outHostPath = impl_->persistHostPath(r);
   return true;
 }
 
@@ -1652,13 +1711,7 @@ bool WolfVfs::statPath(const std::string& normVPath, VfsStat& out) {
   }
 
   if (r.kind == Impl::RouteKind::PersistSave) {
-    std::string hp = r.rel.empty() ? impl_->saveDir : (impl_->saveDir + "/" + r.rel);
-    if (!isHostDir(hp)) {
-      // Case-insensitive lookup inside <gameDir>/Save
-      for (const auto& n : listHostDir(impl_->saveDir)) {
-        if (toLower(n) == r.lowRel) { hp = impl_->saveDir + "/" + n; break; }
-      }
-    }
+    std::string hp = impl_->persistHostPath(r);
     struct stat st {};
     if (stat(hp.c_str(), &st) != 0) return false;
     bool dir = S_ISDIR(st.st_mode);
@@ -1727,14 +1780,23 @@ bool WolfVfs::listDirectory(const std::string& normVPath, std::vector<VfsDirEntr
   }
 
   if (r.kind == Impl::RouteKind::PersistSave) {
-    std::string hp = r.rel.empty() ? impl_->saveDir : (impl_->saveDir + "/" + r.rel);
+    std::string hp = impl_->persistHostPath(r);
     if (!isHostDir(hp)) return false;
     out.push_back({".", true, fnv1a64("persist:" + r.lowRel)});
     out.push_back({"..", true, fnv1a64("persist:parent:" + r.lowRel)});
-    for (const auto& n : listHostDir(hp)) {
-      std::string cp = hp + "/" + n;
-      bool dir = isHostDir(cp);
-      out.push_back({n, dir, fnv1a64("persist:" + r.lowRel + "/" + toLower(n))});
+    if (r.rel.empty()) {
+      out.push_back({"Save", true, fnv1a64("persist:save")});
+      return finalizeInodes();
+    }
+    std::set<std::string> seen;
+    const bool top = r.lowRel == "save";
+    for (const std::string& dir : top ? std::vector<std::string>{hp, hp + "/Save", hp + "/save"}
+                                      : std::vector<std::string>{hp}) {
+      for (const auto& n : listHostDir(dir)) {
+        const std::string low = toLower(n);
+        if ((top && low == "save") || !seen.insert(low).second) continue;
+        out.push_back({n, isHostDir(dir + "/" + n), fnv1a64("persist:" + r.lowRel + "/" + low)});
+      }
     }
     return finalizeInodes();
   }
@@ -1802,12 +1864,7 @@ std::shared_ptr<std::vector<uint8_t>> WolfVfs::readFile(const std::string& normV
   if (r.kind == Impl::RouteKind::Data0Root) return nullptr;
 
   if (r.kind == Impl::RouteKind::PersistSave) {
-    std::string hp = impl_->saveDir + "/" + r.rel;
-    if (!isHostFile(hp)) {
-      for (const auto& n : listHostDir(impl_->saveDir)) {
-        if (toLower(n) == r.lowRel) { hp = impl_->saveDir + "/" + n; break; }
-      }
-    }
+    std::string hp = impl_->persistHostPath(r);
     auto v = std::make_shared<std::vector<uint8_t>>();
     return readWholeHostFile(hp, *v) ? v : nullptr;
   }
@@ -1832,13 +1889,14 @@ bool WolfVfs::writeMemFile(const std::string& normVPath, const uint8_t* data, si
   auto r = impl_->route(normVPath);
   if (r.kind == Impl::RouteKind::PersistSave) {
     mkdirsHost(impl_->saveDir);
-    std::string hp = impl_->saveDir + "/" + r.rel;
-    FILE* fp = fopen(hp.c_str(), "wb");
-    if (!fp) return false;
-    bool ok = (len == 0) || (fwrite(data, 1, len, fp) == len);
-    fflush(fp);
-    fclose(fp);
-    return ok;
+    std::string hp = impl_->persistHostPath(r);
+    // a file only the old place has: write the new place
+    for (const char* old : {"/Save/", "/save/"}) {
+      const std::string pre = impl_->saveDir + old;
+      if (hp.compare(0, pre.size(), pre) == 0) hp = impl_->saveDir + "/" + hp.substr(pre.size());
+    }
+    mkdirsHost(hp.substr(0, hp.rfind('/')));
+    return writeHostFileSafe(hp, data, len);
   }
   if (r.rel.empty()) return false;
   auto vec = std::make_shared<std::vector<uint8_t>>(data, data + len);
@@ -1857,8 +1915,7 @@ bool WolfVfs::ensureDir(const std::string& normVPath) {
   if (!impl_) return false;
   auto r = impl_->route(normVPath);
   if (r.kind == Impl::RouteKind::PersistSave) {
-    std::string hp = r.rel.empty() ? impl_->saveDir : (impl_->saveDir + "/" + r.rel);
-    mkdirsHost(hp);
+    mkdirsHost(impl_->persistHostPath(r));
     return true;
   }
   if (!r.lowRel.empty()) {
@@ -1877,8 +1934,13 @@ bool WolfVfs::removePath(const std::string& normVPath, bool isDirFlag) {
   if (!impl_) return false;
   auto r = impl_->route(normVPath);
   if (r.kind == Impl::RouteKind::PersistSave) {
-    std::string hp = impl_->saveDir + "/" + r.rel;
+    std::string hp = impl_->persistHostPath(r);
+    if (hp == impl_->saveDir) return true;  // the folder itself stays
     int rc = isDirFlag ? rmdir(hp.c_str()) : unlink(hp.c_str());
+    if (rc == 0 && !isDirFlag) {  // and the copy an older version may have left
+      const std::string again = impl_->persistHostPath(r);
+      if (isHostFile(again)) unlink(again.c_str());
+    }
     return rc == 0;
   }
   if (isDirFlag) {
@@ -1893,6 +1955,39 @@ bool WolfVfs::removePath(const std::string& normVPath, bool isDirFlag) {
 }
 
 bool WolfVfs::renamePath(const std::string& oldNormVPath, const std::string& newNormVPath) {
+  if (!impl_) return false;
+  VfsStat st {};
+  if (statPath(oldNormVPath, st) && st.isDir) {
+    auto from = impl_->route(oldNormVPath), to = impl_->route(newNormVPath);
+    if (from.kind == Impl::RouteKind::PersistSave && to.kind == Impl::RouteKind::PersistSave) {
+      const std::string a = impl_->persistHostPath(from), b = impl_->persistHostPath(to);
+      if (a == impl_->saveDir || b == impl_->saveDir) return false;
+      return rename(a.c_str(), b.c_str()) == 0;
+    }
+    if (from.kind == Impl::RouteKind::PersistSave || to.kind == Impl::RouteKind::PersistSave || from.rel.empty() ||
+        to.rel.empty()) {
+      return false;
+    }
+    // folders in memory: move everything under it
+    const std::string pre = from.lowRel + "/";
+    std::vector<std::string> keys;
+    for (const auto& [k, _] : impl_->memFiles) {
+      if (k.compare(0, pre.size(), pre) == 0) keys.push_back(k);
+    }
+    for (const auto& k : keys) {
+      const std::string tail = impl_->memFiles[k].origRelPath.substr(pre.size());
+      auto d = impl_->memFiles[k].data;
+      writeMemFile("/" + to.rel + "/" + tail, d->data(), d->size());
+      impl_->memFiles.erase(k);
+    }
+    std::vector<std::string> dirs;
+    for (const auto& d : impl_->memDirs) {
+      if (d == from.lowRel || d.compare(0, pre.size(), pre) == 0) dirs.push_back(d);
+    }
+    for (const auto& d : dirs) impl_->memDirs.erase(d);
+    ensureDir(newNormVPath);
+    return true;
+  }
   auto bytes = readFile(oldNormVPath);
   if (!bytes) return false;
   if (!writeMemFile(newNormVPath, bytes->data(), bytes->size())) return false;

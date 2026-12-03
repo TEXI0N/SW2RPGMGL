@@ -1914,6 +1914,23 @@ export function installNodeCompat(
   }
 
   const loggedShims = new Set<string>();
+  // A package by name, as in Node: node_modules/<name> in the module's folder and the folders above it, up to the
+  // game's folder (the one with package.json; for MV that is the folder above www).
+  function resolveNodeModule(baseDir: string, id: string): string | null {
+    if (!id || id.includes('\\')) return null;
+    const top = /\/www$/i.test(cleanWww) ? pathMod.dirname(cleanWww) : cleanWww;
+    let dir = baseDir;
+    for (let i = 0; i < 16; i++) {
+      const hit = resolveCjsFile(dir, `node_modules/${id}`);
+      if (hit) return hit;
+      if (dir === top || dir.length <= top.length) break;
+      const up = pathMod.dirname(dir);
+      if (up === dir) break;
+      dir = up;
+    }
+    return null;
+  }
+
   const IGNORED_OPTIONAL_MODULES = new Set(['esprima', 'bufferutil', 'utf-8-validate']);
 
   function createScopedRequire(baseDir: string): any {
@@ -1948,8 +1965,11 @@ export function installNodeCompat(
         }
         return discordRpcMod;
       }
-      if (cleanId.startsWith('./') || cleanId.startsWith('../') || cleanId.startsWith('/') || cleanId.startsWith('sdmc:/')) {
-        const resolved = resolveCjsFile(baseDir, cleanId) ?? (baseDir !== cleanWww ? resolveCjsFile(cleanWww, cleanId) : null);
+      {
+        const isPath = cleanId.startsWith('./') || cleanId.startsWith('../') || cleanId.startsWith('/') || cleanId.startsWith('sdmc:/');
+        const resolved = isPath
+          ? resolveCjsFile(baseDir, cleanId) ?? (baseDir !== cleanWww ? resolveCjsFile(cleanWww, cleanId) : null)
+          : resolveNodeModule(baseDir, cleanId);
         if (resolved) {
           const cached = cjsCache.get(resolved);
           if (cached) return cached.exports;

@@ -11,6 +11,7 @@ import { createAssetReader } from './assets';
 import { createBrowserHost } from './browser-host';
 import { discoverGames, inspectSingleMzGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
+import { installButtonMap } from './button-map';
 import {
   errorText,
   SW2RPGMGL_VERSION,
@@ -142,6 +143,7 @@ async function launchMzGame(
 
   await splash?.draw(game.title, 0.94, 'Starting RPG Maker MZ (WebGL2)...', 'Launching Scene_Boot');
   logRuntimeDiagnostics(runtime, { skippedScripts: host.getSkippedScripts?.() });
+  installButtonMap(runtime, game.config.buttons, log);
   const input = createInputBridge();
   let fatalShown = false;
   installMzCompat(runtime, host, input, game, {

@@ -14,6 +14,7 @@ import { installFastBattle } from './mz-battle';
 import { addAnimated, installMzIncrementalTilemap } from './mz-tilemap';
 import { foldObfuscatedStringTable, isSceneHiddenForGc } from './mv-compat';
 import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode } from './perf-hud';
+import { createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys } from './quick-menu-ui';
 
 export const DEFAULT_MZ_SCRIPTS: string[] = [
   'js/libs/pixi.js',
@@ -2610,10 +2611,6 @@ export function installMzCompat(
   let overlayOpen = false;
   let hudMode: HudMode = 'off';
   let selected = 0;
-  let prevUp = false;
-  let prevDown = false;
-  let prevA = false;
-  let prevB = false;
 
   let fpsFrames = 0;
   let fpsLast = performance.now();
@@ -2654,11 +2651,6 @@ export function installMzCompat(
   const mzFrameHist = new Float32Array(MZ_HIST_LEN);
   let mzFrameHistHead = 0;
 
-  let overlayCanvas: any = null;
-  let overlayCtx: any = null;
-  let overlaySprite: any = null;
-  let overlayContainer: any = null;
-  let overlayTex: any = null;
   let lastOverlayRenderKey = '';
 
   const returnToLauncher = () => {
@@ -2684,14 +2676,15 @@ export function installMzCompat(
     overlayOpen = next;
     input.setOverlayOpen(next);
     lastOverlayRenderKey = '';
+    mzMenuPage = 'main';
     if (next) {
       // Prime edge flags so holding A/B/D-pad while pressing Minus (-) never immediately closes or fires Resume
-      prevUp = true;
-      prevDown = true;
-      prevA = true;
-      prevB = true;
+      mzPrevKeys = { up: true, down: true, left: true, right: true, a: true, b: true, x: true };
     }
   };
+  let mzMenuPage: 'main' | 'controls' = 'main';
+  const mzControls = createControlsPage(game.gameDir, log);
+  let mzPrevKeys = { up: true, down: true, left: true, right: true, a: true, b: true, x: true };
 
 
   const menuItems = () => [
@@ -2709,6 +2702,14 @@ export function installMzCompat(
       label: outputLabel(),
       run: () => {
         toggleOutputSize();
+        lastOverlayRenderKey = '';
+      },
+    },
+    {
+      label: 'Controls…',
+      run: () => {
+        mzMenuPage = 'controls';
+        mzControls.reset();
         lastOverlayRenderKey = '';
       },
     },
@@ -2735,28 +2736,6 @@ export function installMzCompat(
     },
   ];
 
-  const ensureOverlayResources = (gw: number, gh: number) => {
-    if (!PIXI) return false;
-    if (!overlayCanvas || overlayCanvas.width !== gw || overlayCanvas.height !== gh) {
-      const OC = runtime.OffscreenCanvas ?? (typeof OffscreenCanvas !== 'undefined' ? OffscreenCanvas : null);
-      if (OC) {
-        overlayCanvas = new OC(gw, gh);
-      } else if (runtime.document?.createElement) {
-        overlayCanvas = runtime.document.createElement('canvas');
-        overlayCanvas.width = gw;
-        overlayCanvas.height = gh;
-      } else {
-        return false;
-      }
-      overlayCtx = overlayCanvas.getContext('2d');
-      overlayTex = PIXI.Texture.from(overlayCanvas);
-      overlaySprite = new PIXI.Sprite(overlayTex);
-      overlayContainer = new PIXI.Container();
-      overlayContainer.addChild(overlaySprite);
-      lastOverlayRenderKey = '';
-    }
-    return Boolean(overlayCtx && overlaySprite && overlayContainer && overlayTex);
-  };
 
   const drawOverlayAndHud = (renderer: any) => {
     const gw = Graphics?.width || 816;
@@ -2771,24 +2750,88 @@ export function installMzCompat(
     }
 
     if (overlayOpen) {
-      const pad = input.pollGamepadRaw();
-      const up = Boolean(pad?.buttons?.[12]?.pressed || (pad?.axes?.[1] ?? 0) < -0.5);
-      const down = Boolean(pad?.buttons?.[13]?.pressed || (pad?.axes?.[1] ?? 0) > 0.5);
-      const a = Boolean(pad?.buttons?.[1]?.pressed);
-      const b = Boolean(pad?.buttons?.[0]?.pressed);
-      const list = menuItems();
-      if (up && !prevUp) selected = (selected + list.length - 1) % list.length;
-      if (down && !prevDown) selected = (selected + 1) % list.length;
-      if (b && !prevB) setOverlayOpen(false);
-      else if (a && !prevA) list[selected]?.run();
-      prevUp = up; prevDown = down; prevA = a; prevB = b;
+      const held = readMenuKeys(input.pollGamepadRaw());
+      const k = {
+        up: held.up && !mzPrevKeys.up,
+        down: held.down && !mzPrevKeys.down,
+        left: held.left && !mzPrevKeys.left,
+        right: held.right && !mzPrevKeys.right,
+        a: held.a && !mzPrevKeys.a,
+        b: held.b && !mzPrevKeys.b,
+        x: held.x && !mzPrevKeys.x,
+      };
+      mzPrevKeys = held;
+      if (mzMenuPage === 'controls') {
+        if (mzControls.handle(k) === 'back') mzMenuPage = 'main';
+      } else {
+        const list = menuItems();
+        if (k.up) selected = (selected + list.length - 1) % list.length;
+        if (k.down) selected = (selected + 1) % list.length;
+        if (k.b) setOverlayOpen(false);
+        else if (k.a) list[selected]?.run();
+      }
     } else {
-      prevUp = prevDown = prevA = prevB = false;
+      mzPrevKeys = { up: false, down: false, left: false, right: false, a: false, b: false, x: false };
     }
 
     const holdProgress = overlayOpen ? 0 : input.getMinusHoldProgress();
-    if (!overlayOpen && hudMode === 'off' && holdProgress <= 0) return;
-    if (!ensureOverlayResources(gw, gh)) return;
+    // The HUD (game resolution) first; the menu and the hold hint are drawn at screen resolution on top.
+    if (!overlayOpen && hudMode !== 'off') drawMzHud(renderer, gw, gh);
+    if (!overlayOpen && holdProgress <= 0) return;
+    const glc = host.getWebGLContext();
+    const ssw = glc?.drawingBufferWidth || runtime.screen?.width || 1280;
+    const ssh = glc?.drawingBufferHeight || runtime.screen?.height || 720;
+    mzScreenOverlay ??= createScreenOverlay(PIXI);
+    const so = mzScreenOverlay.canvasFor(ssw, ssh);
+    if (!so) return;
+    const screenKey = overlayOpen
+      ? `menu|${mzMenuPage}|${selected}|${mzControls.key()}|${host.getDisplayMode()}|${hudMode}`
+      : `hold|${Math.round(holdProgress * 10)}`;
+    if (so.fresh || screenKey !== mzScreenKey) {
+      mzScreenKey = screenKey;
+      const c = so.ctx;
+      const ui = ssw / 1280;
+      c.clearRect(0, 0, ssw, ssh);
+      if (overlayOpen) {
+        const accent = '#3dd6a5';
+        const highlight = 'rgba(61, 214, 165, 0.25)';
+        drawQuickMenuPanel(c, ssw, ssh, ui, mzMenuPage === 'controls'
+          ? mzControls.panel(accent, highlight)
+          : {
+              title: `${game.title} - Switch 2 (MZ)`,
+              hint: 'A: Confirm  •  B / Minus: Resume  •  X: Menu  •  Y: Dash',
+              rows: menuItems().map((it) => it.label),
+              selected,
+              footer: `Saves: ${game.saveDir}/`,
+              accent,
+              highlight,
+            });
+      } else {
+        drawMinusHoldHint(c, ssw, ssh, holdProgress, ui);
+      }
+      mzScreenOverlay.upload();
+    }
+    try {
+      mzScreenOverlay.render(renderer, glc, gw, gh, ssw, ssh);
+    } catch (err) {
+      log(`[mz-overlay] render failed: ${String(err)}`);
+    }
+  };
+
+  let mzScreenOverlay: ReturnType<typeof createScreenOverlay> | null = null;
+  let mzScreenKey = '';
+
+  // Performance HUD at the game's resolution (only redrawn when its content changes)
+  let mzHudOverlay: ReturnType<typeof createScreenOverlay> | null = null;
+  const drawMzHud = (renderer: any, gw: number, gh: number) => {
+    const glc = host.getWebGLContext();
+    const ssw = glc?.drawingBufferWidth || runtime.screen?.width || 1280;
+    const ssh = glc?.drawingBufferHeight || runtime.screen?.height || 720;
+    const ui = ssw / 1280;
+    mzHudOverlay ??= createScreenOverlay(PIXI);
+    const so = mzHudOverlay.canvasFor(Math.ceil(640 * ui), Math.ceil(176 * ui));
+    if (!so) return;
+    if (so.fresh) lastOverlayRenderKey = '';
 
     const sw = getSwitch();
     let memMiB = 0;
@@ -2796,57 +2839,15 @@ export function installMzCompat(
       const m: any = sw?.memoryUsage?.();
       memMiB = Math.round((m?.usedHeapSize ?? m?.used ?? 0) / (1024 * 1024));
     } catch { /* ignore */ }
-    const renderKey = (overlayOpen
-      ? `menu|${selected}|${host.getDisplayMode()}|${hudMode}`
-      : hudMode === 'pro'
-        ? `pro|${mzHudRenderTick}|${host.getDisplayMode()}`
-        : `basic|${fpsDisplay}|${memMiB}|${host.getDisplayMode()}`) + `|hold${Math.round(holdProgress * 10)}`;
+    const renderKey = hudMode === 'pro'
+      ? `pro|${mzHudRenderTick}|${host.getDisplayMode()}`
+      : `basic|${fpsDisplay}|${memMiB}|${host.getDisplayMode()}`;
 
     if (renderKey !== lastOverlayRenderKey) {
       lastOverlayRenderKey = renderKey;
-      const ctx = overlayCtx;
-      ctx.clearRect(0, 0, gw, gh);
-      if (overlayOpen) {
-        const list = menuItems();
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
-        ctx.fillRect(0, 0, gw, gh);
-        const boxW = Math.min(gw - 40, 560);
-        const rowH = 38;
-        const boxH = 104 + list.length * rowH + 46;
-        const bx = Math.floor((gw - boxW) / 2);
-        const by = Math.floor((gh - boxH) / 2);
-        ctx.fillStyle = '#141926';
-        ctx.fillRect(bx, by, boxW, boxH);
-        ctx.strokeStyle = '#3dd6a5';
-        ctx.lineWidth = 3;
-        ctx.strokeRect(bx, by, boxW, boxH);
-
-        ctx.fillStyle = '#ffffff';
-        ctx.font = '21px sans-serif';
-        ctx.textBaseline = 'top';
-        const titleStr = `${game.title} — Switch 2 (MZ)`;
-        ctx.fillText(titleStr.length > 42 ? titleStr.slice(0, 41) + '…' : titleStr, bx + 24, by + 18);
-
-        ctx.fillStyle = '#9aa8c7';
-        ctx.font = '12px sans-serif';
-        ctx.fillText('A: Confirm  •  B / Minus: Resume  •  X: Menu  •  Y: Dash', bx + 24, by + 50);
-
-        for (let i = 0; i < list.length; i++) {
-          const y = by + 88 + i * rowH;
-          if (i === selected) {
-            ctx.fillStyle = 'rgba(61, 214, 165, 0.25)';
-            ctx.fillRect(bx + 18, y - 4, boxW - 36, 32);
-          }
-          ctx.fillStyle = i === selected ? '#ffffff' : '#c7d1e8';
-          ctx.font = '17px sans-serif';
-          ctx.fillText(`${i === selected ? '> ' : '  '}${list[i].label}`, bx + 28, y + 3);
-        }
-
-        ctx.fillStyle = '#7f8ca8';
-        ctx.font = '12px sans-serif';
-        const footer = `Saves: ${game.saveDir}/`;
-        ctx.fillText(footer.length > 72 ? footer.slice(0, 71) + '…' : footer, bx + 24, by + boxH - 26);
-      } else if (hudMode !== 'off') {
+      const ctx = so.ctx;
+      ctx.clearRect(0, 0, so.canvas.width, so.canvas.height);
+      {
         const vp = host.getViewport();
         const scene = runtime.SceneManager?._scene;
         const sceneName = scene?.constructor?.name || 'none';
@@ -2880,14 +2881,13 @@ export function installMzCompat(
             : null,
           frameHistory: mzFrameHist,
           frameHistoryHead: mzFrameHistHead,
-        });
+        }, ui);
       }
-      if (!overlayOpen && holdProgress > 0) drawMinusHoldHint(ctx, gw, gh, holdProgress);
-      overlayTex.baseTexture?.update?.();
+      mzHudOverlay.upload();
     }
 
     try {
-      renderer.render(overlayContainer, undefined, false);
+      mzHudOverlay.render(renderer, glc, gw, gh, ssw, ssh);
     } catch (err) {
       log(`[mz-overlay] render failed: ${String(err)}`);
     }

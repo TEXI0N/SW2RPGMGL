@@ -9,7 +9,7 @@
  *     ├── rtp-vxace/                  (optional: shared VX Ace RTP)
  *     ├── <mv-game>/
  *     │   ├── save/                   (optional: PC *.rpgsave files)
- *     │   ├── mv-loader.json          (optional: per-game overrides)
+ *     │   ├── sw2rpgmgl.json          (optional: per-game overrides; older name: mv-loader.json)
  *     │   └── www/                    (RPG Maker MV www/ folder with index.html)
  *     └── <vxace-game>/               (e.g. Black Souls 2)
  *         ├── Game.ini
@@ -18,6 +18,7 @@
  */
 import type { DisplayMode, FilterMode } from './browser-host';
 import { ensureDir, log, type SwitchApi } from './log';
+import { parseButtonMap, type ButtonMap } from './button-map';
 
 export type GameEngine = 'mv' | 'mz' | 'vxace' | 'vx' | 'xp' | 'wolf';
 
@@ -33,6 +34,8 @@ export interface GameConfig {
   fastMenu?: boolean;
   /** MV Live2D: Cubism Core mesh update rate — 'auto' (halve when it is slow, default), 'half', 'full'. */
   live2dUpdateRate?: 'auto' | 'half' | 'full';
+  /** Switch button map, set in the launcher's game settings (see button-map.ts). */
+  buttons?: ButtonMap;
 }
 
 export interface GameEntry {
@@ -212,7 +215,13 @@ function parseGameConfig(
   sw: Pick<SwitchApi, 'readFileSync'>,
   gameDir: string,
 ): GameConfig {
-  const raw = readTextSyncSafe(sw, `${gameDir}/mv-loader.json`);
+  // sw2rpgmgl.json (set in the launcher's game settings); mv-loader.json is its name before 0.3.6
+  let cfgName = 'sw2rpgmgl.json';
+  let raw = readTextSyncSafe(sw, `${gameDir}/${cfgName}`);
+  if (!raw) {
+    cfgName = 'mv-loader.json';
+    raw = readTextSyncSafe(sw, `${gameDir}/${cfgName}`);
+  }
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw);
@@ -248,9 +257,11 @@ function parseGameConfig(
     if (parsed.live2dUpdateRate === 'auto' || parsed.live2dUpdateRate === 'half' || parsed.live2dUpdateRate === 'full') {
       cfg.live2dUpdateRate = parsed.live2dUpdateRate;
     }
+    const buttons = parseButtonMap(parsed.buttons);
+    if (buttons) cfg.buttons = buttons;
     return cfg;
   } catch (err) {
-    log(`[games] failed to parse ${gameDir}/mv-loader.json: ${String(err)}`);
+    log(`[games] failed to parse ${gameDir}/${cfgName}: ${String(err)}`);
     return {};
   }
 }

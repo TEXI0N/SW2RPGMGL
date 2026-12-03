@@ -3387,6 +3387,1363 @@ def patch_rgss_bool_truthiness() -> None:
     )
 
 
+def patch_saved_bindings_switch_pad() -> None:
+    # A game can ship its own keybindings.mkxp1/2/3 from mkxp-z on PC (Pokemon Infinite Fusion: Data/). It
+    # replaced all defaults, so the Switch buttons got the PC controller layout and - lost the Quick Menu. Keep
+    # its keyboard keys; the Switch buttons always get the Switch layout.
+    patch_file(
+        "src/input/keybindings.cpp",
+        "// [switch2-saved-bindings-switch-pad]",
+        [
+            ('#include "config.h"\n', '#include "config.h"\n#include "debugwriter.h"\n'),
+            (
+                "\tif (readBindings(d, conf.customDataPath, conf.rgssVersion))\n"
+                "\t\treturn d;\n",
+                "\tif (readBindings(d, conf.customDataPath, conf.rgssVersion))\n"
+                "\t{\n"
+                "#ifdef __SWITCH__\n"
+                "\t\t// [switch2-saved-bindings-switch-pad]\n"
+                "\t\tBDescVec out;\n"
+                "\t\tfor (size_t i = 0; i < d.size(); ++i)\n"
+                "\t\t\tif (d[i].src.type == Key)\n"
+                "\t\t\t\tout.push_back(d[i]);\n"
+                "\t\tBDescVec def = genDefaultBindings(conf);\n"
+                "\t\tfor (size_t i = 0; i < def.size(); ++i)\n"
+                "\t\t\tif (def[i].src.type == CButton || def[i].src.type == CAxis)\n"
+                "\t\t\t\tout.push_back(def[i]);\n"
+                "\t\tDebug() << \"[bindings] saved key bindings found; the Switch buttons keep the Switch layout\";\n"
+                "\t\treturn out;\n"
+                "#else\n"
+                "\t\treturn d;\n"
+                "#endif\n"
+                "\t}\n",
+            ),
+        ],
+    )
+
+
+def patch_button_map() -> None:
+    # Per-game button map from the launcher's game settings: sw2rpgmgl.json "buttons": {"A": "B", "ZL": "None"}.
+    # Applied where the pad state comes in, so key bindings, raw pad reads (XInput games) and the Quick Menu all
+    # see the same buttons. - is never remapped.
+    helpers = (
+        "#ifdef __SWITCH__\n"
+        "// [switch2-button-map]\n"
+        "#include \"util/json5pp.hpp\"\n"
+        "#include <cstring>\n"
+        "#include <fstream>\n"
+        "#include <sstream>\n"
+        "namespace {\n"
+        "struct Sw2Src { const char *name; bool axis; int idx; };\n"
+        "const Sw2Src kSw2Srcs[] = {\n"
+        "    {\"A\", false, SDL_CONTROLLER_BUTTON_B}, {\"B\", false, SDL_CONTROLLER_BUTTON_A},\n"
+        "    {\"X\", false, SDL_CONTROLLER_BUTTON_Y}, {\"Y\", false, SDL_CONTROLLER_BUTTON_X},\n"
+        "    {\"L\", false, SDL_CONTROLLER_BUTTON_LEFTSHOULDER}, {\"R\", false, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER},\n"
+        "    {\"ZL\", true, SDL_CONTROLLER_AXIS_TRIGGERLEFT}, {\"ZR\", true, SDL_CONTROLLER_AXIS_TRIGGERRIGHT},\n"
+        "    {\"Plus\", false, SDL_CONTROLLER_BUTTON_START},\n"
+        "    {\"LStick\", false, SDL_CONTROLLER_BUTTON_LEFTSTICK}, {\"RStick\", false, SDL_CONTROLLER_BUTTON_RIGHTSTICK},\n"
+        "};\n"
+        "const int kSw2N = sizeof(kSw2Srcs) / sizeof(kSw2Srcs[0]);\n"
+        "int g_sw2Map[kSw2N];  // what each button does: index into kSw2Srcs, -1 = nothing\n"
+        "bool g_sw2MapActive = false;\n"
+        "bool g_sw2PhysB[SDL_CONTROLLER_BUTTON_MAX];\n"
+        "int g_sw2PhysA[SDL_CONTROLLER_AXIS_MAX];\n"
+        "\n"
+        "int sw2Index(const std::string &n) {\n"
+        "    for (int i = 0; i < kSw2N; i++)\n"
+        "        if (n == kSw2Srcs[i].name) return i;\n"
+        "    return -2;\n"
+        "}\n"
+        "\n"
+        "void sw2LoadButtonMap() {\n"
+        "    for (int i = 0; i < kSw2N; i++) g_sw2Map[i] = i;\n"
+        "    std::string text;\n"
+        "    for (const char *name : {\"sw2rpgmgl.json\", \"mv-loader.json\"}) {\n"
+        "        std::ifstream in(name, std::ios::binary);\n"
+        "        if (!in) continue;\n"
+        "        std::stringstream ss;\n"
+        "        ss << in.rdbuf();\n"
+        "        text = ss.str();\n"
+        "        break;\n"
+        "    }\n"
+        "    if (text.empty()) return;\n"
+        "    try {\n"
+        "        json5pp::value v = json5pp::parse5(text);\n"
+        "        if (!v.is_object()) return;\n"
+        "        auto &o = v.as_object();\n"
+        "        auto it = o.find(\"buttons\");\n"
+        "        if (it == o.end() || !it->second.is_object()) return;\n"
+        "        for (auto &kv : it->second.as_object()) {\n"
+        "            const int p = sw2Index(kv.first);\n"
+        "            if (p < 0 || !kv.second.is_string()) continue;\n"
+        "            const std::string t = kv.second.as_string();\n"
+        "            const int l = (t == \"None\") ? -1 : sw2Index(t);\n"
+        "            if (l == -2) continue;\n"
+        "            g_sw2Map[p] = l;\n"
+        "            if (l != p) g_sw2MapActive = true;\n"
+        "        }\n"
+        "    } catch (...) {\n"
+        "        Debug() << \"[buttons] could not read sw2rpgmgl.json\";\n"
+        "        return;\n"
+        "    }\n"
+        "    if (g_sw2MapActive) Debug() << \"[buttons] per-game button map active\";\n"
+        "}\n"
+        "\n"
+        "void sw2ApplyButtonMap(bool *outB, int *outA) {\n"
+        "    memcpy(outB, g_sw2PhysB, sizeof(g_sw2PhysB));\n"
+        "    memcpy(outA, g_sw2PhysA, sizeof(g_sw2PhysA));\n"
+        "    if (!g_sw2MapActive) return;\n"
+        "    for (int i = 0; i < kSw2N; i++) {\n"
+        "        if (kSw2Srcs[i].axis) outA[kSw2Srcs[i].idx] = 0;\n"
+        "        else outB[kSw2Srcs[i].idx] = false;\n"
+        "    }\n"
+        "    for (int p = 0; p < kSw2N; p++) {\n"
+        "        const int l = g_sw2Map[p];\n"
+        "        if (l < 0) continue;\n"
+        "        const Sw2Src &s = kSw2Srcs[p];\n"
+        "        const Sw2Src &d = kSw2Srcs[l];\n"
+        "        const int val = s.axis ? g_sw2PhysA[s.idx] : (g_sw2PhysB[s.idx] ? 32767 : 0);\n"
+        "        if (d.axis) { if (val > outA[d.idx]) outA[d.idx] = val; }\n"
+        "        else if (val > 0x4000) outB[d.idx] = true;\n"
+        "    }\n"
+        "}\n"
+        "}  // namespace\n"
+        "#endif\n"
+    )
+    patch_file(
+        "src/eventthread.cpp",
+        "// [switch2-button-map]",
+        [
+            ('#include "debugwriter.h"\n', '#include "debugwriter.h"\n' + helpers),
+            (
+                "    initALCFunctions(rtData.alcDev);\n",
+                "    initALCFunctions(rtData.alcDev);\n"
+                "#ifdef __SWITCH__\n"
+                "    sw2LoadButtonMap();\n"
+                "#endif\n",
+            ),
+            (
+                "                controllerState.buttons[event.cbutton.button] = true;\n",
+                "#ifdef __SWITCH__\n"
+                "                if (event.cbutton.button < SDL_CONTROLLER_BUTTON_MAX) g_sw2PhysB[event.cbutton.button] = true;\n"
+                "                sw2ApplyButtonMap(controllerState.buttons, controllerState.axes);\n"
+                "#else\n"
+                "                controllerState.buttons[event.cbutton.button] = true;\n"
+                "#endif\n",
+            ),
+            (
+                "                controllerState.buttons[event.cbutton.button] = false;\n",
+                "#ifdef __SWITCH__\n"
+                "                if (event.cbutton.button < SDL_CONTROLLER_BUTTON_MAX) g_sw2PhysB[event.cbutton.button] = false;\n"
+                "                sw2ApplyButtonMap(controllerState.buttons, controllerState.axes);\n"
+                "#else\n"
+                "                controllerState.buttons[event.cbutton.button] = false;\n"
+                "#endif\n",
+            ),
+            (
+                "                controllerState.axes[event.caxis.axis] = event.caxis.value;\n",
+                "#ifdef __SWITCH__\n"
+                "                if (event.caxis.axis < SDL_CONTROLLER_AXIS_MAX) g_sw2PhysA[event.caxis.axis] = event.caxis.value;\n"
+                "                sw2ApplyButtonMap(controllerState.buttons, controllerState.axes);\n"
+                "#else\n"
+                "                controllerState.axes[event.caxis.axis] = event.caxis.value;\n"
+                "#endif\n",
+            ),
+            (
+                "    memset(&controllerState, 0, sizeof(controllerState));\n",
+                "    memset(&controllerState, 0, sizeof(controllerState));\n"
+                "#ifdef __SWITCH__\n"
+                "    memset(g_sw2PhysB, 0, sizeof(g_sw2PhysB));\n"
+                "    memset(g_sw2PhysA, 0, sizeof(g_sw2PhysA));\n"
+                "#endif\n",
+            ),
+        ],
+    )
+
+
+def _tabs(text: str) -> str:
+    """Ruby blocks below are written with 4-space indents; the preload files use tabs."""
+    out = []
+    for line in text.split("\n"):
+        n = len(line) - len(line.lstrip(" "))
+        out.append("\t" * (n // 4) + line[n - n % 4:] if n else line)
+    return "\n".join(out)
+
+
+def patch_quickmenu_scale_controls() -> None:
+    # 1. Button map API for the Quick Menu: what a button does, change it (saved to sw2rpgmgl.json), real state.
+    api = (
+        "#ifdef __SWITCH__\n"
+        "// [switch2-button-map-api] used by the Quick Menu's Controls page (binding/input-binding.cpp)\n"
+        "const char *sw2_button_target(const char *name) {\n"
+        "    static std::string out;\n"
+        "    out.clear();\n"
+        "    const int p = sw2Index(name ? name : \"\");\n"
+        "    if (p >= 0 && g_sw2Map[p] != p) out = g_sw2Map[p] < 0 ? \"None\" : kSw2Srcs[g_sw2Map[p]].name;\n"
+        "    return out.c_str();\n"
+        "}\n"
+        "\n"
+        "bool sw2_phys_button(const char *name) {\n"
+        "    const int p = sw2Index(name ? name : \"\");\n"
+        "    if (p < 0) return false;\n"
+        "    const Sw2Src &s = kSw2Srcs[p];\n"
+        "    return s.axis ? g_sw2PhysA[s.idx] > 0x4000 : g_sw2PhysB[s.idx];\n"
+        "}\n"
+        "\n"
+        "bool sw2_set_button_target(const char *name, const char *target) {\n"
+        "    const int p = sw2Index(name ? name : \"\");\n"
+        "    if (p < 0) return false;\n"
+        "    const std::string t = target ? target : \"\";\n"
+        "    const int l = t.empty() ? p : (t == \"None\" ? -1 : sw2Index(t));\n"
+        "    if (l == -2) return false;\n"
+        "    std::string text, source;\n"
+        "    for (const char *f : {\"sw2rpgmgl.json\", \"mv-loader.json\"}) {\n"
+        "        std::ifstream in(f, std::ios::binary);\n"
+        "        if (!in) continue;\n"
+        "        std::stringstream ss;\n"
+        "        ss << in.rdbuf();\n"
+        "        text = ss.str();\n"
+        "        source = f;\n"
+        "        break;\n"
+        "    }\n"
+        "    json5pp::value root = json5pp::object({});\n"
+        "    if (!text.empty()) {\n"
+        "        try {\n"
+        "            root = json5pp::parse5(text);\n"
+        "        } catch (...) {\n"
+        "            Debug() << \"[buttons] sw2rpgmgl.json is not valid JSON; not saved\";\n"
+        "            return false;\n"
+        "        }\n"
+        "        if (!root.is_object()) return false;\n"
+        "    }\n"
+        "    g_sw2Map[p] = l;\n"
+        "    g_sw2MapActive = false;\n"
+        "    json5pp::value buttons = json5pp::object({});\n"
+        "    for (int i = 0; i < kSw2N; i++) {\n"
+        "        if (g_sw2Map[i] == i) continue;\n"
+        "        g_sw2MapActive = true;\n"
+        "        buttons.as_object()[kSw2Srcs[i].name] =\n"
+        "            json5pp::value(std::string(g_sw2Map[i] < 0 ? \"None\" : kSw2Srcs[g_sw2Map[i]].name));\n"
+        "    }\n"
+        "    auto &o = root.as_object();\n"
+        "    if (buttons.as_object().empty()) o.erase(\"buttons\");\n"
+        "    else o[\"buttons\"] = buttons;\n"
+        "    if (o.empty()) {\n"
+        "        remove(\"sw2rpgmgl.json\");\n"
+        "    } else {\n"
+        "        {\n"
+        "            std::ofstream out(\"sw2rpgmgl.json.tmp\", std::ios::binary | std::ios::trunc);\n"
+        "            out << root.stringify() << \"\\n\";\n"
+        "            if (!out) { Debug() << \"[buttons] could not write sw2rpgmgl.json\"; return false; }\n"
+        "        }\n"
+        "        remove(\"sw2rpgmgl.json\");\n"
+        "        rename(\"sw2rpgmgl.json.tmp\", \"sw2rpgmgl.json\");\n"
+        "    }\n"
+        "    if (source == \"mv-loader.json\") remove(\"mv-loader.json\");\n"
+        "    sw2ApplyButtonMap(EventThread::controllerState.buttons, EventThread::controllerState.axes);\n"
+        "    Debug() << \"[buttons] saved:\" << name << \"->\" << (t.empty() ? std::string(\"default\") : t);\n"
+        "    return true;\n"
+        "}\n"
+        "#endif\n"
+    )
+    patch_file(
+        "src/eventthread.cpp",
+        "// [switch2-button-map-api]",
+        [("}  // namespace\n#endif\n", "}  // namespace\n#endif\n" + api)],
+    )
+    patch_file(
+        "binding/input-binding.cpp",
+        "// [switch2-button-map-ruby]",
+        [
+            (
+                "RB_METHOD(inputRawKeyStates) {\n",
+                "#ifdef __SWITCH__\n"
+                "// [switch2-button-map-ruby] Quick Menu Controls page\n"
+                "const char *sw2_button_target(const char *name);\n"
+                "bool sw2_set_button_target(const char *name, const char *target);\n"
+                "bool sw2_phys_button(const char *name);\n"
+                "\n"
+                "RB_METHOD(inputSw2ButtonTarget) {\n"
+                "    RB_UNUSED_PARAM;\n"
+                "    char *name = 0;\n"
+                "    rb_get_args(argc, argv, \"z\", &name RB_ARG_END);\n"
+                "    return rb_str_new_cstr(sw2_button_target(name));\n"
+                "}\n"
+                "\n"
+                "RB_METHOD(inputSw2SetButton) {\n"
+                "    RB_UNUSED_PARAM;\n"
+                "    char *name = 0, *target = 0;\n"
+                "    rb_get_args(argc, argv, \"zz\", &name, &target RB_ARG_END);\n"
+                "    return rb_bool_new(sw2_set_button_target(name, target));\n"
+                "}\n"
+                "\n"
+                "RB_METHOD(inputSw2PhysPress) {\n"
+                "    RB_UNUSED_PARAM;\n"
+                "    char *name = 0;\n"
+                "    rb_get_args(argc, argv, \"z\", &name RB_ARG_END);\n"
+                "    return rb_bool_new(sw2_phys_button(name));\n"
+                "}\n"
+                "#endif\n"
+                "\n"
+                "RB_METHOD(inputRawKeyStates) {\n",
+            ),
+            (
+                '    _rb_define_module_function(module, "raw_key_states", inputRawKeyStates);\n',
+                '    _rb_define_module_function(module, "raw_key_states", inputRawKeyStates);\n'
+                "#ifdef __SWITCH__\n"
+                '    _rb_define_module_function(module, "sw2_button_target", inputSw2ButtonTarget);\n'
+                '    _rb_define_module_function(module, "sw2_set_button", inputSw2SetButton);\n'
+                '    _rb_define_module_function(module, "sw2_phys_press?", inputSw2PhysPress);\n'
+                "#endif\n",
+            ),
+        ],
+    )
+
+    # 2. Ruby: the same size in every game (layout in 720p units scaled to the game's height) and a Controls page
+    old_hint = _tabs("""    def self.draw_hold_hint(progress)
+        if !@hold_vp || @hold_vp.disposed?
+            @hold_vp = Viewport.new(0, 0, Graphics.width, Graphics.height)
+            @hold_vp.z = 999_999
+            @hold_sprite = Sprite.new(@hold_vp)
+            @hold_bmp = Bitmap.new(240, 40)
+            @hold_sprite.bitmap = @hold_bmp
+            @hold_sprite.x = (Graphics.width - 240) / 2
+            @hold_sprite.y = Graphics.height - 64
+        end
+        p = [[progress.to_f, 0.0].max, 1.0].min
+        @hold_bmp.clear
+        @hold_bmp.fill_rect(0, 0, 240, 40, Color.new(0, 0, 0, 185))
+        @hold_bmp.font.size = 16
+        @hold_bmp.font.color = Color.new(240, 240, 240)
+        @hold_bmp.draw_text(0, 2, 240, 20, "Hold (-) for Quick Menu", 1)
+        @hold_bmp.fill_rect(12, 26, 216, 8, Color.new(70, 70, 70, 255))
+        @hold_bmp.fill_rect(12, 26, (216 * p).round, 8, Color.new(240, 181, 255, 255))
+    end
+""")
+    new_hint = _tabs("""    # [switch2-quickmenu-scale-controls]
+    # Quick Menu sizes are in 1280x720 units, scaled to the game's height: the same size on screen in every game.
+    def self.ui_scale
+        Graphics.height / 720.0
+    end
+
+    def self.ui_px(v)
+        (v * ui_scale).round
+    end
+
+    def self.ui_font(v)
+        [(v * ui_scale).round, 9].max
+    end
+
+    def self.draw_hold_hint(progress)
+        bw = ui_px(300)
+        bh = ui_px(46)
+        if !@hold_vp || @hold_vp.disposed?
+            @hold_vp = Viewport.new(0, 0, Graphics.width, Graphics.height)
+            @hold_vp.z = 999_999
+            @hold_sprite = Sprite.new(@hold_vp)
+            @hold_bmp = Bitmap.new(bw, bh)
+            @hold_sprite.bitmap = @hold_bmp
+            @hold_sprite.x = (Graphics.width - bw) / 2
+            @hold_sprite.y = Graphics.height - bh - ui_px(28)
+        end
+        p = [[progress.to_f, 0.0].max, 1.0].min
+        @hold_bmp.clear
+        @hold_bmp.fill_rect(0, 0, bw, bh, Color.new(0, 0, 0, 185))
+        @hold_bmp.font.size = ui_font(18)
+        @hold_bmp.font.color = Color.new(240, 240, 240)
+        @hold_bmp.draw_text(0, ui_px(2), bw, ui_px(26), "Hold (-) for Quick Menu", 1)
+        bx = ui_px(14)
+        by = ui_px(31)
+        bar_h = [ui_px(8), 3].max
+        @hold_bmp.fill_rect(bx, by, bw - bx * 2, bar_h, Color.new(70, 70, 70, 255))
+        @hold_bmp.fill_rect(bx, by, ((bw - bx * 2) * p).round, bar_h, Color.new(240, 181, 255, 255))
+    end
+
+    def self.draw_menu_panel(bmp, title, hint, rows, sel)
+        bmp.clear
+        bmp.fill_rect(0, 0, bmp.width, bmp.height, Color.new(0, 0, 0, 175))
+        row_h = rows.length > 10 ? ui_px(32) : ui_px(42)
+        w = [bmp.width - 16, ui_px(580)].min
+        h = ui_px(112) + rows.length * row_h + ui_px(16)
+        x = (bmp.width - w) / 2
+        y = [(bmp.height - h) / 2, 4].max
+        bmp.fill_rect(x, y, w, h, Color.new(20, 25, 38, 245))
+        bmp.fill_rect(x, y, w, [ui_px(3), 2].max, Color.new(176, 108, 255))
+        bmp.fill_rect(x, y + h - 2, w, 2, Color.new(176, 108, 255))
+        bmp.font.color = Color.new(255, 255, 255)
+        bmp.font.size = ui_font(23)
+        bmp.draw_text(x + ui_px(28), y + ui_px(14), w - ui_px(56), ui_px(34), title)
+        bmp.font.color = Color.new(154, 168, 199)
+        bmp.font.size = ui_font(13)
+        bmp.draw_text(x + ui_px(28), y + ui_px(52), w - ui_px(56), ui_px(22), hint)
+        rows.each_with_index do |label, idx|
+            ry = y + ui_px(93) + idx * row_h
+            rh = row_h - ui_px(7)
+            if idx == sel
+                bmp.fill_rect(x + ui_px(20), ry, w - ui_px(40), rh, Color.new(130, 80, 210, 100))
+                bmp.font.color = Color.new(255, 255, 255)
+            else
+                bmp.font.color = Color.new(199, 209, 232)
+            end
+            bmp.font.size = ui_font(18)
+            bmp.draw_text(x + ui_px(32), ry, w - ui_px(64), rh, "#{idx == sel ? '> ' : '  '}#{label}")
+        end
+    end
+
+    # Controls page: what each Switch button does in this game (saved in sw2rpgmgl.json by the engine)
+    CONTROL_BUTTONS = [["A", "A"], ["B", "B"], ["X", "X"], ["Y", "Y"], ["L", "L"], ["R", "R"], ["ZL", "ZL"],
+                       ["ZR", "ZR"], ["Plus", "+"], ["LStick", "L3"], ["RStick", "R3"]]
+
+    def self.controls_available?
+        Input.respond_to?(:sw2_button_target)
+    end
+
+    # A press of a real button (the menu works whatever the game's button map is)
+    def self.phys_trigger?(name)
+        @phys_prev ||= {}
+        now = Input.sw2_phys_press?(name)
+        was = @phys_prev[name]
+        @phys_prev[name] = now
+        now && !was
+    end
+
+    def self.menu_a?
+        controls_available? ? phys_trigger?("A") : raw_trigger?(:C, Input::C)
+    end
+
+    def self.menu_b?
+        controls_available? ? phys_trigger?("B") : raw_trigger?(:B, Input::B)
+    end
+
+    def self.prime_menu_buttons
+        return unless controls_available?
+        %w[A B X].each { |b| phys_trigger?(b) }
+    end
+
+    def self.control_value(name)
+        t = Input.sw2_button_target(name)
+        return "Default" if t.nil? || t.empty?
+        return "Nothing" if t == "None"
+        (CONTROL_BUTTONS.find { |n, _| n == t } || [t, t])[1]
+    end
+
+    def self.change_control(name, dir)
+        opts = CONTROL_BUTTONS.map { |n, _| n } + ["None"]
+        t = Input.sw2_button_target(name)
+        cur = (t.nil? || t.empty?) ? name : t
+        nxt = opts[((opts.index(cur) || 0) + dir) % opts.length]
+        Input.sw2_set_button(name, nxt == name ? "" : nxt)
+    end
+
+    def self.run_controls_page(bmp)
+        sel = 0
+        n = CONTROL_BUTTONS.length + 2
+        draw = lambda do
+            rows = []
+            CONTROL_BUTTONS.each_with_index do |(name, label), i|
+                v = control_value(name)
+                rows << "#{label}:   #{i == sel ? "<  #{v}  >" : v}"
+            end
+            rows << "Reset Controls to Default"
+            rows << "Back"
+            draw_menu_panel(bmp, "Controls", "(-) always opens this menu.   X: Default   B: Back", rows, sel)
+        end
+        draw.call
+        prime_menu_buttons
+        loop do
+            Graphics.__switch_update
+            raw_update
+            a = phys_trigger?("A")
+            b = phys_trigger?("B")
+            x = phys_trigger?("X")
+            return if b
+            name = sel < CONTROL_BUTTONS.length ? CONTROL_BUTTONS[sel][0] : nil
+            if raw_repeat?(:UP, Input::UP)
+                sel = (sel - 1) % n
+            elsif raw_repeat?(:DOWN, Input::DOWN)
+                sel = (sel + 1) % n
+            elsif name && raw_repeat?(:LEFT, Input::LEFT)
+                change_control(name, -1)
+            elsif name && raw_repeat?(:RIGHT, Input::RIGHT)
+                change_control(name, 1)
+            elsif name && x
+                Input.sw2_set_button(name, "")
+            elsif a
+                return if sel == n - 1
+                if sel == n - 2
+                    CONTROL_BUTTONS.each { |nm, _| Input.sw2_set_button(nm, "") }
+                else
+                    change_control(name, 1)
+                end
+            else
+                next
+            end
+            draw.call
+        end
+    end
+""")
+    old_lambda = _tabs("""        draw_menu = lambda do
+            items = [
+                [:resume, "Resume Game"],
+                [:hud, "Performance HUD: #{@show_hud ? 'ON' : 'OFF'}"],
+            ]
+            items << [:reset, "Soft Reset (Title Screen)"] if supported_reset
+            items << [:keyboard, "Open Keyboard"] if SwitchControls.text_input_active? # [switch2-quickmenu-keyboard]
+            items << [:launcher, "Return to Game Select"]
+            items << [:hbmenu, "Exit to hbmenu (kaiHEN)"]
+            bmp.clear
+            bmp.fill_rect(0, 0, bmp.width, bmp.height, Color.new(0, 0, 0, 175))
+            w = [bmp.width - 48, 380].min
+            row_h = 34
+            h = 84 + items.length * row_h + 24
+            x = (bmp.width - w) / 2
+            y = (bmp.height - h) / 2
+            bmp.fill_rect(x, y, w, h, Color.new(20, 25, 38, 245))
+            bmp.fill_rect(x, y, w, 3, Color.new(176, 108, 255))
+            bmp.fill_rect(x, y + h - 2, w, 2, Color.new(176, 108, 255))
+            bmp.font.color = Color.new(255, 255, 255)
+            bmp.font.size = 22
+            bmp.draw_text(x + 18, y + 12, w - 36, 28, "SW2RPGMGL (#{ENGINE_LABEL})")
+            bmp.font.color = Color.new(154, 168, 199)
+            bmp.font.size = 14
+            bmp.draw_text(x + 18, y + 42, w - 36, 20, "A: Confirm   B / Minus: Resume")
+            items.each_with_index do |pair, idx|
+                ry = y + 72 + idx * row_h
+                if idx == slot
+                    bmp.fill_rect(x + 14, ry - 2, w - 28, 28, Color.new(130, 80, 210, 100))
+                    bmp.font.color = Color.new(255, 255, 255)
+                else
+                    bmp.font.color = Color.new(199, 209, 232)
+                end
+                bmp.font.size = 18
+                prefix = idx == slot ? "> " : "  "
+                bmp.draw_text(x + 22, ry, w - 44, 24, "#{prefix}#{pair[1]}")
+            end
+            items
+        end
+        items = draw_menu.call
+        loop do
+            Graphics.__switch_update
+            raw_update
+            m_down = raw_down?(:F8, QUICK_MENU)
+            if (m_down && !prev_minus) || raw_trigger?(:B, Input::B)
+                return :resume
+            end
+            prev_minus = m_down
+            if raw_repeat?(:UP, Input::UP)
+                slot = (slot - 1) % items.length
+                items = draw_menu.call
+            elsif raw_repeat?(:DOWN, Input::DOWN)
+                slot = (slot + 1) % items.length
+                items = draw_menu.call
+            elsif raw_trigger?(:C, Input::C)
+                chosen = items[slot][0]
+                if chosen == :hud
+""")
+    new_lambda = _tabs("""        draw_menu = lambda do
+            items = [
+                [:resume, "Resume Game"],
+                [:hud, "Performance HUD: #{@show_hud ? 'ON' : 'OFF'}"],
+            ]
+            items << [:controls, "Controls..."] if SwitchControls.controls_available?
+            items << [:reset, "Soft Reset (Title Screen)"] if supported_reset
+            items << [:keyboard, "Open Keyboard"] if SwitchControls.text_input_active? # [switch2-quickmenu-keyboard]
+            items << [:launcher, "Return to Game Select"]
+            items << [:hbmenu, "Exit to hbmenu (kaiHEN)"]
+            SwitchControls.draw_menu_panel(bmp, "SW2RPGMGL (#{ENGINE_LABEL})", "A: Confirm   B / Minus: Resume",
+                                           items.map { |it| it[1] }, slot)
+            items
+        end
+        items = draw_menu.call
+        prime_menu_buttons
+        loop do
+            Graphics.__switch_update
+            raw_update
+            m_down = raw_down?(:F8, QUICK_MENU)
+            a_pressed = menu_a?
+            b_pressed = menu_b?
+            if (m_down && !prev_minus) || b_pressed
+                return :resume
+            end
+            prev_minus = m_down
+            if raw_repeat?(:UP, Input::UP)
+                slot = (slot - 1) % items.length
+                items = draw_menu.call
+            elsif raw_repeat?(:DOWN, Input::DOWN)
+                slot = (slot + 1) % items.length
+                items = draw_menu.call
+            elsif a_pressed
+                chosen = items[slot][0]
+                if chosen == :controls
+                    run_controls_page(bmp)
+                    prime_menu_buttons
+                    items = draw_menu.call
+                elsif chosen == :hud
+""")
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-quickmenu-scale-controls]",
+        [(old_hint, new_hint), (old_lambda, new_lambda)],
+    )
+
+
+def patch_quickmenu_screen_overlay() -> None:
+    # The Quick Menu and the hold hint are drawn into a window-sized Bitmap that the engine draws over the final,
+    # scaled picture: text at screen resolution instead of the game's (sharp in 640x480 games).
+    patch_file(
+        "src/display/graphics.cpp",
+        "// [switch2-screen-overlay]",
+        [
+            (
+                "#include <climits>\n",
+                "#include <climits>\n"
+                "\n"
+                "#ifdef __SWITCH__\n"
+                "// [switch2-screen-overlay] a Bitmap drawn over the whole window at window resolution (Quick Menu)\n"
+                "Bitmap *sw2ScreenOverlay = nullptr;\n"
+                "Vec2i sw2WindowSize(0, 0);\n"
+                "\n"
+                "static void sw2DrawScreenOverlay(const Vec2i &winSize) {\n"
+                "    sw2WindowSize = winSize;\n"
+                "    Bitmap *b = sw2ScreenOverlay;\n"
+                "    if (!b || b->isDisposed()) return;\n"
+                "    TEXFBO &t = b->getGLTypes();\n"
+                "    glState.viewport.pushSet(IntRect(0, 0, winSize.x, winSize.y));\n"
+                "    glState.scissorTest.pushSet(false);\n"
+                "    glState.blend.pushSet(true);\n"
+                "    glState.blendMode.pushSet(BlendNormal);\n"
+                "    SimpleShader &shader = shState->shaders().simple;\n"
+                "    shader.bind();\n"
+                "    shader.applyViewportProj();\n"
+                "    shader.setTranslation(Vec2i());\n"
+                "    shader.setTexSize(Vec2i(t.width, t.height));\n"
+                "    TEX::bind(t.tex);\n"
+                "    TEX::setSmooth(true);\n"
+                "    Quad &quad = shState->gpQuad();\n"
+                "    quad.setTexPosRect(IntRect(0, 0, t.width, t.height), IntRect(0, winSize.y, winSize.x, -winSize.y));\n"
+                "    quad.draw();\n"
+                "    TEX::setSmooth(false);\n"
+                "    glState.blendMode.pop();\n"
+                "    glState.blend.pop();\n"
+                "    glState.scissorTest.pop();\n"
+                "    glState.viewport.pop();\n"
+                "}\n"
+                "#endif\n",
+            ),
+            (
+                "            metaBlitBufferFlippedScaled(args...);\n"
+                "            SDL_GL_SwapWindow(threadData->window);\n",
+                "            metaBlitBufferFlippedScaled(args...);\n"
+                "#ifdef __SWITCH__\n"
+                "            sw2DrawScreenOverlay(screenSize);\n"
+                "#endif\n"
+                "            SDL_GL_SwapWindow(threadData->window);\n",
+            ),
+        ],
+    )
+    patch_file(
+        "binding/graphics-binding.cpp",
+        "// [switch2-screen-overlay-ruby]",
+        [
+            (
+                "void graphicsBindingInit()\n{\n",
+                "#ifdef __SWITCH__\n"
+                "// [switch2-screen-overlay-ruby] Graphics.sw2_overlay = bitmap / nil, Graphics.sw2_screen_size\n"
+                "#include \"bitmap.h\"\n"
+                "#include \"etc-internal.h\"\n"
+                "extern Bitmap *sw2ScreenOverlay;\n"
+                "extern Vec2i sw2WindowSize;\n"
+                "static VALUE sw2OverlayObj = Qnil;\n"
+                "\n"
+                "RB_METHOD(graphicsSw2SetOverlay) {\n"
+                "    RB_UNUSED_PARAM;\n"
+                "    VALUE obj = Qnil;\n"
+                "    rb_get_args(argc, argv, \"o\", &obj RB_ARG_END);\n"
+                "    if (NIL_P(obj)) {\n"
+                "        sw2ScreenOverlay = nullptr;\n"
+                "        sw2OverlayObj = Qnil;\n"
+                "        return Qnil;\n"
+                "    }\n"
+                "    Bitmap *b = getPrivateDataCheck<Bitmap>(obj, BitmapType);\n"
+                "    sw2OverlayObj = obj;  // keeps the Bitmap alive while it is shown\n"
+                "    sw2ScreenOverlay = b;\n"
+                "    return obj;\n"
+                "}\n"
+                "\n"
+                "RB_METHOD(graphicsSw2ScreenSize) {\n"
+                "    RB_UNUSED_PARAM;\n"
+                "    const int w = sw2WindowSize.x > 0 ? sw2WindowSize.x : 1280;\n"
+                "    const int h = sw2WindowSize.y > 0 ? sw2WindowSize.y : 720;\n"
+                "    return rb_ary_new3(2, INT2NUM(w), INT2NUM(h));\n"
+                "}\n"
+                "#endif\n"
+                "\n"
+                "void graphicsBindingInit()\n{\n",
+            ),
+            (
+                '    _rb_define_module_function(module, "width", graphicsWidth);\n',
+                '    _rb_define_module_function(module, "width", graphicsWidth);\n'
+                "#ifdef __SWITCH__\n"
+                "    rb_gc_register_address(&sw2OverlayObj);\n"
+                '    _rb_define_module_function(module, "sw2_overlay=", graphicsSw2SetOverlay);\n'
+                '    _rb_define_module_function(module, "sw2_screen_size", graphicsSw2ScreenSize);\n'
+                "#endif\n",
+            ),
+        ],
+    )
+
+    # Ruby: menu and hold hint into the window-sized overlay (falls back to the game-sized one without it)
+    old_scale = _tabs("""    def self.ui_scale
+        Graphics.height / 720.0
+    end
+""")
+    new_scale = _tabs("""    # [switch2-quickmenu-screen-overlay]
+    def self.ui_scale
+        @ui_s || Graphics.height / 720.0
+    end
+
+    def self.screen_overlay?
+        Graphics.respond_to?(:sw2_overlay=)
+    end
+""")
+    old_hint = _tabs("""    def self.draw_hold_hint(progress)
+        bw = ui_px(300)
+        bh = ui_px(46)
+        if !@hold_vp || @hold_vp.disposed?
+            @hold_vp = Viewport.new(0, 0, Graphics.width, Graphics.height)
+            @hold_vp.z = 999_999
+            @hold_sprite = Sprite.new(@hold_vp)
+            @hold_bmp = Bitmap.new(bw, bh)
+            @hold_sprite.bitmap = @hold_bmp
+            @hold_sprite.x = (Graphics.width - bw) / 2
+            @hold_sprite.y = Graphics.height - bh - ui_px(28)
+        end
+        p = [[progress.to_f, 0.0].max, 1.0].min
+        @hold_bmp.clear
+        @hold_bmp.fill_rect(0, 0, bw, bh, Color.new(0, 0, 0, 185))
+        @hold_bmp.font.size = ui_font(18)
+        @hold_bmp.font.color = Color.new(240, 240, 240)
+        @hold_bmp.draw_text(0, ui_px(2), bw, ui_px(26), "Hold (-) for Quick Menu", 1)
+        bx = ui_px(14)
+        by = ui_px(31)
+        bar_h = [ui_px(8), 3].max
+        @hold_bmp.fill_rect(bx, by, bw - bx * 2, bar_h, Color.new(70, 70, 70, 255))
+        @hold_bmp.fill_rect(bx, by, ((bw - bx * 2) * p).round, bar_h, Color.new(240, 181, 255, 255))
+    end
+""")
+    new_hint = _tabs("""    def self.draw_hold_hint(progress)
+        if screen_overlay?
+            # window-sized overlay, the box at the bottom
+            if !@hold_bmp || @hold_bmp.disposed?
+                sw, sh = Graphics.sw2_screen_size
+                @hold_bmp = Bitmap.new(sw, sh)
+                Graphics.sw2_overlay = @hold_bmp
+            end
+            @ui_s = @hold_bmp.height / 720.0
+            bw = ui_px(300)
+            bh = ui_px(46)
+            ox = (@hold_bmp.width - bw) / 2
+            oy = @hold_bmp.height - bh - ui_px(28)
+        else
+            bw = ui_px(300)
+            bh = ui_px(46)
+            if !@hold_vp || @hold_vp.disposed?
+                @hold_vp = Viewport.new(0, 0, Graphics.width, Graphics.height)
+                @hold_vp.z = 999_999
+                @hold_sprite = Sprite.new(@hold_vp)
+                @hold_bmp = Bitmap.new(bw, bh)
+                @hold_sprite.bitmap = @hold_bmp
+                @hold_sprite.x = (Graphics.width - bw) / 2
+                @hold_sprite.y = Graphics.height - bh - ui_px(28)
+            end
+            ox = 0
+            oy = 0
+        end
+        p = [[progress.to_f, 0.0].max, 1.0].min
+        @hold_bmp.clear
+        @hold_bmp.fill_rect(ox, oy, bw, bh, Color.new(0, 0, 0, 185))
+        @hold_bmp.font.size = ui_font(18)
+        @hold_bmp.font.color = Color.new(240, 240, 240)
+        @hold_bmp.draw_text(ox, oy + ui_px(2), bw, ui_px(26), "Hold (-) for Quick Menu", 1)
+        bx = ui_px(14)
+        by = ui_px(31)
+        bar_h = [ui_px(8), 3].max
+        @hold_bmp.fill_rect(ox + bx, oy + by, bw - bx * 2, bar_h, Color.new(70, 70, 70, 255))
+        @hold_bmp.fill_rect(ox + bx, oy + by, ((bw - bx * 2) * p).round, bar_h, Color.new(240, 181, 255, 255))
+        @ui_s = nil
+    end
+""")
+    old_hide = _tabs("""    def self.hide_hold_hint
+        @hold_bmp.dispose if @hold_bmp && !@hold_bmp.disposed?
+""")
+    new_hide = _tabs("""    def self.hide_hold_hint
+        Graphics.sw2_overlay = nil if screen_overlay? && @hold_bmp && !@hold_vp
+        @hold_bmp.dispose if @hold_bmp && !@hold_bmp.disposed?
+""")
+    old_panel = _tabs("""    def self.draw_menu_panel(bmp, title, hint, rows, sel)
+        bmp.clear
+""")
+    new_panel = _tabs("""    def self.draw_menu_panel(bmp, title, hint, rows, sel)
+        @ui_s = bmp.height / 720.0
+        draw_menu_panel_scaled(bmp, title, hint, rows, sel)
+    ensure
+        @ui_s = nil
+    end
+
+    def self.draw_menu_panel_scaled(bmp, title, hint, rows, sel)
+        bmp.clear
+""")
+    old_open = _tabs("""    def self.run_quick_menu
+        vp = Viewport.new(0, 0, Graphics.width, Graphics.height)
+        vp.z = 1_000_000
+        sprite = Sprite.new(vp)
+        bmp = Bitmap.new(Graphics.width, Graphics.height)
+        sprite.bitmap = bmp
+""")
+    new_open = _tabs("""    def self.run_quick_menu
+        if screen_overlay?
+            sw, sh = Graphics.sw2_screen_size
+            bmp = Bitmap.new(sw, sh)
+            Graphics.sw2_overlay = bmp
+        else
+            vp = Viewport.new(0, 0, Graphics.width, Graphics.height)
+            vp.z = 1_000_000
+            sprite = Sprite.new(vp)
+            bmp = Bitmap.new(Graphics.width, Graphics.height)
+            sprite.bitmap = bmp
+        end
+""")
+    old_close = _tabs("""    ensure
+        bmp.dispose if bmp && !bmp.disposed?
+        sprite.dispose if sprite && !sprite.disposed?
+        vp.dispose if vp && !vp.disposed?
+    end
+end
+""")
+    new_close = _tabs("""    ensure
+        Graphics.sw2_overlay = nil if screen_overlay?
+        bmp.dispose if bmp && !bmp.disposed?
+        sprite.dispose if sprite && !sprite.disposed?
+        vp.dispose if vp && !vp.disposed?
+    end
+end
+""")
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-quickmenu-screen-overlay]",
+        [(old_scale, new_scale), (old_hint, new_hint), (old_hide, new_hide), (old_panel, new_panel),
+         (old_open, new_open), (old_close, new_close)],
+    )
+
+
+def patch_between(rel: str, marker: str, start: str, end: str, new: str) -> None:
+    """Replaces the text from `start` up to and including `end` (both must be there)."""
+    p = ROOT / rel
+    text = p.read_text(encoding="utf-8").replace("\r\n", "\n")
+    if marker in text:
+        print(f"[ok] {rel} already patched ({marker})")
+        return
+    i = text.find(start)
+    if i < 0:
+        raise RuntimeError(f"Pattern not found in {rel}:\n{start[:200]}")
+    j = text.find(end, i)
+    if j < 0:
+        raise RuntimeError(f"Pattern not found in {rel}:\n{end[:200]}")
+    text = text[:i] + new + text[j + len(end):]
+    p.write_text(text, encoding="utf-8", newline="\n")
+    print(f"[patched] {rel} ({marker})")
+
+
+def patch_quickmenu_look() -> None:
+    # The engine sets the GL blend mode directly for its screen effects (flash, tone), behind glState's back:
+    # pushSet() then skipped the change and the overlay was added onto the game. Apply it for real.
+    patch_file(
+        "src/display/graphics.cpp",
+        "// [switch2-screen-overlay-blendfix]",
+        [
+            (
+                "    glState.blend.pushSet(true);\n"
+                "    glState.blendMode.pushSet(BlendNormal);\n",
+                "    // [switch2-screen-overlay-blendfix] the screen effects set blending directly: apply it for real\n"
+                "    glState.blend.pushSet(true);\n"
+                "    glState.blend.refresh();\n"
+                "    glState.blendMode.pushSet(BlendNormal);\n"
+                "    glState.blendMode.refresh();\n",
+            ),
+            (
+                "    glState.blendMode.pop();\n"
+                "    glState.blend.pop();\n"
+                "    glState.scissorTest.pop();\n",
+                "    glState.blendMode.pop();\n"
+                "    glState.blendMode.refresh();\n"
+                "    glState.blend.pop();\n"
+                "    glState.blend.refresh();\n"
+                "    glState.scissorTest.pop();\n",
+            ),
+        ],
+    )
+    # The panel as in the MV / MZ / WOLF menus: border all around, the game's name, same rows and spacing.
+    new_panel = _tabs("""    # [switch2-quickmenu-look]
+    def self.draw_menu_panel(bmp, title, hint, rows, sel, footer = nil)
+        @ui_s = bmp.height / 720.0
+        draw_menu_panel_scaled(bmp, title, hint, rows, sel, footer)
+    ensure
+        @ui_s = nil
+    end
+
+    def self.menu_title
+        t = (System.game_title rescue nil).to_s.strip
+        t = "SW2RPGMGL" if t.empty?
+        t = t[0, 34] + "..." if t.length > 37
+        "#{t} \u2014 Switch 2 (#{ENGINE_LABEL})"
+    end
+
+    def self.draw_menu_panel_scaled(bmp, title, hint, rows, sel, footer)
+        accent = Color.new(176, 108, 255)
+        bmp.clear
+        bmp.fill_rect(0, 0, bmp.width, bmp.height, Color.new(0, 0, 0, 184))
+        row_h = rows.length > 10 ? ui_px(32) : ui_px(42)
+        w = [bmp.width - 16, ui_px(580)].min
+        h = ui_px(112) + rows.length * row_h + (footer ? ui_px(46) : ui_px(16))
+        x = (bmp.width - w) / 2
+        y = [(bmp.height - h) / 2, 4].max
+        b = [ui_px(3), 2].max
+        bmp.fill_rect(x, y, w, h, accent)
+        bmp.fill_rect(x + b, y + b, w - b * 2, h - b * 2, Color.new(20, 25, 38, 255))
+        bmp.font.color = Color.new(255, 255, 255)
+        bmp.font.size = ui_font(23)
+        bmp.draw_text(x + ui_px(28), y + ui_px(16), w - ui_px(56), ui_px(32), title)
+        bmp.font.color = Color.new(154, 168, 199)
+        bmp.font.size = ui_font(13)
+        bmp.draw_text(x + ui_px(28), y + ui_px(52), w - ui_px(56), ui_px(22), hint)
+        rows.each_with_index do |label, idx|
+            ry = y + ui_px(93) + idx * row_h
+            rh = row_h - ui_px(7)
+            if idx == sel
+                bmp.fill_rect(x + ui_px(20), ry, w - ui_px(40), rh, Color.new(76, 60, 120, 255))
+                bmp.font.color = Color.new(255, 255, 255)
+                bmp.font.size = ui_font(19)
+            else
+                bmp.font.color = Color.new(199, 209, 232)
+                bmp.font.size = ui_font(18)
+            end
+            bmp.draw_text(x + ui_px(32), ry, w - ui_px(64), rh, "#{idx == sel ? '> ' : '  '}#{label}")
+        end
+        if footer
+            bmp.font.color = Color.new(127, 140, 168)
+            bmp.font.size = ui_font(13)
+            bmp.draw_text(x + ui_px(28), y + h - ui_px(38), w - ui_px(56), ui_px(22), footer)
+        end
+    end
+""")
+    patch_between(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-quickmenu-look]",
+        "\tdef self.draw_menu_panel(bmp, title, hint, rows, sel)\n",
+        "#{idx == sel ? '> ' : '  '}#{label}\")\n\t\tend\n\tend\n",
+        new_panel,
+    )
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-quickmenu-title]",
+        [
+            (
+                '\t\t\tSwitchControls.draw_menu_panel(bmp, "SW2RPGMGL (#{ENGINE_LABEL})", "A: Confirm   B / Minus: Resume",\n',
+                "\t\t\t# [switch2-quickmenu-title]\n"
+                '\t\t\tSwitchControls.draw_menu_panel(bmp, SwitchControls.menu_title, "A: Confirm  \u2022  B / Minus: Resume",\n',
+            ),
+            (
+                '\t\t\titems << [:hbmenu, "Exit to hbmenu (kaiHEN)"]\n',
+                '\t\t\titems << [:hbmenu, "Exit to hbmenu (kaiHEN)"]\n',
+            ),
+        ],
+    )
+
+
+def patch_quickmenu_order() -> None:
+    # Same order in every engine's Quick Menu: Resume, display settings, Controls, Performance HUD, Keyboard,
+    # Soft Reset, Return to Game Select, Exit.
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-quickmenu-order]",
+        [
+            (
+                "\t\t\titems = [\n"
+                "\t\t\t\t[:resume, \"Resume Game\"],\n"
+                "\t\t\t\t[:hud, \"Performance HUD: #{@show_hud ? 'ON' : 'OFF'}\"],\n"
+                "\t\t\t]\n"
+                "\t\t\titems << [:controls, \"Controls...\"] if SwitchControls.controls_available?\n"
+                "\t\t\titems << [:reset, \"Soft Reset (Title Screen)\"] if supported_reset\n"
+                "\t\t\titems << [:keyboard, \"Open Keyboard\"] if SwitchControls.text_input_active? # [switch2-quickmenu-keyboard]\n",
+                "\t\t\t# [switch2-quickmenu-order]\n"
+                "\t\t\titems = [[:resume, \"Resume Game\"]]\n"
+                "\t\t\titems << [:controls, \"Controls...\"] if SwitchControls.controls_available?\n"
+                "\t\t\titems << [:hud, \"Performance HUD: #{@show_hud ? 'ON' : 'OFF'}\"]\n"
+                "\t\t\titems << [:keyboard, \"Open Keyboard\"] if SwitchControls.text_input_active? # [switch2-quickmenu-keyboard]\n"
+                "\t\t\titems << [:reset, \"Soft Reset (Title Screen)\"] if supported_reset\n",
+            ),
+        ],
+    )
+
+
+def patch_ui_font_and_hud() -> None:
+    # 1. Font family "SW2RPGMGL UI" = the Switch system font, so the Quick Menu looks the same in every game.
+    patch_file(
+        "switch/switch_pickerui.cpp",
+        "// [switch2-ui-font]",
+        [
+            (
+                '#include "switch_touch.h"\n',
+                '#include "switch_touch.h"\n'
+                "\n"
+                "// [switch2-ui-font] the Switch system font for the Quick Menu and HUD (src/display/font.cpp)\n"
+                "bool sw2_ui_font_data(const void **data, size_t *size) {\n"
+                "    static PlFontData font;\n"
+                "    static int state = 0;\n"
+                "    if (state == 0) {\n"
+                "        state = -1;\n"
+                "        if (R_SUCCEEDED(plInitialize(PlServiceType_User)) &&\n"
+                "            R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_Standard)))\n"
+                "            state = 1;\n"
+                "    }\n"
+                "    if (state != 1) return false;\n"
+                "    *data = font.address;\n"
+                "    *size = font.size;\n"
+                "    return true;\n"
+                "}\n",
+            ),
+        ],
+    )
+    patch_file(
+        "src/display/font.cpp",
+        "// [switch2-ui-font]",
+        [
+            (
+                "static SDL_RWops *openBundledFont()\n",
+                "#ifdef __SWITCH__\n"
+                "// [switch2-ui-font] family \"SW2RPGMGL UI\": the Switch system font (switch/switch_pickerui.cpp)\n"
+                "bool sw2_ui_font_data(const void **data, size_t *size);\n"
+                "#endif\n"
+                "\n"
+                "static SDL_RWops *openBundledFont()\n",
+            ),
+            (
+                "\tconst FontSet &req = p->sets[family];\n"
+                "\n"
+                "\tif (req->empty())\n",
+                "\tconst FontSet &req = p->sets[family];\n"
+                "#ifdef __SWITCH__\n"
+                "\tconst void *sw2UiData = nullptr;\n"
+                "\tsize_t sw2UiSize = 0;\n"
+                "\tconst bool sw2Ui = family == \"sw2rpgmgl ui\" && sw2_ui_font_data(&sw2UiData, &sw2UiSize);\n"
+                "#else\n"
+                "\tconst bool sw2Ui = false;\n"
+                "#endif\n"
+                "\n"
+                "\tif (req->empty() && !sw2Ui)\n",
+            ),
+            (
+                "\tSDL_RWops *ops;\n"
+                "\n"
+                "\tif (family.empty())\n"
+                "\t{\n"
+                "\t\t/* Built-in font */\n",
+                "\tSDL_RWops *ops;\n"
+                "\n"
+                "#ifdef __SWITCH__\n"
+                "\tif (sw2Ui)\n"
+                "\t{\n"
+                "\t\tops = SDL_RWFromConstMem(sw2UiData, (int)sw2UiSize);\n"
+                "\t}\n"
+                "\telse\n"
+                "#endif\n"
+                "\tif (family.empty())\n"
+                "\t{\n"
+                "\t\t/* Built-in font */\n",
+            ),
+        ],
+    )
+
+    # 2. A second screen layer for the Performance HUD: drawn at its own size in the top-left corner.
+    patch_file(
+        "src/display/graphics.cpp",
+        "// [switch2-screen-hud]",
+        [
+            (
+                "static void sw2DrawScreenOverlay(const Vec2i &winSize) {\n"
+                "    sw2WindowSize = winSize;\n"
+                "    Bitmap *b = sw2ScreenOverlay;\n"
+                "    if (!b || b->isDisposed()) return;\n"
+                "    TEXFBO &t = b->getGLTypes();\n",
+                "// [switch2-screen-hud] the Performance HUD, drawn at its own size in the top-left corner\n"
+                "Bitmap *sw2ScreenHud = nullptr;\n"
+                "\n"
+                "static void sw2DrawBitmapOnScreen(Bitmap *b, const Vec2i &winSize, bool fullScreen);\n"
+                "\n"
+                "static void sw2DrawScreenOverlay(const Vec2i &winSize) {\n"
+                "    sw2WindowSize = winSize;\n"
+                "    if (sw2ScreenHud && !sw2ScreenHud->isDisposed()) sw2DrawBitmapOnScreen(sw2ScreenHud, winSize, false);\n"
+                "    if (sw2ScreenOverlay && !sw2ScreenOverlay->isDisposed()) sw2DrawBitmapOnScreen(sw2ScreenOverlay, winSize, true);\n"
+                "}\n"
+                "\n"
+                "static void sw2DrawBitmapOnScreen(Bitmap *b, const Vec2i &winSize, bool fullScreen) {\n"
+                "    TEXFBO &t = b->getGLTypes();\n"
+                "    const IntRect dst = fullScreen ? IntRect(0, winSize.y, winSize.x, -winSize.y)\n"
+                "                                   : IntRect(0, winSize.y, t.width, -t.height);\n",
+            ),
+            (
+                "    quad.setTexPosRect(IntRect(0, 0, t.width, t.height), IntRect(0, winSize.y, winSize.x, -winSize.y));\n",
+                "    quad.setTexPosRect(IntRect(0, 0, t.width, t.height), dst);\n",
+            ),
+        ],
+    )
+    patch_file(
+        "binding/graphics-binding.cpp",
+        "// [switch2-screen-hud-ruby]",
+        [
+            (
+                "RB_METHOD(graphicsSw2ScreenSize) {\n",
+                "// [switch2-screen-hud-ruby] Graphics.sw2_hud = bitmap / nil\n"
+                "extern Bitmap *sw2ScreenHud;\n"
+                "static VALUE sw2HudObj = Qnil;\n"
+                "\n"
+                "RB_METHOD(graphicsSw2SetHud) {\n"
+                "    RB_UNUSED_PARAM;\n"
+                "    VALUE obj = Qnil;\n"
+                "    rb_get_args(argc, argv, \"o\", &obj RB_ARG_END);\n"
+                "    if (NIL_P(obj)) {\n"
+                "        sw2ScreenHud = nullptr;\n"
+                "        sw2HudObj = Qnil;\n"
+                "        return Qnil;\n"
+                "    }\n"
+                "    sw2ScreenHud = getPrivateDataCheck<Bitmap>(obj, BitmapType);\n"
+                "    sw2HudObj = obj;\n"
+                "    return obj;\n"
+                "}\n"
+                "\n"
+                "RB_METHOD(graphicsSw2ScreenSize) {\n",
+            ),
+            (
+                "    rb_gc_register_address(&sw2OverlayObj);\n",
+                "    rb_gc_register_address(&sw2OverlayObj);\n"
+                "    rb_gc_register_address(&sw2HudObj);\n"
+                '    _rb_define_module_function(module, "sw2_hud=", graphicsSw2SetHud);\n',
+            ),
+        ],
+    )
+
+    # 3. Ruby: the HUD as in the MV / MZ engines (Off / Basic / Pro), the system font, "-" in the title
+    old_hud_start = "\tdef self.update_fps_hud\n"
+    old_hud_end = '"SW2RPGMGL (#{ENGINE_LABEL}) | #{@hud_fps} FPS")\n\tend\n'
+    new_hud = _tabs("""    # [switch2-hud-v2] Performance HUD like the MV / MZ one: Off / Basic / Pro, at screen resolution
+    UI_FONT = "SW2RPGMGL UI"
+    HUD_MODES = [:off, :basic, :pro]
+    @hud_mode = :off
+    @hud_hist = Array.new(48, 0.0)
+    @hud_head = 0
+    @hud_prev_t = nil
+    @hud_next_draw = 0.0
+
+    def self.hud_label
+        @hud_mode.to_s.upcase
+    end
+
+    def self.cycle_hud
+        @hud_mode = HUD_MODES[(HUD_MODES.index(@hud_mode) + 1) % HUD_MODES.length]
+        @show_hud = @hud_mode != :off
+        @hud_next_draw = 0.0
+        @show_hud ? redraw_hud : dispose_hud
+    end
+
+    def self.update_fps_hud
+        now = Time.now.to_f
+        if @hud_prev_t
+            @hud_hist[@hud_head] = (now - @hud_prev_t) * 1000.0
+            @hud_head = (@hud_head + 1) % @hud_hist.length
+        end
+        @hud_prev_t = now
+        @hud_frames += 1
+        dt = now - @hud_last_t
+        if dt >= 0.5
+            @hud_fps = @hud_frames / dt
+            @hud_frames = 0
+            @hud_last_t = now
+        end
+        if @hud_mode == :off
+            dispose_hud if @hud_bmp
+            return
+        end
+        return if now < @hud_next_draw
+        @hud_next_draw = now + (@hud_mode == :pro ? 0.25 : 0.5)
+        redraw_hud
+    end
+
+    def self.dispose_hud
+        Graphics.sw2_hud = nil if Graphics.respond_to?(:sw2_hud=) && @hud_bmp && !@hud_vp
+        @hud_bmp.dispose if @hud_bmp && !@hud_bmp.disposed?
+        @hud_sprite.dispose if @hud_sprite && !@hud_sprite.disposed?
+        @hud_vp.dispose if @hud_vp && !@hud_vp.disposed?
+        @hud_bmp = nil
+        @hud_sprite = nil
+        @hud_vp = nil
+    end
+
+    def self.hud_scene_name
+        sc = defined?(SceneManager) && SceneManager.respond_to?(:scene) ? SceneManager.scene : $scene
+        sc ? sc.class.name : "none"
+    rescue
+        "none"
+    end
+
+    def self.hud_color(hex, a = 255)
+        Color.new((hex >> 16) & 255, (hex >> 8) & 255, hex & 255, a)
+    end
+
+    def self.hud_fps_color(fps)
+        hud_color(fps >= 55 ? 0x5ef29d : (fps >= 40 ? 0xffd166 : 0xff6b6b))
+    end
+
+    def self.redraw_hud
+        if Graphics.respond_to?(:sw2_hud=)
+            sw, sh = Graphics.sw2_screen_size
+            @ui_s = sh / 720.0
+            w = ui_px(432)
+            h = ui_px(150)
+            if @hud_vp || !@hud_bmp || @hud_bmp.disposed? || @hud_bmp.width != w
+                dispose_hud
+                @hud_bmp = Bitmap.new(w, h)
+                Graphics.sw2_hud = @hud_bmp
+            end
+        else
+            @ui_s = Graphics.height / 720.0
+            if !@hud_vp || @hud_vp.disposed?
+                @hud_vp = Viewport.new(0, 0, Graphics.width, Graphics.height)
+                @hud_vp.z = 999_999
+                @hud_sprite = Sprite.new(@hud_vp)
+                @hud_bmp = Bitmap.new(ui_px(432), ui_px(150))
+                @hud_sprite.bitmap = @hud_bmp
+            end
+            sw = Graphics.width
+            sh = Graphics.height
+        end
+        b = @hud_bmp
+        b.clear
+        b.font.name = UI_FONT
+        b.font.bold = false
+        b.font.italic = false
+        if @hud_mode == :pro
+            draw_hud_pro(b, sw, sh)
+        else
+            draw_hud_basic(b)
+        end
+    ensure
+        @ui_s = nil
+    end
+
+    def self.hud_box(b, x, y, w, h, fill, edge, edge_w)
+        b.fill_rect(ui_px(x), ui_px(y), ui_px(w), ui_px(h), fill)
+        e = [ui_px(edge_w), 1].max
+        b.fill_rect(ui_px(x), ui_px(y), ui_px(w), e, edge)
+        b.fill_rect(ui_px(x), ui_px(y + h) - e, ui_px(w), e, edge)
+        b.fill_rect(ui_px(x), ui_px(y), e, ui_px(h), edge)
+        b.fill_rect(ui_px(x + w) - e, ui_px(y), e, ui_px(h), edge)
+    end
+
+    def self.hud_text(b, x, mid_y, w, size, color, text)
+        b.font.size = ui_font(size)
+        b.font.color = color
+        b.draw_text(ui_px(x), ui_px(mid_y - size * 0.8), ui_px(w), ui_px(size * 1.6), text)
+    end
+
+    def self.draw_hud_basic(b)
+        label = "SW2RPGMGL (#{ENGINE_LABEL}) | #{@hud_fps.round} FPS"
+        w = [360, label.length * 10 + 28].max
+        hud_box(b, 10, 10, w, 28, hud_color(0x0a0e18, 184), hud_color(0xb06cff, 140), 1)
+        hud_text(b, 18, 24, w - 16, 16, hud_color(0xf0f4ff), label)
+    end
+
+    def self.draw_hud_pro(b, sw, sh)
+        accent = hud_color(0xb06cff)
+        bw = 412
+        bh = 10 + 26 + 17 + 32 + 8
+        hud_box(b, 10, 10, bw, bh, hud_color(0x0a0e18, 209), accent, 1.5)
+        b.fill_rect(ui_px(10), ui_px(10), ui_px(4), ui_px(bh), accent)
+        hud_text(b, 22, 28, 120, 18, hud_fps_color(@hud_fps), format("%.1f FPS", @hud_fps))
+        ms = @hud_fps > 0 ? 1000.0 / @hud_fps : 16.7
+        hud_text(b, 22 + 86, 28, 300, 13, hud_color(0xe6eeff), format("(%.1fms)  \u2022  %s OpenGL", ms, ENGINE_LABEL))
+        b.fill_rect(ui_px(22), ui_px(40), ui_px(bw - 24), [ui_px(1), 1].max, hud_color(0xffffff, 31))
+        vw = (Graphics.width * sh / Graphics.height.to_f).round
+        hud_text(b, 22, 50, bw - 24, 12, hud_color(0xb7c6e6),
+                 "#{hud_scene_name}  \u2022  #{Graphics.width}x#{Graphics.height} \u2192 #{vw}x#{sh}")
+        gx = 22
+        gy = 63
+        gw = bw - 24
+        gh = 32
+        b.fill_rect(ui_px(gx), ui_px(gy), ui_px(gw), ui_px(gh), hud_color(0xffffff, 15))
+        max_ms = 40.0
+        b.fill_rect(ui_px(gx), ui_px(gy + gh - 16.67 / max_ms * gh), ui_px(gw), [ui_px(1), 1].max,
+                    hud_color(0x5ef29d, 89))
+        step = (gw - 2) / 48.0
+        48.times do |i|
+            v = @hud_hist[(@hud_head + i) % 48]
+            next if v <= 0
+            bar_h = [[v / max_ms * (gh - 2), 1].max, gh - 2].min
+            col = v <= 18.5 ? 0x5ef29d : (v <= 28.0 ? 0xffd166 : 0xff6b6b)
+            b.fill_rect(ui_px(gx + 1 + i * step), ui_px(gy + gh - 1 - bar_h), [ui_px(step) - 1, 1].max,
+                        [ui_px(bar_h), 1].max, hud_color(col))
+        end
+        hud_text(b, gx + gw - 40, gy + 8, 40, 10, hud_color(0xc8d7f5, 184), "16.7ms")
+    end
+""")
+    patch_between("switch/romfs-root/preload/switch_controls.rb", "# [switch2-hud-v2]",
+                  old_hud_start, old_hud_end, new_hud)
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-ui-font-menu]",
+        [
+            (
+                '"#{t} \u2014 Switch 2 (#{ENGINE_LABEL})"',
+                '"#{t} - Switch 2 (#{ENGINE_LABEL})" # [switch2-ui-font-menu]',
+            ),
+            (
+                "\t\taccent = Color.new(176, 108, 255)\n\t\tbmp.clear\n",
+                "\t\taccent = Color.new(176, 108, 255)\n\t\tbmp.clear\n\t\tbmp.font.name = UI_FONT\n",
+            ),
+            (
+                "\t\t@hold_bmp.clear\n",
+                "\t\t@hold_bmp.clear\n\t\t@hold_bmp.font.name = UI_FONT\n",
+            ),
+            (
+                "\t\t\titems << [:hud, \"Performance HUD: #{@show_hud ? 'ON' : 'OFF'}\"]\n",
+                "\t\t\titems << [:hud, \"Performance HUD: #{SwitchControls.hud_label}\"]\n",
+            ),
+            (
+                "\t\t\t\telsif chosen == :hud\n"
+                "\t\t\t\t\t@show_hud = !@show_hud\n"
+                "\t\t\t\t\t@show_hud ? redraw_hud : dispose_hud\n",
+                "\t\t\t\telsif chosen == :hud\n"
+                "\t\t\t\t\tcycle_hud\n",
+            ),
+        ],
+    )
+
+
+def patch_hud_basic_fps_only() -> None:
+    # The Basic HUD shows only the FPS (as in the other engines)
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-hud-basic-fps]",
+        [
+            (
+                "\t\tlabel = \"SW2RPGMGL (#{ENGINE_LABEL}) | #{@hud_fps.round} FPS\"\n"
+                "\t\tw = [360, label.length * 10 + 28].max\n",
+                "\t\tlabel = \"#{@hud_fps.round} FPS\" # [switch2-hud-basic-fps]\n"
+                "\t\tw = label.length * 10 + 28\n",
+            ),
+        ],
+    )
+
+
 def patch_zl_yields_to_xinput_games() -> None:
     # Games with their own XInput gamepad layer (LonaRPG's WolfPad, Rachnera Mixed Input) read ZL as their
     # Left Trigger (LonaRPG: "LT + direction" looks around). ZL is also the engine's soft-reset button, so
@@ -3603,6 +4960,20 @@ def patch_zl_yields_to_xinput_games() -> None:
             ),
         ],
     )
+    # Hold time 0.5 s, hint after 0.2 s (as in the other engines)
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-minus-hold-0.5]",
+        [
+            ("\tMENU_HOLD_SECONDS = 0.7\n", "\t# [switch2-minus-hold-0.5]\n\tMENU_HOLD_SECONDS = 0.5\n"),
+            (
+                "\t\t\tif held >= 0.35\n"
+                "\t\t\t\tdraw_hold_hint((held - 0.35) / (MENU_HOLD_SECONDS - 0.35))\n",
+                "\t\t\tif held >= 0.2\n"
+                "\t\t\t\tdraw_hold_hint((held - 0.2) / (MENU_HOLD_SECONDS - 0.2))\n",
+            ),
+        ],
+    )
     # X and Y came out swapped in LonaRPG's key mapping: report the Switch X button as XInput X and the
     # Switch Y button as XInput Y (matching the labels the player sees).
     patch_file(
@@ -3657,5 +5028,13 @@ if __name__ == "__main__":
     patch_loading_screen_progress()
     patch_switch_controls_keyboard()
     patch_zl_yields_to_xinput_games()
+    patch_saved_bindings_switch_pad()
+    patch_button_map()
+    patch_quickmenu_scale_controls()
+    patch_quickmenu_screen_overlay()
+    patch_quickmenu_look()
+    patch_quickmenu_order()
+    patch_ui_font_and_hud()
+    patch_hud_basic_fps_only()
     write_switch2_cross_files()
     print("[done] mkxp-z Switch 2 patches applied cleanly")

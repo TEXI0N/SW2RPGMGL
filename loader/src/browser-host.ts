@@ -280,6 +280,9 @@ export function createBrowserHost(
   let webglCtx: any = null;
   let webglDrawFbo: any = null;
   let webglRawViewport = false;
+  // While set, the screen viewport covers the whole screen instead of the game's letterboxed area: the Quick Menu
+  // is drawn into a screen-sized canvas and shown pixel for pixel, so its text stays sharp in low-res games.
+  let webglFullScreenOverlay = false;
   let displayMode: DisplayMode = options?.displayMode ?? 'fit';
   let filterMode: FilterMode = options?.filterMode ?? 'auto';
   let gameCanvas: CanvasNode | undefined;
@@ -788,7 +791,9 @@ export function createBrowserHost(
       ];
 
       const mapScreenRect = (x: number, y: number, w: number, h: number): [number, number, number, number] => {
-        const vp = refreshViewport();
+        const gameVp = refreshViewport();
+        const [fullW, fullH] = getGlScreenSize();
+        const vp = webglFullScreenOverlay ? { ...gameVp, x: 0, y: 0, w: fullW, h: fullH } : gameVp;
         const gw = Math.max(1, vp.gw);
         const gh = Math.max(1, vp.gh);
         const sx = vp.w / gw;
@@ -835,6 +840,19 @@ export function createBrowserHost(
 
       gl.__drSetRawViewport = (raw: boolean) => {
         webglRawViewport = raw;
+      };
+      /** Draws `draw()` with the game's coordinate space stretched over the whole screen. */
+      gl.__drWithFullScreenViewport = (draw: () => void) => {
+        webglFullScreenOverlay = true;
+        try {
+          syncViewportForCurrentFbo();
+          if (scissorEnabled) syncScissorForCurrentFbo();
+          draw();
+        } finally {
+          webglFullScreenOverlay = false;
+          syncViewportForCurrentFbo();
+          if (scissorEnabled) syncScissorForCurrentFbo();
+        }
       };
       gl.__drSyncViewport = () => {
         syncViewportForCurrentFbo();

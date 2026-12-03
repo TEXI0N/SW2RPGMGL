@@ -24,6 +24,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <map>
 #include <dirent.h>
 #include <fstream>
 #include <memory>
@@ -35,7 +37,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.5"
+#define SW2RPGMGL_VERSION "0.3.6"
 #endif
 
 namespace {
@@ -167,6 +169,283 @@ bool isValidUtf8(const std::string& s) {
             if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
         }
         i += extra + 1;
+    }
+    return true;
+}
+
+// ---- Per-game settings file: <game>/sw2rpgmgl.json (older versions: mv-loader.json, still read) ----
+constexpr const char* kGameCfgName = "sw2rpgmgl.json";
+constexpr const char* kOldGameCfgName = "mv-loader.json";
+
+std::string readGameConfigText(const std::string& gameDir) {
+    std::string t = readTextFile(gameDir + "/" + kGameCfgName, 256 * 1024);
+    if (!t.empty() || isRegularFile(gameDir + "/" + kGameCfgName)) return t;
+    return readTextFile(gameDir + "/" + kOldGameCfgName, 256 * 1024);
+}
+
+// Small JSON value: enough to edit the settings file while keeping everything else in it as it was.
+struct JVal {
+    enum Type { Null, Bool, Num, Str, Arr, Obj } type = Null;
+    bool b = false;
+    std::string s;  // string, or the text of a number
+    std::vector<JVal> arr;
+    std::vector<std::pair<std::string, JVal>> obj;
+};
+
+struct JParser {
+    const std::string& t;
+    size_t i = 0;
+    void ws() {
+        while (i < t.size() && (t[i] == ' ' || t[i] == '\t' || t[i] == '\n' || t[i] == '\r')) i++;
+    }
+    bool lit(const char* w) {
+        size_t n = strlen(w);
+        if (t.compare(i, n, w) == 0) { i += n; return true; }
+        return false;
+    }
+    bool hex4(unsigned& cp) {
+        if (i + 4 > t.size()) return false;
+        cp = 0;
+        for (int k = 0; k < 4; k++) {
+            char c = t[i++];
+            cp <<= 4;
+            if (c >= '0' && c <= '9') cp |= static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') cp |= static_cast<unsigned>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') cp |= static_cast<unsigned>(c - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+    static void putUtf8(std::string& o, unsigned cp) {
+        if (cp < 0x80) o.push_back(static_cast<char>(cp));
+        else if (cp < 0x800) { o.push_back(static_cast<char>(0xC0 | (cp >> 6))); o.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+        else if (cp < 0x10000) {
+            o.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            o.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            o.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            o.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            o.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            o.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            o.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    bool str(std::string& o) {
+        if (i >= t.size() || t[i] != '"') return false;
+        i++;
+        while (i < t.size()) {
+            char c = t[i++];
+            if (c == '"') return true;
+            if (c != '\\') { o.push_back(c); continue; }
+            if (i >= t.size()) return false;
+            char e = t[i++];
+            switch (e) {
+                case '"': case '\\': case '/': o.push_back(e); break;
+                case 'b': o.push_back('\b'); break;
+                case 'f': o.push_back('\f'); break;
+                case 'n': o.push_back('\n'); break;
+                case 'r': o.push_back('\r'); break;
+                case 't': o.push_back('\t'); break;
+                case 'u': {
+                    unsigned cp = 0;
+                    if (!hex4(cp)) return false;
+                    if (cp >= 0xD800 && cp < 0xDC00 && t.compare(i, 2, "\\u") == 0) {
+                        i += 2;
+                        unsigned lo = 0;
+                        if (!hex4(lo)) return false;
+                        if (lo >= 0xDC00 && lo < 0xE000) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    }
+                    putUtf8(o, cp);
+                    break;
+                }
+                default: return false;
+            }
+        }
+        return false;
+    }
+    bool val(JVal& v, int depth = 0) {
+        if (depth > 32) return false;
+        ws();
+        if (i >= t.size()) return false;
+        const char c = t[i];
+        if (c == '{') {
+            v.type = JVal::Obj;
+            i++;
+            ws();
+            if (i < t.size() && t[i] == '}') { i++; return true; }
+            for (;;) {
+                ws();
+                std::string k;
+                if (!str(k)) return false;
+                ws();
+                if (i >= t.size() || t[i] != ':') return false;
+                i++;
+                JVal x;
+                if (!val(x, depth + 1)) return false;
+                v.obj.emplace_back(std::move(k), std::move(x));
+                ws();
+                if (i < t.size() && t[i] == ',') { i++; continue; }
+                if (i < t.size() && t[i] == '}') { i++; return true; }
+                return false;
+            }
+        }
+        if (c == '[') {
+            v.type = JVal::Arr;
+            i++;
+            ws();
+            if (i < t.size() && t[i] == ']') { i++; return true; }
+            for (;;) {
+                JVal x;
+                if (!val(x, depth + 1)) return false;
+                v.arr.push_back(std::move(x));
+                ws();
+                if (i < t.size() && t[i] == ',') { i++; continue; }
+                if (i < t.size() && t[i] == ']') { i++; return true; }
+                return false;
+            }
+        }
+        if (c == '"') { v.type = JVal::Str; return str(v.s); }
+        if (lit("true")) { v.type = JVal::Bool; v.b = true; return true; }
+        if (lit("false")) { v.type = JVal::Bool; v.b = false; return true; }
+        if (lit("null")) { v.type = JVal::Null; return true; }
+        const size_t st = i;
+        while (i < t.size() && (std::isdigit(static_cast<unsigned char>(t[i])) || t[i] == '+' || t[i] == '-' ||
+                                t[i] == '.' || t[i] == 'e' || t[i] == 'E')) {
+            i++;
+        }
+        if (i == st) return false;
+        v.type = JVal::Num;
+        v.s = t.substr(st, i - st);
+        return true;
+    }
+};
+
+bool parseJson(const std::string& text, JVal& out) {
+    JParser p{text};
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) p.i = 3;
+    p.ws();
+    if (p.i >= text.size()) { out = JVal{}; out.type = JVal::Obj; return true; }  // empty file
+    if (!p.val(out)) return false;
+    p.ws();
+    return p.i == text.size();
+}
+
+void jsonEscape(std::string& o, const std::string& s) {
+    o += '"';
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') { o += '\\'; o += static_cast<char>(c); }
+        else if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else if (c == '\t') o += "\\t";
+        else if (c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
+        else o += static_cast<char>(c);
+    }
+    o += '"';
+}
+
+void jsonWrite(std::string& o, const JVal& v, int ind) {
+    switch (v.type) {
+        case JVal::Null: o += "null"; break;
+        case JVal::Bool: o += v.b ? "true" : "false"; break;
+        case JVal::Num: o += v.s; break;
+        case JVal::Str: jsonEscape(o, v.s); break;
+        case JVal::Arr: {
+            if (v.arr.empty()) { o += "[]"; break; }
+            bool flat = true;
+            for (const auto& x : v.arr) flat = flat && x.type != JVal::Arr && x.type != JVal::Obj;
+            if (flat) {
+                o += '[';
+                for (size_t k = 0; k < v.arr.size(); k++) { if (k) o += ", "; jsonWrite(o, v.arr[k], ind); }
+                o += ']';
+                break;
+            }
+            o += "[\n";
+            for (size_t k = 0; k < v.arr.size(); k++) {
+                o.append(static_cast<size_t>(ind + 2), ' ');
+                jsonWrite(o, v.arr[k], ind + 2);
+                if (k + 1 < v.arr.size()) o += ',';
+                o += '\n';
+            }
+            o.append(static_cast<size_t>(ind), ' ');
+            o += ']';
+            break;
+        }
+        case JVal::Obj: {
+            if (v.obj.empty()) { o += "{}"; break; }
+            o += "{\n";
+            for (size_t k = 0; k < v.obj.size(); k++) {
+                o.append(static_cast<size_t>(ind + 2), ' ');
+                jsonEscape(o, v.obj[k].first);
+                o += ": ";
+                jsonWrite(o, v.obj[k].second, ind + 2);
+                if (k + 1 < v.obj.size()) o += ',';
+                o += '\n';
+            }
+            o.append(static_cast<size_t>(ind), ' ');
+            o += '}';
+            break;
+        }
+    }
+}
+
+const JVal* jsonGet(const JVal& o, const std::string& key) {
+    for (const auto& [k, v] : o.obj) if (k == key) return &v;
+    return nullptr;
+}
+void jsonSet(JVal& o, const std::string& key, JVal v) {
+    for (auto& [k, x] : o.obj) if (k == key) { x = std::move(v); return; }
+    o.obj.emplace_back(key, std::move(v));
+}
+void jsonRemove(JVal& o, const std::string& key) {
+    for (size_t k = 0; k < o.obj.size(); k++) {
+        if (o.obj[k].first == key) { o.obj.erase(o.obj.begin() + static_cast<long>(k)); return; }
+    }
+}
+
+struct GameCfgFile {
+    JVal root;
+    bool ok = true;       // false: the file is there but is not valid JSON (it is then never written)
+    bool fromOld = false; // read from mv-loader.json: replaced by sw2rpgmgl.json on the first change
+};
+
+GameCfgFile loadGameCfg(const std::string& gameDir) {
+    GameCfgFile c;
+    c.root.type = JVal::Obj;
+    std::string path = gameDir + "/" + kGameCfgName;
+    if (!isRegularFile(path)) {
+        path = gameDir + "/" + kOldGameCfgName;
+        if (!isRegularFile(path)) return c;
+        c.fromOld = true;
+    }
+    JVal v;
+    if (parseJson(readTextFile(path, 256 * 1024), v) && v.type == JVal::Obj) c.root = std::move(v);
+    else c.ok = false;
+    return c;
+}
+
+bool saveGameCfg(const std::string& gameDir, GameCfgFile& c) {
+    if (!c.ok) return false;
+    const std::string path = gameDir + "/" + kGameCfgName;
+    if (c.root.obj.empty()) {  // all at default: no file
+        remove(path.c_str());
+        remove((gameDir + "/" + kOldGameCfgName).c_str());
+        c.fromOld = false;
+        return true;
+    }
+    std::string out;
+    jsonWrite(out, c.root, 0);
+    out += '\n';
+    const std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
+    ok = (fclose(f) == 0) && ok;
+    if (!ok) { remove(tmp.c_str()); return false; }
+    remove(path.c_str());
+    if (rename(tmp.c_str(), path.c_str()) != 0) return false;
+    if (c.fromOld) {
+        remove((gameDir + "/" + kOldGameCfgName).c_str());
+        c.fromOld = false;
     }
     return true;
 }
@@ -857,6 +1136,10 @@ struct GameEntry {
     int pluginCount = 0;
     int saveCount = 0;
     bool encrypted = false;
+    long long firstSeen = 0;   // when the launcher first found it (or its folder date)
+    long long lastPlayed = 0;  // 0 = never started from the launcher
+    bool hidden = false;       // hidden from the list (shown with ZL)
+    std::string baseTitle;     // the name without the one set in sw2rpgmgl.json
 
     // Lazily decoded icon cache
     bool iconAttempted = false;
@@ -1047,7 +1330,7 @@ GameEntry inspectMvGame(const std::string& id, const std::string& folderName,
     g.wwwRoot = wwwRoot;
     g.saveDir = gameDir + "/save";
 
-    std::string cfgText = readTextFile(gameDir + "/mv-loader.json", 32 * 1024);
+    std::string cfgText = readGameConfigText(gameDir);
     std::string cfgTitle = cfgText.empty() ? "" : extractJsonStringField(cfgText, "title");
 
     std::string sysText = readTextFile(wwwRoot + "/data/System.json", 128 * 1024);
@@ -1059,10 +1342,10 @@ GameEntry inspectMvGame(const std::string& id, const std::string& folderName,
     std::string htmlText = readTextFile(wwwRoot + "/index.html", 16 * 1024);
     std::string htmlTitle = htmlText.empty() ? "" : parseHtmlTitle(htmlText);
 
-    if (!cfgTitle.empty()) g.title = cfgTitle;
-    else if (!sysTitle.empty() && isValidUtf8(sysTitle)) g.title = sysTitle;
-    else if (!htmlTitle.empty() && isValidUtf8(htmlTitle)) g.title = htmlTitle;
-    else g.title = folderName;
+    if (!sysTitle.empty() && isValidUtf8(sysTitle)) g.baseTitle = sysTitle;
+    else if (!htmlTitle.empty() && isValidUtf8(htmlTitle)) g.baseTitle = htmlTitle;
+    else g.baseTitle = folderName;
+    g.title = !cfgTitle.empty() ? cfgTitle : g.baseTitle;
 
     std::string pluginsText = readTextFile(wwwRoot + "/js/plugins.js", 512 * 1024);
     g.pluginCount = countEnabledPlugins(pluginsText);
@@ -1194,11 +1477,10 @@ bool tryInspectFolder(const std::string& id, const std::string& folderName,
         } else {
             g.engine = GameEngine::XP;
         }
-        std::string cfgText = readTextFile(gameDir + "/mv-loader.json", 32 * 1024);
+        std::string cfgText = readGameConfigText(gameDir);
         std::string cfgTitle = cfgText.empty() ? "" : extractJsonStringField(cfgText, "title");
-        if (!cfgTitle.empty()) g.title = cfgTitle;
-        else if (!iniInfo.title.empty()) g.title = iniInfo.title;
-        else g.title = folderName;
+        g.baseTitle = !iniInfo.title.empty() ? iniInfo.title : folderName;
+        g.title = !cfgTitle.empty() ? cfgTitle : g.baseTitle;
 
         g.encrypted = hasRgss3a || hasRgss2a || hasRgssad;
         g.saveCount = countRgssSaves(gameDir);
@@ -1239,9 +1521,10 @@ bool tryInspectFolder(const std::string& id, const std::string& folderName,
         g.wwwRoot = gameDir;
         g.saveDir = gameDir + "/Save";
 
-        std::string cfgText = readTextFile(gameDir + "/mv-loader.json", 32 * 1024);
+        std::string cfgText = readGameConfigText(gameDir);
         std::string cfgTitle = cfgText.empty() ? "" : extractJsonStringField(cfgText, "title");
-        g.title = !cfgTitle.empty() ? cfgTitle : folderName;
+        g.baseTitle = folderName;
+        g.title = !cfgTitle.empty() ? cfgTitle : g.baseTitle;
         g.encrypted = hasWolfArchive;
         g.saveCount = countWolfSaves(gameDir);
         g.iconPath = findRgssIconPath(gameDir);
@@ -1352,22 +1635,164 @@ std::string findWolfEngineNro(const std::string& launcherDir) {
     return {};
 }
 
-std::string loadLastSelectedGameId(const std::string& launcherDir) {
-    std::string text = readTextFile(launcherDir + "/loader-state.json", 4096);
-    if (text.empty()) return {};
-    return extractJsonStringField(text, "lastGameId");
+enum class SortMode { Name, LastPlayed, Added, Engine };
+constexpr int kSortModeCount = 4;
+
+const char* sortModeKey(SortMode m) {
+    switch (m) {
+        case SortMode::LastPlayed: return "lastPlayed";
+        case SortMode::Added: return "added";
+        case SortMode::Engine: return "engine";
+        default: return "name";
+    }
 }
 
-void saveLastSelectedGameId(const std::string& launcherDir, const std::string& id) {
-    FILE* f = fopen((launcherDir + "/loader-state.json").c_str(), "wb");
-    if (!f) return;
-    fprintf(f, "{\n  \"lastGameId\": \"");
-    for (char c : id) {
+const char* sortModeLabel(SortMode m) {
+    switch (m) {
+        case SortMode::LastPlayed: return "Last Played";
+        case SortMode::Added: return "Recently Added";
+        case SortMode::Engine: return "Engine";
+        default: return "Name (A-Z)";
+    }
+}
+
+struct LauncherState {
+    std::string lastGameId;
+    SortMode sort = SortMode::Name;
+};
+
+LauncherState loadLauncherState(const std::string& launcherDir) {
+    LauncherState st;
+    std::string text = readTextFile(launcherDir + "/loader-state.json", 4096);
+    if (text.empty()) return st;
+    st.lastGameId = extractJsonStringField(text, "lastGameId");
+    const std::string sm = extractJsonStringField(text, "sortMode");
+    for (int i = 0; i < kSortModeCount; i++) {
+        if (sm == sortModeKey(static_cast<SortMode>(i))) st.sort = static_cast<SortMode>(i);
+    }
+    return st;
+}
+
+void writeJsonString(FILE* f, const std::string& v) {
+    fputc('"', f);
+    for (char c : v) {
         if (c == '"' || c == '\\') fputc('\\', f);
         fputc(c, f);
     }
-    fprintf(f, "\"\n}\n");
+    fputc('"', f);
+}
+
+void saveLauncherState(const std::string& launcherDir, const LauncherState& st) {
+    FILE* f = fopen((launcherDir + "/loader-state.json").c_str(), "wb");
+    if (!f) return;
+    fprintf(f, "{\n  \"lastGameId\": ");
+    writeJsonString(f, st.lastGameId);
+    fprintf(f, ",\n  \"sortMode\": \"%s\"\n}\n", sortModeKey(st.sort));
     fclose(f);
+}
+
+// game-history.txt: one line per game, "<id>\t<first seen>\t<last played>\t<hidden>" (Unix time, 0 = never)
+struct GameHistory {
+    long long firstSeen = 0;
+    long long lastPlayed = 0;
+    bool hidden = false;
+};
+
+std::map<std::string, GameHistory> loadGameHistory(const std::string& launcherDir) {
+    std::map<std::string, GameHistory> out;
+    std::string text = readTextFile(launcherDir + "/game-history.txt", 1024 * 1024);
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t t1 = line.find('\t');
+        if (t1 == std::string::npos || t1 == 0) continue;
+        size_t t2 = line.find('\t', t1 + 1);
+        GameHistory h;
+        h.firstSeen = atoll(line.c_str() + t1 + 1);
+        if (t2 != std::string::npos) {
+            h.lastPlayed = atoll(line.c_str() + t2 + 1);
+            size_t t3 = line.find('\t', t2 + 1);
+            if (t3 != std::string::npos) h.hidden = atoi(line.c_str() + t3 + 1) != 0;
+        }
+        out[line.substr(0, t1)] = h;
+    }
+    return out;
+}
+
+void saveGameHistory(const std::string& launcherDir, const std::map<std::string, GameHistory>& hist) {
+    const std::string path = launcherDir + "/game-history.txt";
+    const std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    for (const auto& [id, h] : hist) {
+        fprintf(f, "%s\t%lld\t%lld\t%d\n", id.c_str(), h.firstSeen, h.lastPlayed, h.hidden ? 1 : 0);
+    }
+    if (fclose(f) != 0) { remove(tmp.c_str()); return; }
+    remove(path.c_str());
+    rename(tmp.c_str(), path.c_str());
+}
+
+// Fills firstSeen/lastPlayed; a game seen for the first time gets its folder's date (when it was copied).
+void applyGameHistory(const std::string& launcherDir, std::map<std::string, GameHistory>& hist,
+                      std::vector<GameEntry>& games) {
+    const long long now = static_cast<long long>(time(nullptr));
+    bool changed = false;
+    for (auto& g : games) {
+        auto it = hist.find(g.id);
+        if (it == hist.end()) {
+            GameHistory h;
+            struct stat st {};
+            if (stat(g.gameDir.c_str(), &st) == 0 && st.st_mtime > 946684800 && st.st_mtime <= now) {
+                h.firstSeen = static_cast<long long>(st.st_mtime);
+            } else {
+                h.firstSeen = now;
+            }
+            it = hist.emplace(g.id, h).first;
+            changed = true;
+        }
+        g.firstSeen = it->second.firstSeen;
+        g.lastPlayed = it->second.lastPlayed;
+        g.hidden = it->second.hidden;
+    }
+    if (changed) saveGameHistory(launcherDir, hist);
+}
+
+void sortGames(std::vector<GameEntry>& games, SortMode mode) {
+    auto byName = [](const GameEntry& a, const GameEntry& b) { return toLower(a.title) < toLower(b.title); };
+    std::stable_sort(games.begin(), games.end(), [&](const GameEntry& a, const GameEntry& b) {
+        switch (mode) {
+            case SortMode::LastPlayed:
+                // played games newest first, then the ones never played by name
+                if (a.lastPlayed != b.lastPlayed) return a.lastPlayed > b.lastPlayed;
+                break;
+            case SortMode::Added:
+                if (a.firstSeen != b.firstSeen) return a.firstSeen > b.firstSeen;
+                break;
+            case SortMode::Engine:
+                if (a.engine != b.engine) return static_cast<int>(a.engine) < static_cast<int>(b.engine);
+                break;
+            default:
+                break;
+        }
+        return byName(a, b);
+    });
+}
+
+std::string formatPlayDate(long long t) {
+    if (t <= 0) return "Never";
+    time_t tt = static_cast<time_t>(t);
+    time_t now = time(nullptr);
+    struct tm a {}, b {};
+    localtime_r(&tt, &a);
+    localtime_r(&now, &b);
+    char buf[32];
+    if (a.tm_year == b.tm_year && a.tm_yday == b.tm_yday) {
+        snprintf(buf, sizeof(buf), "Today %02d:%02d", a.tm_hour, a.tm_min);
+    } else {
+        strftime(buf, sizeof(buf), "%Y-%m-%d", &a);
+    }
+    return buf;
 }
 
 struct Rect {
@@ -1376,6 +1801,137 @@ struct Rect {
         return w > 0 && h > 0 && px >= x && py >= y && px <= x + w && py <= y + h;
     }
 };
+
+struct SettingChoice {
+    const char* json;  // value in the file (nullptr: not set = default)
+    const char* label;
+    bool isBool;
+};
+struct SettingDef {
+    enum Kind { Text, Choice, ResetAll, Controls, Button } kind = Choice;
+    std::string label;
+    std::string key;
+    std::vector<SettingChoice> choices;
+};
+
+// ---- Button map: "buttons": {"A": "B", "ZL": "None"} = each listed button does what the named one does ----
+const char* const kBtnNames[] = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "Plus", "LStick", "RStick"};
+const char* const kBtnLabels[] = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "L3 (left stick press)",
+                                  "R3 (right stick press)"};
+constexpr int kBtnCount = sizeof(kBtnNames) / sizeof(kBtnNames[0]);
+
+std::string buttonLabel(const std::string& name) {
+    if (name == "None") return "Nothing";
+    for (int i = 0; i < kBtnCount; i++) if (name == kBtnNames[i]) return kBtnLabels[i];
+    return name;
+}
+
+// The button `name` acts as; "" when it is not changed.
+std::string buttonTarget(const JVal& root, const std::string& name) {
+    const JVal* b = jsonGet(root, "buttons");
+    if (!b || b->type != JVal::Obj) return "";
+    const JVal* v = jsonGet(*b, name);
+    if (!v || v->type != JVal::Str || v->s == name) return "";
+    return v->s;
+}
+
+void setButtonTarget(JVal& root, const std::string& name, const std::string& target) {
+    JVal* b = nullptr;
+    for (auto& [k, v] : root.obj) if (k == "buttons") b = &v;
+    if (!b || b->type != JVal::Obj) {
+        if (target.empty() || target == name) return;
+        JVal o;
+        o.type = JVal::Obj;
+        jsonSet(root, "buttons", std::move(o));
+        for (auto& [k, v] : root.obj) if (k == "buttons") b = &v;
+    }
+    if (target.empty() || target == name) {
+        jsonRemove(*b, name);
+    } else {
+        JVal v;
+        v.type = JVal::Str;
+        v.s = target;
+        jsonSet(*b, name, std::move(v));
+    }
+    if (b->obj.empty()) jsonRemove(root, "buttons");
+}
+
+int changedButtonCount(const JVal& root) {
+    int n = 0;
+    for (int i = 0; i < kBtnCount; i++) n += buttonTarget(root, kBtnNames[i]).empty() ? 0 : 1;
+    return n;
+}
+
+std::vector<SettingDef> controlDefs() {
+    std::vector<SettingDef> d;
+    for (int i = 0; i < kBtnCount; i++) d.push_back({SettingDef::Button, kBtnLabels[i], kBtnNames[i], {}});
+    d.push_back({SettingDef::ResetAll, "Reset Controls to Default", "", {}});
+    return d;
+}
+
+std::vector<SettingDef> settingDefsFor(GameEngine e) {
+    std::vector<SettingDef> d;
+    d.push_back({SettingDef::Text, "Name", "title", {}});
+    d.push_back({SettingDef::Controls, "Controls", "", {}});
+    if (e == GameEngine::MV || e == GameEngine::MZ) {
+        d.push_back({SettingDef::Choice, "Output", "output",
+                     {{nullptr, "Default (Quick Menu)", false}, {"1080p", "1080p", false}, {"720p", "720p", false}}});
+        d.push_back({SettingDef::Choice, "Display", "displayMode",
+                     {{nullptr, "Default", false}, {"fit", "Fit", false}, {"pixel", "Pixel-perfect", false},
+                      {"stretch", "Stretch", false}}});
+        d.push_back({SettingDef::Choice, "Filter", "filterMode",
+                     {{nullptr, "Default", false}, {"auto", "Auto", false}, {"nearest", "Nearest", false},
+                      {"bilinear", "Bilinear", false}, {"trilinear", "Trilinear", false}, {"bicubic", "Bicubic", false}}});
+        d.push_back({SettingDef::Choice, "Audio", "audioFormat",
+                     {{nullptr, "Default", false}, {"auto", "Auto", false}, {"ogg", "OGG", false}, {"m4a", "M4A", false}}});
+    }
+    if (e == GameEngine::MV) {
+        d.push_back({SettingDef::Choice, "Fast Menu", "fastMenu",
+                     {{nullptr, "Default (On)", false}, {"true", "On", true}, {"false", "Off", true}}});
+        d.push_back({SettingDef::Choice, "Live2D Rate", "live2dUpdateRate",
+                     {{nullptr, "Default", false}, {"auto", "Auto", false}, {"half", "Half", false}, {"full", "Full", false}}});
+    }
+    d.push_back({SettingDef::ResetAll, "Reset All to Default", "", {}});
+    return d;
+}
+
+// Index of the current value in d.choices; -1 for a value the list does not have.
+int currentChoice(const JVal& root, const SettingDef& d) {
+    const JVal* v = jsonGet(root, d.key);
+    if (!v) return 0;
+    for (size_t k = 1; k < d.choices.size(); k++) {
+        const SettingChoice& c = d.choices[k];
+        if (c.isBool ? (v->type == JVal::Bool && v->b == (strcmp(c.json, "true") == 0))
+                     : (v->type == JVal::Str && v->s == c.json)) {
+            return static_cast<int>(k);
+        }
+    }
+    return -1;
+}
+
+std::string settingValueText(const JVal& root, const SettingDef& d, const std::string& baseTitle) {
+    if (d.kind == SettingDef::ResetAll) return "";
+    if (d.kind == SettingDef::Controls) {
+        const int n = changedButtonCount(root);
+        if (n == 0) return "Default  >";
+        return std::to_string(n) + (n == 1 ? " button changed  >" : " buttons changed  >");
+    }
+    if (d.kind == SettingDef::Button) {
+        const std::string t = buttonTarget(root, d.key);
+        return t.empty() ? d.label + " (default)" : buttonLabel(t);
+    }
+    if (d.kind == SettingDef::Text) {
+        const JVal* v = jsonGet(root, d.key);
+        if (v && v->type == JVal::Str && !v->s.empty()) return v->s;
+        return "Default: " + baseTitle;
+    }
+    const int c = currentChoice(root, d);
+    if (c >= 0) return d.choices[static_cast<size_t>(c)].label;
+    const JVal* v = jsonGet(root, d.key);
+    std::string raw;
+    if (v) jsonWrite(raw, *v, 0);
+    return "Custom: " + raw;
+}
 
 std::string makeInitials(const std::string& title, GameEngine engine) {
     std::string out;
@@ -1442,7 +1998,13 @@ int main(int argc, char* argv[]) {
     }
 
     // Discover games & engines
-    std::vector<GameEntry> games = discoverGames(launcherDir);
+    LauncherState state = loadLauncherState(launcherDir);
+    std::map<std::string, GameHistory> history = loadGameHistory(launcherDir);
+    std::vector<GameEntry> allGames = discoverGames(launcherDir);  // every game found
+    applyGameHistory(launcherDir, history, allGames);
+    sortGames(allGames, state.sort);
+    std::vector<GameEntry> games;  // the list on screen: allGames without hidden ones, unless they are shown
+    bool showHidden = false;
     std::string mvEnginePath = findMvEngineNro(launcherDir);
     std::string mzEnginePath = findMzEngineNro(launcherDir);
     std::string mkxpzEnginePath = findMkxpzEngineNro(launcherDir);
@@ -1454,15 +2016,6 @@ int main(int argc, char* argv[]) {
 
     int selected = 0;
     int scrollTop = 0;
-    const std::string lastId = loadLastSelectedGameId(launcherDir);
-    if (!lastId.empty()) {
-        for (int i = 0; i < static_cast<int>(games.size()); i++) {
-            if (games[i].id == lastId) {
-                selected = i;
-                break;
-            }
-        }
-    }
 
     constexpr int headerH = 92;
     constexpr int footerH = 56;
@@ -1473,9 +2026,42 @@ int main(int argc, char* argv[]) {
     constexpr int rowGap = 10;
     constexpr int visibleRows = (contentH + rowGap) / (rowH + rowGap); // 6
 
-    if (selected >= visibleRows) {
-        scrollTop = std::max(0, selected - visibleRows + 1);
-    }
+    auto hiddenCount = [&]() {
+        int n = 0;
+        for (const auto& g : allGames) n += g.hidden ? 1 : 0;
+        return n;
+    };
+    // Rebuilds the list on screen and selects keepId, or the next game after it when it is not on screen.
+    auto rebuildView = [&](const std::string& keepId) {
+        for (auto& g : games) {  // keep icons already decoded
+            if (!g.iconAttempted) continue;
+            for (auto& a : allGames) {
+                if (a.id == g.id && !a.iconAttempted) {
+                    a.iconAttempted = true;
+                    a.iconSmall = std::move(g.iconSmall);
+                    a.iconLarge = std::move(g.iconLarge);
+                    break;
+                }
+            }
+        }
+        if (!showHidden && !allGames.empty() && hiddenCount() == static_cast<int>(allGames.size())) showHidden = true;  // never an empty list
+        games.clear();
+        selected = 0;
+        bool found = false;
+        for (const auto& a : allGames) {
+            if (!found && a.id == keepId) {
+                found = true;
+                selected = static_cast<int>(games.size());
+            }
+            if (showHidden || !a.hidden) games.push_back(a);
+        }
+        if (selected >= static_cast<int>(games.size())) selected = std::max(0, static_cast<int>(games.size()) - 1);
+        scrollTop = selected >= visibleRows ? std::max(0, selected - visibleRows / 2) : 0;
+    };
+    auto selectedId = [&]() -> std::string {
+        return (!games.empty() && selected >= 0 && selected < static_cast<int>(games.size())) ? games[selected].id : "";
+    };
+    rebuildView(state.lastGameId);
 
     std::string statusBanner;
     double statusBannerUntil = 0.0;
@@ -1491,8 +2077,13 @@ int main(int argc, char* argv[]) {
 
     auto tryLaunchSelected = [&]() {
         if (games.empty() || selected < 0 || selected >= static_cast<int>(games.size())) return;
-        const GameEntry& g = games[selected];
-        saveLastSelectedGameId(launcherDir, g.id);
+        GameEntry& g = games[selected];
+        state.lastGameId = g.id;
+        saveLauncherState(launcherDir, state);
+        g.lastPlayed = static_cast<long long>(time(nullptr));
+        history[g.id].lastPlayed = g.lastPlayed;
+        if (history[g.id].firstSeen == 0) history[g.id].firstSeen = g.firstSeen;
+        saveGameHistory(launcherDir, history);
 
         if (g.engine == GameEngine::MV) {
             mvEnginePath = findMvEngineNro(launcherDir);
@@ -1546,24 +2137,247 @@ int main(int argc, char* argv[]) {
     };
 
     auto rescan = [&]() {
-        std::string prevId = (!games.empty() && selected < static_cast<int>(games.size())) ? games[selected].id : "";
-        games = discoverGames(launcherDir);
+        std::string prevId = selectedId();
+        games.clear();
+        allGames = discoverGames(launcherDir);
+        applyGameHistory(launcherDir, history, allGames);
+        sortGames(allGames, state.sort);
         mvEnginePath = findMvEngineNro(launcherDir);
         mzEnginePath = findMzEngineNro(launcherDir);
         mkxpzEnginePath = findMkxpzEngineNro(launcherDir);
         wolfEnginePath = findWolfEngineNro(launcherDir);
-        selected = 0;
-        scrollTop = 0;
-        if (!prevId.empty()) {
-            for (int i = 0; i < static_cast<int>(games.size()); i++) {
-                if (games[i].id == prevId) { selected = i; break; }
-            }
-        }
-        if (selected >= visibleRows) scrollTop = std::max(0, selected - visibleRows + 1);
+        rebuildView(prevId);
         char buf[96];
         snprintf(buf, sizeof(buf), "Rescanned SD card: %zu game%s found",
-                 games.size(), games.size() == 1 ? "" : "s");
+                 allGames.size(), allGames.size() == 1 ? "" : "s");
         showToast(buf, 2200.0);
+    };
+
+    auto cycleSort = [&]() {
+        std::string prevId = selectedId();
+        state.sort = static_cast<SortMode>((static_cast<int>(state.sort) + 1) % kSortModeCount);
+        sortGames(allGames, state.sort);
+        rebuildView(prevId);
+        scrollTop = std::max(0, selected - visibleRows / 2);
+        saveLauncherState(launcherDir, state);
+        logMsg("[sort] %s", sortModeKey(state.sort));
+        showToast(std::string("Sorted by: ") + sortModeLabel(state.sort), 1600.0);
+    };
+
+    auto toggleHidden = [&]() {
+        const std::string id = selectedId();
+        if (id.empty()) return;
+        bool nowHidden = false;
+        std::string title;
+        for (auto& a : allGames) {
+            if (a.id == id) {
+                a.hidden = !a.hidden;
+                nowHidden = a.hidden;
+                title = a.title;
+                history[id].hidden = a.hidden;
+                if (history[id].firstSeen == 0) history[id].firstSeen = a.firstSeen;
+                break;
+            }
+        }
+        saveGameHistory(launcherDir, history);
+        // a game just hidden leaves the list (the next one gets selected); with hidden games shown it stays, dimmed
+        std::string keep = id;
+        if (nowHidden && !showHidden && selected + 1 < static_cast<int>(games.size())) keep = games[selected + 1].id;
+        else if (nowHidden && !showHidden && selected > 0) keep = games[selected - 1].id;
+        rebuildView(keep);
+        logMsg("[hide] %s '%s'", nowHidden ? "hidden" : "shown", title.c_str());
+        showToast(std::string(nowHidden ? "Hidden: " : "Unhidden: ") + title +
+                      (nowHidden && !showHidden ? "   (ZL shows hidden games)" : ""),
+                  2200.0);
+    };
+    // ---- per-game settings screen ----
+    bool settingsOpen = false;
+    std::string settingsId;
+    GameCfgFile settingsCfg;
+    std::vector<SettingDef> settingsDefs;
+    int settingsSel = 0;
+    int settingsPage = 0;  // 0: game settings, 1: controls
+    std::vector<Rect> settingsRowRects;
+    Rect settingsBoxRect {};
+    Rect settingsCloseRect {};
+    bool settingsPrevTouch = false;
+    int settingsTouchX = 0, settingsTouchY = 0;
+    int settingsHoldDir = 0;
+    double settingsHoldNext = 0.0;
+
+    auto findGame = [&](std::vector<GameEntry>& v, const std::string& id) -> GameEntry* {
+        for (auto& g : v) if (g.id == id) return &g;
+        return nullptr;
+    };
+    auto openSettings = [&]() {
+        const std::string id = selectedId();
+        GameEntry* g = findGame(allGames, id);
+        if (!g) return;
+        GameCfgFile c = loadGameCfg(g->gameDir);
+        if (!c.ok) {
+            showToast(std::string(kGameCfgName) + " has an error. Fix or delete it on a PC.", 4000.0);
+            logMsg("[settings] cannot read the settings file of '%s'", g->title.c_str());
+            return;
+        }
+        settingsCfg = std::move(c);
+        settingsId = id;
+        settingsDefs = settingDefsFor(g->engine);
+        settingsSel = 0;
+        settingsPage = 0;
+        settingsPrevTouch = false;
+        settingsOpen = true;
+    };
+    // Writes the file and shows the new name in the list.
+    auto commitSettings = [&]() {
+        GameEntry* g = findGame(allGames, settingsId);
+        if (!g) return;
+        if (!saveGameCfg(g->gameDir, settingsCfg)) {
+            showToast("Could not save the settings (SD card read-only?)", 3000.0);
+            logMsg("[settings] save failed: %s", g->gameDir.c_str());
+            return;
+        }
+        const JVal* t = jsonGet(settingsCfg.root, "title");
+        const std::string title = (t && t->type == JVal::Str && !t->s.empty()) ? t->s : g->baseTitle;
+        if (title != g->title) {
+            g->title = title;
+            if (GameEntry* v = findGame(games, settingsId)) v->title = title;
+            sortGames(allGames, state.sort);
+            rebuildView(settingsId);
+        }
+        logMsg("[settings] saved %s/%s", g->gameDir.c_str(), kGameCfgName);
+    };
+    auto changeSetting = [&](int dir) {
+        if (settingsSel < 0 || settingsSel >= static_cast<int>(settingsDefs.size())) return;
+        const SettingDef& d = settingsDefs[static_cast<size_t>(settingsSel)];
+        if (d.kind == SettingDef::Button) {
+            // the button's own name, the others, then "None"
+            std::vector<std::string> opts(kBtnNames, kBtnNames + kBtnCount);
+            opts.push_back("None");
+            const std::string cur = buttonTarget(settingsCfg.root, d.key);
+            const std::string curName = cur.empty() ? d.key : cur;
+            int idx = 0;
+            for (size_t k = 0; k < opts.size(); k++) if (opts[k] == curName) idx = static_cast<int>(k);
+            const int n = static_cast<int>(opts.size());
+            idx = (idx + dir + n) % n;
+            setButtonTarget(settingsCfg.root, d.key, opts[static_cast<size_t>(idx)]);
+            commitSettings();
+            return;
+        }
+        if (d.kind != SettingDef::Choice) return;
+        const int n = static_cast<int>(d.choices.size());
+        int c = currentChoice(settingsCfg.root, d);
+        c = (std::max(0, c) + dir + n) % n;
+        const SettingChoice& ch = d.choices[static_cast<size_t>(c)];
+        if (!ch.json) {
+            jsonRemove(settingsCfg.root, d.key);
+        } else {
+            JVal v;
+            if (ch.isBool) { v.type = JVal::Bool; v.b = strcmp(ch.json, "true") == 0; }
+            else { v.type = JVal::Str; v.s = ch.json; }
+            jsonSet(settingsCfg.root, d.key, std::move(v));
+        }
+        commitSettings();
+    };
+    auto editName = [&]() {
+        GameEntry* g = findGame(allGames, settingsId);
+        if (!g) return;
+        const JVal* t = jsonGet(settingsCfg.root, "title");
+        const std::string cur = (t && t->type == JVal::Str) ? t->s : g->title;
+        SwkbdConfig kbd;
+        if (R_FAILED(swkbdCreate(&kbd, 0))) {
+            showToast("The keyboard is not available here", 2500.0);
+            return;
+        }
+        swkbdConfigMakePresetDefault(&kbd);
+        swkbdConfigSetHeaderText(&kbd, "Game name");
+        swkbdConfigSetGuideText(&kbd, "Leave empty for the default name");
+        swkbdConfigSetInitialText(&kbd, cur.c_str());
+        swkbdConfigSetStringLenMax(&kbd, 120);
+        char out[512] = {0};
+        const Result rc = swkbdShow(&kbd, out, sizeof(out));
+        swkbdClose(&kbd);
+        if (R_FAILED(rc)) return;  // cancelled
+        std::string name = out;
+        while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) name.pop_back();
+        size_t lead = 0;
+        while (lead < name.size() && std::isspace(static_cast<unsigned char>(name[lead]))) lead++;
+        name = name.substr(lead);
+        if (name.empty() || name == g->baseTitle) {
+            jsonRemove(settingsCfg.root, "title");
+        } else {
+            JVal v;
+            v.type = JVal::Str;
+            v.s = name;
+            jsonSet(settingsCfg.root, "title", std::move(v));
+        }
+        commitSettings();
+    };
+    auto activateSetting = [&]() {
+        if (settingsSel < 0 || settingsSel >= static_cast<int>(settingsDefs.size())) return;
+        const SettingDef& d = settingsDefs[static_cast<size_t>(settingsSel)];
+        if (d.kind == SettingDef::Text) editName();
+        else if (d.kind == SettingDef::Choice || d.kind == SettingDef::Button) changeSetting(1);
+        else if (d.kind == SettingDef::Controls) {
+            settingsPage = 1;
+            settingsDefs = controlDefs();
+            settingsSel = 0;
+        } else if (settingsPage == 1) {
+            jsonRemove(settingsCfg.root, "buttons");
+            commitSettings();
+            showToast("Controls reset to default", 1800.0);
+        } else {
+            // only the settings this screen shows; other entries (e.g. skipPlugins) stay
+            for (const auto& x : settingsDefs) if (!x.key.empty()) jsonRemove(settingsCfg.root, x.key);
+            jsonRemove(settingsCfg.root, "buttons");
+            commitSettings();
+            showToast("Settings reset to default", 1800.0);
+        }
+    };
+    // B / Close: from the controls back to the game settings, from there out
+    auto backSettings = [&]() {
+        if (settingsPage == 1) {
+            GameEntry* g = findGame(allGames, settingsId);
+            settingsPage = 0;
+            settingsDefs = settingDefsFor(g ? g->engine : GameEngine::MV);
+            settingsSel = 0;
+            for (size_t k = 0; k < settingsDefs.size(); k++) {
+                if (settingsDefs[k].kind == SettingDef::Controls) settingsSel = static_cast<int>(k);
+            }
+        } else {
+            settingsOpen = false;
+        }
+    };
+    auto resetSetting = [&]() {
+        if (settingsSel < 0 || settingsSel >= static_cast<int>(settingsDefs.size())) return;
+        const SettingDef& d = settingsDefs[static_cast<size_t>(settingsSel)];
+        if (d.kind == SettingDef::Button) {
+            if (buttonTarget(settingsCfg.root, d.key).empty()) return;
+            setButtonTarget(settingsCfg.root, d.key, "");
+            commitSettings();
+            return;
+        }
+        if (d.kind == SettingDef::Controls) {
+            if (!jsonGet(settingsCfg.root, "buttons")) return;
+            jsonRemove(settingsCfg.root, "buttons");
+            commitSettings();
+            return;
+        }
+        if (d.key.empty() || !jsonGet(settingsCfg.root, d.key)) return;
+        jsonRemove(settingsCfg.root, d.key);
+        commitSettings();
+    };
+
+    auto toggleShowHidden = [&]() {
+        const int n = hiddenCount();
+        if (n == 0 && !showHidden) {
+            showToast("No hidden games. Press (-) to hide the selected game.", 2200.0);
+            return;
+        }
+        showHidden = !showHidden;
+        rebuildView(selectedId());
+        char buf[96];
+        snprintf(buf, sizeof(buf), showHidden ? "Showing %d hidden game%s" : "Hiding %d game%s", n, n == 1 ? "" : "s");
+        showToast(buf, 1600.0);
     };
 
     // Input state
@@ -1582,6 +2396,10 @@ int main(int argc, char* argv[]) {
     std::vector<std::pair<int, Rect>> cardRects;
     Rect playBtnRect {};
     Rect rescanBtnRect {};
+    Rect sortBtnRect {};
+    Rect hideBtnRect {};
+    Rect settingsBtnRect {};
+    Rect countRect {};
     Canvas canvas;
 
     constexpr int gap = 24;
@@ -1597,6 +2415,53 @@ int main(int argc, char* argv[]) {
         u64 kDown = padGetButtonsDown(&pad);
         u64 kHeld = padGetButtons(&pad);
         HidAnalogStickState stickL = padGetStickPos(&pad, 0);
+
+        const bool settingsWasOpen = settingsOpen;
+        if (settingsOpen) {
+            const int n = static_cast<int>(settingsDefs.size());
+            const bool sUp = (kHeld & HidNpadButton_Up) || (stickL.y > 16000);
+            const bool sDown = (kHeld & HidNpadButton_Down) || (stickL.y < -16000);
+            const int sDir = sUp ? -1 : (sDown ? 1 : 0);
+            const double now = nowMs();
+            if (sDir != 0 && (sDir != settingsHoldDir || now >= settingsHoldNext)) {
+                settingsSel = (settingsSel + sDir + n) % n;
+                settingsHoldNext = now + (sDir != settingsHoldDir ? 320.0 : 110.0);
+            }
+            settingsHoldDir = sDir;
+            if (kDown & (HidNpadButton_Left | HidNpadButton_StickLLeft)) changeSetting(-1);
+            if (kDown & (HidNpadButton_Right | HidNpadButton_StickLRight)) changeSetting(1);
+            if (kDown & HidNpadButton_A) activateSetting();
+            if (kDown & HidNpadButton_X) resetSetting();
+            if (kDown & HidNpadButton_B) backSettings();
+            if (kDown & (HidNpadButton_ZR | HidNpadButton_Plus)) settingsOpen = false;
+
+            HidTouchScreenState ts {};
+            const bool sTouch = hidGetTouchScreenStates(&ts, 1) > 0 && ts.count > 0;
+            if (sTouch) {
+                settingsTouchX = static_cast<int>(ts.touches[0].x);
+                settingsTouchY = static_cast<int>(ts.touches[0].y);
+            } else if (settingsPrevTouch) {  // tap on release
+                if (settingsCloseRect.contains(settingsTouchX, settingsTouchY)) {
+                    backSettings();
+                } else if (!settingsBoxRect.contains(settingsTouchX, settingsTouchY)) {
+                    settingsOpen = false;
+                } else {
+                    for (size_t k = 0; k < settingsRowRects.size(); k++) {
+                        if (settingsRowRects[k].contains(settingsTouchX, settingsTouchY)) {
+                            settingsSel = static_cast<int>(k);
+                            activateSetting();
+                            break;
+                        }
+                    }
+                }
+            }
+            settingsPrevTouch = sTouch;
+        }
+        if (settingsWasOpen) {  // the list below gets no input while the settings are open
+            kDown = 0;
+            kHeld = 0;
+            stickL = HidAnalogStickState {};
+        }
 
         bool up = (kHeld & HidNpadButton_Up) || (stickL.y > 16000);
         bool down = (kHeld & HidNpadButton_Down) || (stickL.y < -16000);
@@ -1637,6 +2502,18 @@ int main(int argc, char* argv[]) {
             rescan();
             movedByPad = true;
         }
+        if ((kDown & HidNpadButton_Y) && !games.empty()) {
+            cycleSort();
+        }
+        if ((kDown & HidNpadButton_Minus) && !games.empty()) {
+            toggleHidden();
+        }
+        if ((kDown & HidNpadButton_ZL) && !allGames.empty()) {
+            toggleShowHidden();
+        }
+        if ((kDown & HidNpadButton_ZR) && !games.empty()) {
+            openSettings();
+        }
         if (kDown & HidNpadButton_Plus) {
             logMsg("[exit] user pressed Plus (+) -> exiting to hbmenu");
             break;
@@ -1653,7 +2530,7 @@ int main(int argc, char* argv[]) {
         bool touchDown = false;
         int curTouchX = lastTouchX;
         int curTouchY = lastTouchY;
-        if (hidGetTouchScreenStates(&touchState, 1) > 0 && touchState.count > 0) {
+        if (!settingsWasOpen && hidGetTouchScreenStates(&touchState, 1) > 0 && touchState.count > 0) {
             touchDown = true;
             curTouchX = static_cast<int>(touchState.touches[0].x);
             curTouchY = static_cast<int>(touchState.touches[0].y);
@@ -1706,6 +2583,14 @@ int main(int argc, char* argv[]) {
             if (!touchDragged) {
                 if (games.empty() && rescanBtnRect.contains(lastTouchX, lastTouchY)) {
                     rescan();
+                } else if (!games.empty() && sortBtnRect.contains(lastTouchX, lastTouchY)) {
+                    cycleSort();
+                } else if (!games.empty() && hideBtnRect.contains(lastTouchX, lastTouchY)) {
+                    toggleHidden();
+                } else if (!games.empty() && settingsBtnRect.contains(lastTouchX, lastTouchY)) {
+                    openSettings();
+                } else if (!allGames.empty() && countRect.contains(lastTouchX, lastTouchY)) {
+                    toggleShowHidden();
                 } else if (!games.empty() && playBtnRect.contains(lastTouchX, lastTouchY)) {
                     tryLaunchSelected();
                     if (shouldLaunch) break;
@@ -1773,16 +2658,35 @@ int main(int argc, char* argv[]) {
         font.drawText(canvas, "Switch 2 RPG Maker & WOLF RPG Launcher (MV / MZ / VX Ace / WOLF)  \xE2\x80\xA2  Native Switch 2 UI",
                       padX, 56, 15, hexColor(0x8b98b8));
 
-        char countBuf[64];
-        snprintf(countBuf, sizeof(countBuf), "%zu Game%s Found",
-                 games.size(), games.size() == 1 ? "" : "s");
+        char countBuf[96];
+        const int nHidden = hiddenCount();
+        if (nHidden == 0) {
+            snprintf(countBuf, sizeof(countBuf), "%zu Game%s Found", allGames.size(), allGames.size() == 1 ? "" : "s");
+        } else if (showHidden) {
+            snprintf(countBuf, sizeof(countBuf), "%zu Games  \xE2\x80\xA2  %d hidden shown (ZL)", allGames.size(), nHidden);
+        } else {
+            snprintf(countBuf, sizeof(countBuf), "%zu Game%s  \xE2\x80\xA2  %d hidden (ZL)", games.size(),
+                     games.size() == 1 ? "" : "s", nHidden);
+        }
         font.drawText(canvas, countBuf, SCREEN_W - padX, 24, 17, hexColor(0x9db4ff), FontRenderer::Align::Right);
-        font.drawText(canvas, font.truncate(launcherDir, 13, 460), SCREEN_W - padX, 54, 13,
-                      hexColor(0x6f7d9d), FontRenderer::Align::Right);
-
+        countRect = nHidden > 0 || showHidden ? Rect{SCREEN_W - padX - 330, 8, 330, 34} : Rect{};
         cardRects.clear();
         playBtnRect = {};
         rescanBtnRect = {};
+        sortBtnRect = {};
+        hideBtnRect = {};
+        settingsBtnRect = {};
+        if (games.empty()) {
+            font.drawText(canvas, font.truncate(launcherDir, 13, 460), SCREEN_W - padX, 54, 13,
+                          hexColor(0x6f7d9d), FontRenderer::Align::Right);
+        } else {
+            const std::string sortText = std::string("Y  Sort: ") + sortModeLabel(state.sort);
+            const int sw = 250, sh = 28;
+            sortBtnRect = {SCREEN_W - padX - sw, 48, sw, sh};
+            canvas.drawRoundedRect(sortBtnRect.x, sortBtnRect.y, sw, sh, 8, hexColor(0x1e2740), 1, hexColor(0x3a4a78));
+            font.drawText(canvas, sortText, sortBtnRect.x + sw / 2, sortBtnRect.y + sh / 2, 14, hexColor(0xc9d6ff),
+                          FontRenderer::Align::Center, true);
+        }
 
         if (games.empty()) {
             // Empty-state setup guide
@@ -1828,7 +2732,7 @@ int main(int argc, char* argv[]) {
 
                 cardRects.push_back({i, {padX, cy, listW, rowH}});
                 canvas.drawRoundedRect(padX, cy, listW, rowH, 12,
-                                       isSel ? hexColor(0x1f2942) : hexColor(0x141926),
+                                       isSel ? hexColor(0x1f2942) : (g.hidden ? hexColor(0x0f121b) : hexColor(0x141926)),
                                        isSel ? 3 : 1,
                                        isSel ? hexColor(0x6c8cff) : hexColor(0x232c43));
 
@@ -1860,12 +2764,18 @@ int main(int argc, char* argv[]) {
                 canvas.drawRoundedRect(badgeX, badgeY, badgeW, badgeH, 6, badgeBg);
                 font.drawText(canvas, badge, badgeX + badgeW / 2, badgeY + badgeH / 2, 12,
                               badgeFg, FontRenderer::Align::Center, true);
+                if (g.hidden) {
+                    const int hw = 66;
+                    canvas.drawRoundedRect(badgeX, badgeY + badgeH + 8, hw, 22, 6, hexColor(0x3a2f45));
+                    font.drawText(canvas, "HIDDEN", badgeX + hw / 2, badgeY + badgeH + 19, 11, hexColor(0xd8b8ff),
+                                  FontRenderer::Align::Center, true);
+                }
 
                 // Title & metadata line
                 int textX = ix + iconSize + 16;
                 int textMaxW = badgeX - textX - 12;
                 font.drawText(canvas, font.truncate(g.title, 20, textMaxW), textX, cy + 13, 20,
-                              isSel ? hexColor(0xffffff) : hexColor(0xdce4f7));
+                              isSel ? hexColor(0xffffff) : (g.hidden ? hexColor(0x7d879f) : hexColor(0xdce4f7)));
 
                 char metaBuf[256];
                 if (g.engine == GameEngine::MV || g.engine == GameEngine::MZ) {
@@ -1984,6 +2894,8 @@ int main(int argc, char* argv[]) {
                     };
                 }
 
+                rows.push_back({"Last Played", formatPlayDate(sel.lastPlayed)});
+
                 int infoStartY = biy + bigIcon + 86;
                 for (size_t r = 0; r < rows.size(); r++) {
                     int ry = infoStartY + static_cast<int>(r) * 30;
@@ -1996,6 +2908,21 @@ int main(int argc, char* argv[]) {
                                   detailX + detailW - dPad, ry, 14, valCol, FontRenderer::Align::Right);
                 }
 
+                // Hide / unhide button
+                const int halfW = (detailW - dPad * 2 - 10) / 2;
+                hideBtnRect = {detailX + dPad, contentY + contentH - 116, halfW, 34};
+                settingsBtnRect = {detailX + dPad + halfW + 10, contentY + contentH - 116, halfW, 34};
+                canvas.drawRoundedRect(hideBtnRect.x, hideBtnRect.y, hideBtnRect.w, hideBtnRect.h, 8,
+                                       hexColor(0x1a2133), 1, hexColor(0x2f3a58));
+                font.drawText(canvas, sel.hidden ? "(-)  Unhide" : "(-)  Hide",
+                              hideBtnRect.x + hideBtnRect.w / 2, hideBtnRect.y + hideBtnRect.h / 2, 15,
+                              hexColor(0xaab6d6), FontRenderer::Align::Center, true);
+                canvas.drawRoundedRect(settingsBtnRect.x, settingsBtnRect.y, settingsBtnRect.w, settingsBtnRect.h, 8,
+                                       hexColor(0x1a2133), 1, hexColor(0x2f3a58));
+                font.drawText(canvas, "ZR  Settings", settingsBtnRect.x + settingsBtnRect.w / 2,
+                              settingsBtnRect.y + settingsBtnRect.h / 2, 15, hexColor(0xaab6d6),
+                              FontRenderer::Align::Center, true);
+
                 // Launch button
                 playBtnRect = {detailX + dPad, contentY + contentH - 74, detailW - dPad * 2, 50};
                 canvas.drawRoundedRect(playBtnRect.x, playBtnRect.y, playBtnRect.w, playBtnRect.h,
@@ -2007,6 +2934,67 @@ int main(int argc, char* argv[]) {
         }
 
         // Transient toast banner
+        settingsRowRects.clear();
+        settingsBoxRect = {};
+        settingsCloseRect = {};
+        if (settingsOpen) {
+            GameEntry* sg = findGame(allGames, settingsId);
+            canvas.fillRect(0, 0, SCREEN_W, SCREEN_H, hexColor(0x05070c, 200));
+            const int rowHS = settingsPage == 1 ? 36 : 44;
+            const int boxW = 760;
+            const int boxH = 150 + static_cast<int>(settingsDefs.size()) * rowHS + 20;
+            const int bx = (SCREEN_W - boxW) / 2;
+            const int by = std::max(20, (SCREEN_H - boxH) / 2 - 10);
+            settingsBoxRect = {bx, by, boxW, boxH};
+            canvas.drawRoundedRect(bx, by, boxW, boxH, 16, hexColor(0x141926), 2, hexColor(0x5c7cfa));
+            font.drawText(canvas, settingsPage == 1 ? "Controls" : "Game Settings", bx + 28, by + 22, 24,
+                          hexColor(0xffffff));
+            if (sg) {
+                font.drawText(canvas, font.truncate(sg->title, 16, boxW - 180), bx + 28, by + 58, 16, hexColor(0x9db4ff));
+                font.drawText(canvas,
+                              settingsPage == 1
+                                  ? std::string("Each button does what you pick here. (-) always opens the Quick Menu.")
+                                  : font.truncate(sg->folderName + "/" + kGameCfgName, 13, boxW - 56),
+                              bx + 28, by + 84, 13, hexColor(0x6f7e9e));
+            }
+            settingsCloseRect = {bx + boxW - 118, by + 18, 96, 34};
+            canvas.drawRoundedRect(settingsCloseRect.x, settingsCloseRect.y, settingsCloseRect.w, settingsCloseRect.h, 8,
+                                   hexColor(0x1e2740), 1, hexColor(0x3a4a78));
+            font.drawText(canvas, settingsPage == 1 ? "B  Back" : "B  Close", settingsCloseRect.x + settingsCloseRect.w / 2,
+                          settingsCloseRect.y + settingsCloseRect.h / 2, 14, hexColor(0xc9d6ff),
+                          FontRenderer::Align::Center, true);
+            for (size_t k = 0; k < settingsDefs.size(); k++) {
+                const SettingDef& d = settingsDefs[k];
+                const int ry = by + 116 + static_cast<int>(k) * rowHS;
+                const Rect rr {bx + 20, ry, boxW - 40, rowHS - 6};
+                settingsRowRects.push_back(rr);
+                const bool on = static_cast<int>(k) == settingsSel;
+                canvas.drawRoundedRect(rr.x, rr.y, rr.w, rr.h, 8, on ? hexColor(0x1f2942) : hexColor(0x171d2c),
+                                       on ? 2 : 1, on ? hexColor(0x6c8cff) : hexColor(0x232c43));
+                const int cy = rr.y + rr.h / 2;
+                if (d.kind == SettingDef::ResetAll) {
+                    font.drawText(canvas, d.label, rr.x + rr.w / 2, cy, 15, hexColor(0xffb4be),
+                                  FontRenderer::Align::Center, true);
+                    continue;
+                }
+                font.drawText(canvas, d.label, rr.x + 16, cy, 15, hexColor(0x8b98b8), FontRenderer::Align::Left, true);
+                bool isSet = !d.key.empty() && jsonGet(settingsCfg.root, d.key) != nullptr;
+                if (d.kind == SettingDef::Button) isSet = !buttonTarget(settingsCfg.root, d.key).empty();
+                if (d.kind == SettingDef::Controls) isSet = changedButtonCount(settingsCfg.root) > 0;
+                std::string val = settingValueText(settingsCfg.root, d, sg ? sg->baseTitle : "");
+                if ((d.kind == SettingDef::Choice || d.kind == SettingDef::Button) && on) val = "<  " + val + "  >";
+                font.drawText(canvas, font.truncate(val, 15, rr.w - 200), rr.x + rr.w - 16, cy, 15,
+                              isSet ? hexColor(0xffffff) : hexColor(0x9aa8c7), FontRenderer::Align::Right, true);
+            }
+            font.drawText(canvas,
+                          settingsPage == 1
+                              ? "Up/Down: Select   \xE2\x80\xA2   Left/Right or A: Change   \xE2\x80\xA2   X: Default   "
+                                "\xE2\x80\xA2   B: Back"
+                              : "Up/Down: Select   \xE2\x80\xA2   Left/Right or A: Change   \xE2\x80\xA2   A on Name: Keyboard   "
+                                "\xE2\x80\xA2   X: Default",
+                          SCREEN_W / 2, by + boxH - 22, 13, hexColor(0x6f7e9e), FontRenderer::Align::Center, true);
+        }
+
         if (!statusBanner.empty() && tNow < statusBannerUntil) {
             int toastW = 540;
             int toastH = 36;
@@ -2025,7 +3013,7 @@ int main(int argc, char* argv[]) {
 
         const char* legend = games.empty()
             ? "X: Rescan SD Card   \xE2\x80\xA2   +: Exit to hbmenu"
-            : "D-Pad / Stick / Touch Scroll: Browse   \xE2\x80\xA2   A / Tap: Launch   \xE2\x80\xA2   X: Rescan   \xE2\x80\xA2   +: Exit";
+            : "D-Pad: Browse  \xE2\x80\xA2  A: Launch  \xE2\x80\xA2  Y: Sort  \xE2\x80\xA2  (-): Hide  \xE2\x80\xA2  ZL: Hidden  \xE2\x80\xA2  ZR: Settings  \xE2\x80\xA2  X: Rescan  \xE2\x80\xA2  +: Exit";
         font.drawText(canvas, legend, padX, footerY + footerH / 2, 15,
                       hexColor(0x9aa8c7), FontRenderer::Align::Left, true);
         font.drawText(canvas, "In-game Quick Menu: Minus (-)", SCREEN_W - padX, footerY + footerH / 2, 15,

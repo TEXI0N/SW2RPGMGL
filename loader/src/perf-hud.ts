@@ -75,20 +75,21 @@ function barColor(ms: number): string {
   return '#ff6b6b';
 }
 
-export function drawPerfHud(ctx: any, mode: HudMode, snap: PerfHudSnapshot): void {
+/** ui: canvas pixels per 720p unit (the HUD is laid out for a 1280x720 screen). */
+export function drawPerfHud(ctx: any, mode: HudMode, snap: PerfHudSnapshot, ui = 1): void {
   if (!ctx || mode === 'off') return;
+  const canvasW = (ctx.canvas?.width || 1280) / ui;
 
   ctx.save();
   if (typeof ctx.setTransform === 'function') {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.setTransform(ui, 0, 0, ui, 0, 0);
   }
   ctx.globalAlpha = 1;
   ctx.globalCompositeOperation = 'source-over';
 
   if (mode === 'basic') {
-    const memStr = snap.memMiB > 0 ? ` | ${snap.memMiB} MiB` : '';
-    const label = `SW2RPGMGL (${snap.engine}) | ${Math.round(snap.fps)} FPS${memStr} | ${snap.displayMode.toUpperCase()}`;
-    const boxW = Math.min((ctx.canvas?.width || 1280) - 20, Math.max(360, label.length * 10 + 28));
+    const label = `${Math.round(snap.fps)} FPS`;
+    const boxW = Math.min(canvasW - 20, label.length * 10 + 28);
     ctx.fillStyle = 'rgba(10, 14, 24, 0.72)';
     ctx.fillRect(10, 10, boxW, 28);
     ctx.strokeStyle = snap.engine === 'MZ' ? 'rgba(61, 214, 165, 0.55)' : 'rgba(108, 140, 255, 0.55)';
@@ -147,7 +148,7 @@ export function drawPerfHud(ctx: any, mode: HudMode, snap: PerfHudSnapshot): voi
   const headerH = 26;
   const lineH = 17;
   const graphH = hasGraph ? 32 : 0;
-  const boxW = Math.min((ctx.canvas?.width || 1280) - 20, 412);
+  const boxW = Math.min(canvasW - 20, 412);
   const boxH = 10 + headerH + lines.length * lineH + (hasGraph ? graphH + 8 : 4);
   const x0 = 10;
   const y0 = 10;

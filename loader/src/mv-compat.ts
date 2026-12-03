@@ -4,7 +4,7 @@
  * Handles:
  *  - Automatic font discovery (`fonts/gamefont.css` + `www/fonts/*` + missing FontLoad aliases)
  *  - Automatic audio format detection (`.ogg`/`.rpgmvo` vs `.m4a`/`.rpgmvm`) via native FFmpeg
- *  - Bypassing PC/editor-only plugins (plus optional per-game `mv-loader.json` `skipPlugins`)
+ *  - Bypassing PC/editor-only plugins (plus optional per-game `sw2rpgmgl.json` `skipPlugins`)
  *  - Stripping top-level 'use strict' for indirect eval global compatibility
  *  - Routing `111_InputForm.js` to Switch 2's native Software Keyboard (`prompt()`)
  *  - Fixing PIXI.js v4 Canvas2D `SATURATION` blend mode string
@@ -7376,7 +7376,7 @@ export function installMvCompat(
     const SceneMapP = runtime.Scene_Map?.prototype;
     const DM = runtime.DataManager;
     if (options?.fastMenu === false) {
-      log('[fastmenu] disabled by mv-loader.json');
+      log('[fastmenu] disabled by sw2rpgmgl.json');
       return;
     }
     if (!SceneMapP || !DM || typeof DM.loadMapData !== 'function' || SceneMapP.__drFastMenu) return;
@@ -7744,7 +7744,7 @@ export function installMvCompat(
   //     Spriteset_Map (tilemap, 100+ character sprites, pictures, lightmask bitmaps, ...). With V8 in
   //     interpreter mode that costs hundreds of ms on big maps. Keep the parsed $dataMap and the
   //     detached Spriteset_Map alive across the menu trip and re-attach them instead.
-  //     Opt out per game with `"fastMenu": false` in mv-loader.json.
+  //     Opt out per game with `"fastMenu": false` in sw2rpgmgl.json.
   installFastMenuRoundTrip();
   // Before the profiler: it wraps DataManager/LZString functions, and the RetryBattle check reads the
   // plugin's function source.

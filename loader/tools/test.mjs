@@ -141,6 +141,9 @@ const multiSw = createMockSwitch({
 
   'sdmc:/switch/switch2-MV-loader/flat-game/index.html': '<html><title>Flat Export RPG</title></html>',
   'sdmc:/switch/switch2-MV-loader/flat-game/js/rpg_core.js': '// core',
+  // the new name wins over the old one
+  'sdmc:/switch/switch2-MV-loader/flat-game/sw2rpgmgl.json': JSON.stringify({ title: 'Zeta (new file)' }),
+  'sdmc:/switch/switch2-MV-loader/flat-game/mv-loader.json': JSON.stringify({ title: 'Old name' }),
 
   'sdmc:/switch/switch2-MV-loader/Black Souls 2/Game.ini': '[Game]\r\nLibrary=System\\RGSS301.dll\r\nTitle=BLACK SOULS 2\r\n',
   'sdmc:/switch/switch2-MV-loader/Black Souls 2/Game.rgss3a': 'RGSSAD',
@@ -164,7 +167,7 @@ assert.equal(found[2].saveCount, 2); // excludes global.rpgsave
 assert.equal(found[2].pluginCount, 2);
 assert.equal(found[2].encrypted, true);
 assert.equal(found[2].iconPath, 'sdmc:/switch/switch2-MV-loader/demons-roots/www/icon/icon.png');
-assert.equal(found[3].title, 'Flat Export RPG');
+assert.equal(found[3].title, 'Zeta (new file)');
 assert.equal(found[3].wwwRoot, 'sdmc:/switch/switch2-MV-loader/flat-game');
 assert.equal(
   mod.findMkxpzNroPath(multiSw, 'sdmc:/switch/switch2-MV-loader'),
@@ -172,7 +175,7 @@ assert.equal(
 );
 mod.saveLastSelectedGameId(multiSw, 'sdmc:/switch/switch2-MV-loader', 'demons-roots');
 assert.equal(mod.loadLastSelectedGameId(multiSw, 'sdmc:/switch/switch2-MV-loader'), 'demons-roots');
-console.log('[PASS] Multi-game SD discovery, metadata parsing, mv-loader.json & last-selected state');
+console.log('[PASS] Multi-game SD discovery, metadata parsing, sw2rpgmgl.json / mv-loader.json & last-selected state');
 
 // 3. Verify auto-font CSS parsing + FontFace registration + missing FontLoad alias
 const cssParsed = mod.parseGameFontCss(`
@@ -1567,7 +1570,7 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
     frameHistory: [16.6, 16.7, 22.1, 34.0], frameHistoryHead: 0,
   };
   mod.drawPerfHud(fakeCtx, 'basic', snap);
-  assert.ok(drawnTexts.some((t) => t.includes('SW2RPGMGL (MV)') && t.includes('60 FPS')));
+  assert.ok(drawnTexts.some((t) => t === '60 FPS'), 'Basic HUD: just the FPS');
   drawnTexts.length = 0;
   mod.drawPerfHud(fakeCtx, 'pro', snap);
   assert.ok(drawnTexts.some((t) => t.includes('59.8 FPS')));
@@ -1929,6 +1932,9 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
     [`${gameRoot}/www/js/libs/custom-pkg/package.json`]: JSON.stringify({ main: './lib/entry.js' }),
     [`${gameRoot}/www/js/libs/custom-pkg/lib/entry.js`]: "const sub = require('./helper'); module.exports = { answer: sub.val + 2 };",
     [`${gameRoot}/www/js/libs/custom-pkg/lib/helper.js`]: 'exports.val = 40;',
+    [`${gameRoot}/node_modules/top-pkg/index.js`]: "module.exports = { inner: require('inner-pkg').v };",
+    [`${gameRoot}/node_modules/inner-pkg/package.json`]: JSON.stringify({ main: 'main.js' }),
+    [`${gameRoot}/node_modules/inner-pkg/main.js`]: 'exports.v = 7;',
   });
 
   const encTarget = {};
@@ -1954,6 +1960,9 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
 
   // Scoped CommonJS require('./...')
   assert.equal(encTarget.require('./js/libs/custom-pkg').answer, 42);
+  // A package by name from node_modules (game folder above www), also from inside another package
+  assert.equal(encTarget.require('top-pkg').inner, 7);
+  assert.deepEqual(encTarget.require('no-such-pkg'), {});
 
   // MiniBuffer slice & subarray species safety (regression for Coffin LANGDATA header check)
   const B = encTarget.Buffer;
@@ -4258,13 +4267,13 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     assert.equal(bridge.pollGamepadRaw().index, 1, 'pollGamepadRaw must pick active controller when multiple pads are connected');
     // Hold-to-open: a fresh press does not open the menu; holding for MINUS_HOLD_MS does.
     const realNow = performance.now.bind(performance);
-    let fakeNow = Math.round(realNow()); // whole ms: fractional starts can sum to 699.999 < MINUS_HOLD_MS
+    let fakeNow = Math.round(realNow()); // whole ms: fractional starts can sum to 499.999 < MINUS_HOLD_MS
     performance.now = () => fakeNow;
     assert.equal(bridge.isMinusJustPressed(), false, 'a fresh Minus press must not open the Quick Menu');
-    fakeNow += 300;
+    fakeNow += 150;
     assert.equal(bridge.isMinusJustPressed(), false);
     assert.equal(bridge.getMinusHoldProgress(), 0, 'no hint during the first MINUS_HINT_DELAY_MS');
-    fakeNow += 225;
+    fakeNow += 200;
     assert.equal(bridge.isMinusJustPressed(), false);
     assert.ok(Math.abs(bridge.getMinusHoldProgress() - 0.5) < 0.01, 'hint fills from empty after the delay');
 
@@ -4273,7 +4282,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     assert.equal(visuInput._currentState.tab || false, false, 'held Minus must not trigger in-game tab');
     assert.equal(visuInput.gamepadMapper[6], 'tab', 'NEO_InputConfig 8:tab is also bound to Switch ZL (button 6)');
     assert.equal(visuInput.gamepadMapper[8], 'tab', 'Button 8 keeps its game binding for short taps');
-    fakeNow += mod.MINUS_HOLD_MS - 525;
+    fakeNow += mod.MINUS_HOLD_MS - 350;
     assert.equal(bridge.isMinusJustPressed(), true, 'holding Minus opens the Quick Menu');
     assert.equal(bridge.isMinusJustPressed(), false, 'only once per hold');
 
@@ -4330,7 +4339,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.5', 'SW2RPGMGL_VERSION must be bumped to 0.3.5');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.6', 'SW2RPGMGL_VERSION must be bumped to 0.3.6');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4420,7 +4429,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.5 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.6 — RPG Maker MV Engine (mv.log)'));
     assert.ok(mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'));
 
     // Verify OMORI custom encryption detection
@@ -4452,7 +4461,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.5 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.6 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4461,7 +4470,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.5 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.6 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -5755,6 +5764,78 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.screen = prevScreen;
   }
   console.log('[PASS] Output size 1080p / 720p setting');
+}
+
+// Per-game button map (launcher game settings): navigator.getGamepads() reports the remapped buttons
+{
+  const built = await build({
+    entryPoints: [new URL('../src/button-map.ts', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')],
+    bundle: true, format: 'esm', write: false, logLevel: 'silent',
+  });
+  const bm = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
+  assert.equal(bm.parseButtonMap({ A: 'A' }), undefined, 'no change, no map');
+  assert.equal(bm.parseButtonMap('x'), undefined);
+  const map = bm.parseButtonMap({ A: 'B', B: 'A', ZL: 'None', X: 'A', Minus: 'A', Y: 'Bogus' });
+  assert.deepEqual(map, { A: 'B', B: 'A', ZL: 'None', X: 'A' }, 'Minus and unknown names are ignored');
+  const btn = (pressed) => ({ pressed, touched: pressed, value: pressed ? 1 : 0 });
+  const raw = Array.from({ length: 16 }, () => btn(false));
+  raw[1] = btn(true); // Switch A
+  raw[6] = btn(true); // ZL
+  raw[8] = btn(true); // Minus
+  const fakeNav = { getGamepads: () => [{ id: 'pad', index: 0, connected: true, mapping: 'standard', axes: [0, 0, 0, 0], buttons: raw }, null] };
+  const target = { navigator: fakeNav };
+  assert.equal(bm.installButtonMap(target, map), true);
+  const [pad, empty] = target.navigator.getGamepads();
+  assert.equal(empty, null);
+  assert.equal(pad.buttons[0].pressed, true, 'A acts as B');
+  assert.equal(pad.buttons[1].pressed, false, 'B (not pressed) acts as A; X (not pressed) too');
+  assert.equal(pad.buttons[6].pressed, false, 'ZL does nothing');
+  assert.equal(pad.buttons[8].pressed, true, 'Minus stays');
+  assert.equal(pad.index, 0);
+  raw[3] = btn(true); // X -> A
+  assert.equal(target.navigator.getGamepads()[0].buttons[1].pressed, true, 'X acts as A');
+  assert.equal(bm.installButtonMap(target, map), false, 'installed once');
+  console.log('[PASS] Per-game button map');
+}
+
+// Quick Menu Controls page: changes apply at once and are saved into sw2rpgmgl.json (other settings kept)
+{
+  const built = await build({
+    entryPoints: [new URL('../src/quick-menu-ui.ts', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')],
+    bundle: true, format: 'esm', write: false, logLevel: 'silent',
+  });
+  const qm = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
+  const files = new Map([['/g/mv-loader.json', JSON.stringify({ title: 'T', skipPlugins: ['X.js'] })]]);
+  const prevSwitch = globalThis.Switch;
+  globalThis.Switch = {
+    readFileSync: (p) => (files.has(p) ? new TextEncoder().encode(files.get(p)).buffer : null),
+    writeFileSync: (p, t) => files.set(p, t),
+    removeSync: (p) => files.delete(p),
+  };
+  try {
+    const page = qm.createControlsPage('/g');
+    const none = { up: false, down: false, left: false, right: false, a: false, b: false, x: false };
+    page.handle({ ...none, right: true }); // A -> B
+    let saved = JSON.parse(files.get('/g/sw2rpgmgl.json'));
+    assert.deepEqual(saved, { title: 'T', skipPlugins: ['X.js'], buttons: { A: 'B' } });
+    assert.equal(files.has('/g/mv-loader.json'), false, 'the old file is replaced');
+    assert.match(page.panel('#fff', '#000').rows[0], /A:\s+<\s+B\s+>/);
+    page.handle({ ...none, x: true }); // back to default
+    saved = JSON.parse(files.get('/g/sw2rpgmgl.json'));
+    assert.equal(saved.buttons, undefined);
+    for (let i = 0; i < 12; i++) page.handle({ ...none, down: true });
+    assert.equal(page.handle({ ...none, a: true }), 'back', 'the last row goes back');
+    assert.equal(page.handle({ ...none, b: true }), 'back');
+    // drawing scales with the canvas: a 544x416 game canvas shown 1080 px high on a 1920x1080 screen
+    const prevScreen = globalThis.screen;
+    globalThis.screen = { width: 1920, height: 1080 };
+    const ui = qm.gameCanvasUiScale({ x: 0, y: 0, w: 1412, h: 1080, gw: 544, gh: 416 }, 544);
+    globalThis.screen = prevScreen;
+    assert.ok(Math.abs(ui * (1412 / 544) - 1.5) < 1e-9, 'on screen the panel has the size of 1.5 x its 720p layout');
+  } finally {
+    globalThis.Switch = prevSwitch;
+  }
+  console.log('[PASS] Quick Menu Controls page');
 }
 
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

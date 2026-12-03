@@ -29,6 +29,7 @@
 #include "woditor_wasm.h"
 #include "wolf_archive.h"
 #include "wolf_gamepad.h"
+#include "sw2_json.h"
 
 #include <algorithm>
 #include <cctype>
@@ -54,7 +55,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.5"
+#define SW2RPGMGL_VERSION "0.3.6"
 #endif
 
 namespace {
@@ -275,6 +276,7 @@ struct OpenFd {
   bool isDir = false;
   bool writable = false;
   bool dirty = false;
+  bool persist = false;  // a save on the card: written when closed, not on every write
   int64_t pos = 0;
   std::shared_ptr<std::vector<uint8_t>> roBuf;
   std::vector<uint8_t> rwBuf;
@@ -282,6 +284,7 @@ struct OpenFd {
 };
 
 int g_nextFd = 10;
+std::set<std::string> g_seenWrites;
 std::unordered_map<int, OpenFd> g_fds;
 
 std::string resolveAtVPath(s32 dirfd, u32 pathPtr) {
@@ -347,8 +350,8 @@ bool g_quickMenuOpen = false;
 int g_quickMenuSel = 0;
 // Hold Minus (-) this long to open the Quick Menu (a hint bar fills while holding). A short tap
 // is gamepad button 8 in gamepad mode and does nothing in keyboard mode.
-constexpr double MINUS_HOLD_MS = 700.0;
-constexpr double MINUS_HINT_DELAY_MS = 350.0;
+constexpr double MINUS_HOLD_MS = 500.0;
+constexpr double MINUS_HINT_DELAY_MS = 200.0;
 double g_minusDownMs = -1.0;
 bool g_minusHoldFired = false;
 float g_minusHoldProgress = 0.0f;
@@ -668,7 +671,10 @@ void shutdownEgl() {
   }
 }
 
-void drawOverlayBuffer(int w, int h, float x0Ndc, float y0Ndc, float x1Ndc, float y1Ndc) {
+// pixels: w x h RGBA (default: g_uiPixels)
+void drawOverlayBuffer(int w, int h, float x0Ndc, float y0Ndc, float x1Ndc, float y1Ndc,
+                       const uint32_t* pixels = nullptr) {
+  if (!pixels) pixels = g_uiPixels.data();
   GLint prevProg = 0, prevArrBuf = 0, prevActTex = 0, prevTex2d = 0, prevVp[4] {};
   GLboolean wasBlend = glIsEnabled(GL_BLEND);
   GLboolean wasDepth = glIsEnabled(GL_DEPTH_TEST);
@@ -695,10 +701,10 @@ void drawOverlayBuffer(int w, int h, float x0Ndc, float y0Ndc, float x1Ndc, floa
 
   glBindTexture(GL_TEXTURE_2D, g_uiTex);
   if (g_uiTexW != w || g_uiTexH != h) {
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_uiPixels.data());
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     g_uiTexW = w; g_uiTexH = h;
   } else {
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_uiPixels.data());
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
   }
 
   const float verts[] = {
@@ -827,15 +833,114 @@ bool ensureSharpFbo(const ViewRect& vr) {
   return ok;
 }
 
-constexpr int QUICK_MENU_COUNT = 8;
+constexpr int QUICK_MENU_COUNT = 9;
 constexpr int QUICK_MENU_W = 560;
-constexpr int QUICK_MENU_H = 504;
+constexpr int QUICK_MENU_H = 552;
+// Controls page: one row per button, then "Reset" and "Back"
+constexpr int CONTROLS_ROW_H = 36;
+int g_quickMenuPage = 0;  // 0: main, 1: controls
+int g_controlsSel = 0;
+int controlsRowCount();
+std::string controlsRowText(int row);
+
+// ---- Performance HUD: Off / Basic / Pro, the same look as in the MV and MZ engines, at screen resolution ----
+int g_hudMode = 0;  // 0 off, 1 basic, 2 pro
+float g_frameHist[48] = {};
+int g_frameHistHead = 0;
+double g_lastPresentMs = 0.0;
+std::vector<uint32_t> g_hudPixels;
+int g_hudW = 0, g_hudH = 0;
+std::string g_hudKey;
+
+const char* hudModeLabel() { return g_hudMode == 2 ? "PRO" : (g_hudMode == 1 ? "BASIC" : "OFF"); }
+
+uint32_t hudFpsColor(float fps) { return fps >= 55 ? 0x5EF29DFFu : (fps >= 40 ? 0xFFD166FFu : 0xFF6B6BFFu); }
+uint32_t hudBarColor(float ms) { return ms <= 18.5f ? 0x5EF29DFFu : (ms <= 28.0f ? 0xFFD166FFu : 0xFF6B6BFFu); }
+
+void drawPerfHud(const ViewRect& vr, double nowMsValue) {
+  const float k = g_screenH / 720.0f;  // screen pixels per 720p unit (the HUD is laid out for 1280x720)
+  auto P = [k](float v) { return static_cast<int>(std::lround(v * k)); };
+  const char* dm = g_scaleMode == ScaleMode::Fit ? "FIT" : (g_scaleMode == ScaleMode::IntegerPixel ? "INTEGER" : "STRETCH");
+  const char* fl = g_filterMode == FilterMode::Sharp ? "SHARP" : (g_filterMode == FilterMode::Smooth ? "SMOOTH" : "CRISP");
+  char key[96];
+  snprintf(key, sizeof(key), "%d|%.0f|%s|%s|%lld", g_hudMode, g_fpsValue, dm, fl,
+           g_hudMode == 2 ? static_cast<long long>(nowMsValue / 250.0) : 0LL);
+  auto textMid = [&](const std::string& s, float x, float midY, float px, uint32_t col) {
+    const int p = P(px);
+    g_font.draw(g_hudPixels.data(), g_hudW, g_hudH, s, P(x), P(midY) - static_cast<int>(p * 0.56f), p, col, 0);
+  };
+  if (key != g_hudKey) {
+    g_hudKey = key;
+    char buf[160];
+    if (g_hudMode == 1) {
+      snprintf(buf, sizeof(buf), "%.0f FPS", g_fpsValue);
+      const float boxW = strlen(buf) * 10.0f + 28.0f;
+      g_hudW = P(boxW);
+      g_hudH = P(28);
+      g_hudPixels.assign(static_cast<size_t>(g_hudW * g_hudH), 0);
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, 0, 0, g_hudW, g_hudH, 0x0A0E18B8u);
+      const int b = std::max(1, P(1));
+      const uint32_t edge = 0x6C8CFF8Cu;
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, 0, 0, g_hudW, b, edge);
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, 0, g_hudH - b, g_hudW, b, edge);
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, 0, b, b, g_hudH - 2 * b, edge);
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, g_hudW - b, b, b, g_hudH - 2 * b, edge);
+      textMid(buf, 8, 14, 16, 0xF0F4FFFFu);
+    } else {
+      const float boxW = 412, headerH = 26, lineH = 17, graphH = 32;
+      const float boxH = 10 + headerH + 1 * lineH + graphH + 8;
+      g_hudW = P(boxW);
+      g_hudH = P(boxH);
+      g_hudPixels.assign(static_cast<size_t>(g_hudW * g_hudH), 0);
+      const uint32_t accent = 0x6C8CFFFFu;
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, 0, 0, g_hudW, g_hudH, 0x0A0E18D1u);
+      const int b = std::max(1, P(1.5f));
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, 0, 0, g_hudW, b, accent);
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, 0, g_hudH - b, g_hudW, b, accent);
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, g_hudW - b, 0, b, g_hudH, accent);
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, 0, 0, P(4), g_hudH, accent);
+      // header: FPS (green / yellow / red), frame time, engine
+      snprintf(buf, sizeof(buf), "%.1f FPS", g_fpsValue);
+      textMid(buf, 12, 18, 18, hudFpsColor(g_fpsValue));
+      snprintf(buf, sizeof(buf), "(%.1fms)  \xE2\x80\xA2  WOLF GLES", g_fpsValue > 0 ? 1000.0f / g_fpsValue : 16.7f);
+      textMid(buf, 12 + 86, 18, 13, 0xE6EEFFFFu);
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, P(12), P(headerH + 4), P(boxW - 24), std::max(1, P(1)),
+                      0xFFFFFF1Fu);
+      snprintf(buf, sizeof(buf), "%dx%d \xE2\x86\x92 %dx%d (%s/%s)", g_gameW, g_gameH, vr.w, vr.h, dm, fl);
+      textMid(buf, 12, headerH + 14, 12, 0xB7C6E6FFu);
+      // frame times of the last 48 frames (0..40 ms), with the 16.7 ms line
+      const float gx = 12, gy = headerH + 14 + lineH - 4, gw = boxW - 24;
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, P(gx), P(gy), P(gw), P(graphH), 0xFFFFFF0Fu);
+      const float maxMs = 40.0f;
+      fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, P(gx), P(gy + graphH - (16.67f / maxMs) * graphH), P(gw),
+                      std::max(1, P(1)), 0x5EF29D59u);
+      const float step = (gw - 2) / 48.0f;
+      for (int i = 0; i < 48; i++) {
+        const float ms = g_frameHist[(g_frameHistHead + i) % 48];
+        if (ms <= 0) continue;
+        const float h = std::max(1.0f, std::min(graphH - 2, (ms / maxMs) * (graphH - 2)));
+        fillOverlayRect(g_hudPixels.data(), g_hudW, g_hudH, P(gx + 1 + i * step), P(gy + graphH - 1 - h),
+                        std::max(1, P(step) - 1), std::max(1, P(h)), hudBarColor(ms));
+      }
+      const int labelPx = P(10);
+      g_font.draw(g_hudPixels.data(), g_hudW, g_hudH, "16.7ms", P(gx + gw - 36), P(gy + 2), labelPx, 0xC8D7F5B8u, 0);
+    }
+  }
+  const float px0 = std::round(10 * k), py0 = std::round(10 * k);
+  drawOverlayBuffer(g_hudW, g_hudH, -1.0f + 2.0f * px0 / g_screenW, 1.0f - 2.0f * (py0 + g_hudH) / g_screenH,
+                    -1.0f + 2.0f * (px0 + g_hudW) / g_screenW, 1.0f - 2.0f * py0 / g_screenH, g_hudPixels.data());
+}
 
 void presentGameAndOverlay() {
   if (g_eglDpy == EGL_NO_DISPLAY) return;
 
   g_fpsFrames++;
   double t = nowMs();
+  if (g_lastPresentMs > 0.0) {
+    g_frameHist[g_frameHistHead] = static_cast<float>(t - g_lastPresentMs);
+    g_frameHistHead = (g_frameHistHead + 1) % 48;
+  }
+  g_lastPresentMs = t;
   if (g_fpsLastMs == 0.0) g_fpsLastMs = t;
   else if (t - g_fpsLastMs >= 500.0) {
     g_fpsValue = static_cast<float>(g_fpsFrames * 1000.0 / (t - g_fpsLastMs));
@@ -870,19 +975,7 @@ void presentGameAndOverlay() {
                       fm == FilterMode::Crisp ? GL_NEAREST : GL_LINEAR);
   }
 
-  if (g_showPerfHud && !g_quickMenuOpen) {
-    int hw = 250, hh = 34;
-    g_uiPixels.assign(static_cast<size_t>(hw * hh), 0);
-    fillOverlayRect(g_uiPixels.data(), hw, hh, 0, 0, hw, hh, 0x0D1220D8u);
-    char buf[96];
-    snprintf(buf, sizeof(buf), "%.0f FPS  \xE2\x80\xA2  %dx%d  WOLF", g_fpsValue, g_gameW, g_gameH);
-    g_font.draw(g_uiPixels.data(), hw, hh, buf, 12, 7, 15, 0x8EF5B8FFu, 0);
-    float x0 = -1.0f + 2.0f * (16.0f / SCREEN_W);
-    float x1 = -1.0f + 2.0f * ((16.0f + hw) / SCREEN_W);
-    float y1 = 1.0f - 2.0f * (14.0f / SCREEN_H);
-    float y0 = 1.0f - 2.0f * ((14.0f + hh) / SCREEN_H);
-    drawOverlayBuffer(hw, hh, x0, y0, x1, y1);
-  }
+  if (g_hudMode != 0 && !g_quickMenuOpen) drawPerfHud(vr, t);
 
   if (!g_quickMenuOpen && g_minusHoldProgress > 0.0f) {
     int hw = 300, hh = 46;
@@ -905,15 +998,51 @@ void presentGameAndOverlay() {
     g_uiPixels.assign(static_cast<size_t>(SCREEN_W * SCREEN_H), 0);
     fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, 0, 0, SCREEN_W, SCREEN_H, 0x070A12B8u);
 
+    if (g_quickMenuPage == 1) {
+      const int rows = controlsRowCount();
+      const int mw = QUICK_MENU_W, mh = 74 + rows * CONTROLS_ROW_H + 50;
+      const int mx = (SCREEN_W - mw) / 2, my = (SCREEN_H - mh) / 2;
+      fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx - 2, my - 2, mw + 4, mh + 4, 0x5C7CFAFFu);
+      fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx, my, mw, mh, 0x141A29FAu);
+      g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H, "Controls", mx + 28, my + 20, 23, 0xFFFFFFFFu, 0);
+      g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H, "(-) always opens this menu", mx + mw - 28, my + 24, 15,
+                  0x8FA6D8FFu, 2);
+      fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx + 24, my + 58, mw - 48, 1, 0x2A3654FFu);
+      for (int i = 0; i < rows; i++) {
+        const int ry = my + 70 + i * CONTROLS_ROW_H;
+        const bool sel = i == g_controlsSel;
+        fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx + 24, ry, mw - 48, CONTROLS_ROW_H - 4,
+                        sel ? 0x35539EFFu : 0x1C2438FFu);
+        g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H, controlsRowText(i).c_str(), mx + 42, ry + 7, 17,
+                    sel ? 0xFFFFFFFFu : 0xD2DCF2FFu, 0);
+      }
+      g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H,
+                  "Left/Right or A: Change   \xE2\x80\xA2   X: Default   \xE2\x80\xA2   B: Back",
+                  mx + mw / 2, my + mh - 32, 14, 0x7D90B8FFu, 1);
+      drawOverlayBuffer(SCREEN_W, SCREEN_H, -1.0f, -1.0f, 1.0f, 1.0f);
+      eglSwapBuffers(g_eglDpy, g_eglSurf);
+      g_gameFrameDirty = false;
+      if (wasScissor) glEnable(GL_SCISSOR_TEST);
+      glBindFramebuffer(GL_FRAMEBUFFER, g_wasmFbo ? g_wasmFbo : g_gameFbo);
+      return;
+    }
+
     int mw = QUICK_MENU_W, mh = QUICK_MENU_H;
     int mx = (SCREEN_W - mw) / 2, my = (SCREEN_H - mh) / 2;
     fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx - 2, my - 2, mw + 4, mh + 4, 0x5C7CFAFFu);
     fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx, my, mw, mh, 0x141A29FAu);
 
-    g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H, "WOLF RPG Quick Menu", mx + 28, my + 20, 23, 0xFFFFFFFFu, 0);
-    char sub[128];
-    snprintf(sub, sizeof(sub), "%.0f FPS  \xE2\x80\xA2  Native %dx%d", g_fpsValue, g_gameW, g_gameH);
-    g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H, sub, mx + mw - 28, my + 24, 15, 0x8FA6D8FFu, 2);
+    // "<game> - Switch 2 (WOLF)", as in the other engines' Quick Menus (the folder name; at most 30 characters)
+    std::string name = g_gameDir.substr(g_gameDir.rfind('/') + 1);
+    {
+      size_t chars = 0, cut = std::string::npos;
+      for (size_t i = 0; i < name.size(); i++) {
+        if ((static_cast<unsigned char>(name[i]) & 0xC0) != 0x80 && ++chars == 31) { cut = i; break; }
+      }
+      if (cut != std::string::npos) name = name.substr(0, cut) + "...";
+    }
+    const std::string title = name + " - Switch 2 (WOLF)";
+    g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H, title.c_str(), mx + 28, my + 20, 23, 0xFFFFFFFFu, 0);
     fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx + 24, my + 58, mw - 48, 1, 0x2A3654FFu);
 
     const char* scaleLabel = (g_scaleMode == ScaleMode::Fit)
@@ -922,17 +1051,20 @@ void presentGameAndOverlay() {
     const char* filtLabel = g_filterMode == FilterMode::Sharp ? "Scaling Filter: Sharp"
         : (g_filterMode == FilterMode::Smooth ? "Scaling Filter: Smooth (Bilinear)" : "Scaling Filter: Crisp (Nearest)");
     const char* inputLabel = g_inputMode == InputMode::Gamepad ? "Input: Gamepad" : "Input: Keyboard";
-    const char* hudLabel = g_showPerfHud ? "Performance HUD: On" : "Performance HUD: Off";
+    const std::string hudLabelText = std::string("Performance HUD: ") + hudModeLabel();
+    const char* hudLabel = hudLabelText.c_str();
 
+    // Same order as in the other engines (executeQuickMenuAction uses these indices)
     const char* items[QUICK_MENU_COUNT] = {
         "Resume Game",
         scaleLabel,
         filtLabel,
         inputLabel,
+        "Controls...",
         hudLabel,
-        "Soft Reset Game (F12)",
+        "Soft Reset (Title Screen)",
         g_returnNro.empty() ? "Return to Game Select (N/A)" : "Return to Game Select",
-        "Exit to Homebrew Menu",
+        "Exit to hbmenu (kaiHEN)",
     };
 
     for (int i = 0; i < QUICK_MENU_COUNT; i++) {
@@ -944,9 +1076,10 @@ void presentGameAndOverlay() {
                   sel ? 0xFFFFFFFFu : 0xD2DCF2FFu, 0);
     }
 
-    g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H,
-                "A: Confirm   \xE2\x80\xA2   B / Minus (-): Resume",
-                mx + mw / 2, my + mh - 32, 14, 0x7D90B8FFu, 1);
+    char foot[160];
+    snprintf(foot, sizeof(foot), "A: Confirm  \xE2\x80\xA2  B / Minus: Resume  \xE2\x80\xA2  %.0f FPS  \xE2\x80\xA2  Native %dx%d",
+             g_fpsValue, g_gameW, g_gameH);
+    g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H, foot, mx + mw / 2, my + mh - 32, 14, 0x7D90B8FFu, 1);
 
     drawOverlayBuffer(SCREEN_W, SCREEN_H, -1.0f, -1.0f, 1.0f, 1.0f);
   }
@@ -1170,25 +1303,217 @@ void executeQuickMenuAction(int idx) {
     case 1: g_scaleMode = static_cast<ScaleMode>((static_cast<int>(g_scaleMode) + 1) % 3); break;
     case 2: g_filterMode = static_cast<FilterMode>((static_cast<int>(g_filterMode) + 1) % 3); break;
     case 3: toggleInputMode(); break;
-    case 4: g_showPerfHud = !g_showPerfHud; break;
+    case 4:
+      g_quickMenuPage = 1;
+      g_controlsSel = 0;
+      break;
     case 5:
+      g_hudMode = (g_hudMode + 1) % 3;
+      g_showPerfHud = g_hudMode != 0;
+      g_hudKey.clear();
+      break;
+    case 6:
       g_quickMenuOpen = false;
       emitKeyEvent(true, 123, "F12", "F12", false, false);
       g_pendingF12ReleaseFrames = 3;
       break;
-    case 6:
+    case 7:
       if (!g_returnNro.empty()) {
         g_returnToLauncher = true;
         g_shouldExit = true;
         g_quickMenuOpen = false;
       }
       break;
-    case 7:
+    case 8:
       g_returnToLauncher = false;
       g_shouldExit = true;
       g_quickMenuOpen = false;
       break;
   }
+}
+
+// ---- Per-game button map from the launcher's game settings: sw2rpgmgl.json "buttons": {"A": "B", "ZL": "None"} ----
+// Each listed button does what the named one does ("None": nothing). Minus (Quick Menu) is never remapped.
+struct ButtonMapEntry {
+  const char* name;
+  u64 bit;
+};
+const ButtonMapEntry kButtonMapEntries[] = {
+    {"A", HidNpadButton_A},      {"B", HidNpadButton_B},          {"X", HidNpadButton_X},
+    {"Y", HidNpadButton_Y},      {"L", HidNpadButton_L},          {"R", HidNpadButton_R},
+    {"ZL", HidNpadButton_ZL},    {"ZR", HidNpadButton_ZR},        {"Plus", HidNpadButton_Plus},
+    {"LStick", HidNpadButton_StickL}, {"RStick", HidNpadButton_StickR},
+};
+constexpr int kButtonMapCount = sizeof(kButtonMapEntries) / sizeof(kButtonMapEntries[0]);
+int g_buttonMap[kButtonMapCount];  // index of the button it acts as, -1 = nothing
+bool g_buttonMapActive = false;
+
+int buttonMapIndex(const std::string& n) {
+  for (int i = 0; i < kButtonMapCount; i++) if (n == kButtonMapEntries[i].name) return i;
+  return -2;
+}
+
+const char* const kButtonMapLabels[] = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "L3", "R3"};
+
+// Reads the game's settings file; false when it is there but is not a JSON object (it is then never written).
+bool readGameSettings(const std::string& gameDir, sw2json::JVal& root, std::string& source) {
+  root = sw2json::JVal{};
+  root.type = sw2json::JVal::Obj;
+  source.clear();
+  for (const char* name : {"/sw2rpgmgl.json", "/mv-loader.json"}) {
+    FILE* fp = fopen((gameDir + name).c_str(), "rb");
+    if (!fp) continue;
+    std::string text;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0 && text.size() < 256 * 1024) text.append(buf, n);
+    fclose(fp);
+    source = gameDir + name;
+    sw2json::JVal v;
+    if (!sw2json::parseJson(text, v) || v.type != sw2json::JVal::Obj) return false;
+    root = std::move(v);
+    return true;
+  }
+  return true;
+}
+
+void loadButtonMap(const std::string& gameDir) {
+  for (int i = 0; i < kButtonMapCount; i++) g_buttonMap[i] = i;
+  g_buttonMapActive = false;
+  sw2json::JVal root;
+  std::string source;
+  if (!readGameSettings(gameDir, root, source)) {
+    logMsg("[buttons] %s is not valid JSON; buttons not changed", source.c_str());
+    return;
+  }
+  const sw2json::JVal* b = sw2json::jsonGet(root, "buttons");
+  if (b && b->type == sw2json::JVal::Obj) {
+    for (const auto& [key, val] : b->obj) {
+      if (val.type != sw2json::JVal::Str) continue;
+      const int p = buttonMapIndex(key);
+      const int l = val.s == "None" ? -1 : buttonMapIndex(val.s);
+      if (p < 0 || l == -2) continue;
+      g_buttonMap[p] = l;
+      if (l != p) g_buttonMapActive = true;
+    }
+  }
+  if (g_buttonMapActive) {
+    std::string desc;
+    for (int k = 0; k < kButtonMapCount; k++) {
+      if (g_buttonMap[k] == k) continue;
+      desc += std::string(desc.empty() ? "" : ", ") + kButtonMapEntries[k].name + "->" +
+              (g_buttonMap[k] < 0 ? "None" : kButtonMapEntries[g_buttonMap[k]].name);
+    }
+    logMsg("[buttons] per-game button map: %s", desc.c_str());
+  }
+}
+
+// Writes the current map into the game's sw2rpgmgl.json, keeping the rest of it.
+void saveButtonMap() {
+  sw2json::JVal root;
+  std::string source;
+  if (!readGameSettings(g_gameDir, root, source)) {
+    logMsg("[buttons] %s is not valid JSON; not saved", source.c_str());
+    return;
+  }
+  sw2json::JVal buttons;
+  buttons.type = sw2json::JVal::Obj;
+  g_buttonMapActive = false;
+  for (int k = 0; k < kButtonMapCount; k++) {
+    if (g_buttonMap[k] == k) continue;
+    g_buttonMapActive = true;
+    sw2json::JVal v;
+    v.type = sw2json::JVal::Str;
+    v.s = g_buttonMap[k] < 0 ? "None" : kButtonMapEntries[g_buttonMap[k]].name;
+    sw2json::jsonSet(buttons, kButtonMapEntries[k].name, std::move(v));
+  }
+  if (buttons.obj.empty()) sw2json::jsonRemove(root, "buttons");
+  else sw2json::jsonSet(root, "buttons", std::move(buttons));
+  const std::string path = g_gameDir + "/sw2rpgmgl.json";
+  const std::string oldPath = g_gameDir + "/mv-loader.json";
+  if (root.obj.empty()) {
+    remove(path.c_str());
+  } else {
+    std::string out;
+    sw2json::jsonWrite(out, root, 0);
+    out += '\n';
+    const std::string tmp = path + ".tmp";
+    FILE* fp = fopen(tmp.c_str(), "wb");
+    if (!fp) { logMsg("[buttons] could not write %s", path.c_str()); return; }
+    bool ok = fwrite(out.data(), 1, out.size(), fp) == out.size();
+    ok = fclose(fp) == 0 && ok;
+    if (!ok) { remove(tmp.c_str()); logMsg("[buttons] could not write %s", path.c_str()); return; }
+    remove(path.c_str());
+    rename(tmp.c_str(), path.c_str());
+  }
+  if (source == oldPath) remove(oldPath.c_str());
+  logMsg("[buttons] saved the button map");
+}
+
+int controlsRowCount() { return kButtonMapCount + 2; }
+
+std::string controlsRowText(int row) {
+  if (row == kButtonMapCount) return "Reset Controls to Default";
+  if (row == kButtonMapCount + 1) return "Back";
+  const int t = g_buttonMap[row];
+  std::string v = t == row ? "Default" : (t < 0 ? "Nothing" : kButtonMapLabels[t]);
+  if (row == g_controlsSel) v = "<  " + v + "  >";
+  return std::string(kButtonMapLabels[row]) + ":   " + v;
+}
+
+void changeControl(int dir) {
+  if (g_controlsSel >= kButtonMapCount) return;
+  // the button itself, the others, then "Nothing" (-1, stored at index kButtonMapCount)
+  int idx = g_buttonMap[g_controlsSel] < 0 ? kButtonMapCount : g_buttonMap[g_controlsSel];
+  idx = (idx + dir + kButtonMapCount + 1) % (kButtonMapCount + 1);
+  g_buttonMap[g_controlsSel] = idx == kButtonMapCount ? -1 : idx;
+  saveButtonMap();
+}
+
+// Controls page input (real buttons); B or "Back" returns to the main page.
+void controlsPageInput(u64 down, bool tapped, int tx, int ty) {
+  const int rows = controlsRowCount();
+  const int mh = 74 + rows * CONTROLS_ROW_H + 50;
+  const int mx = (SCREEN_W - QUICK_MENU_W) / 2, my = (SCREEN_H - mh) / 2;
+  bool activate = false;
+  if (tapped) {
+    for (int i = 0; i < rows; i++) {
+      const int ry = my + 70 + i * CONTROLS_ROW_H;
+      if (tx >= mx + 24 && tx <= mx + QUICK_MENU_W - 24 && ty >= ry && ty < ry + CONTROLS_ROW_H) {
+        g_controlsSel = i;
+        activate = true;
+      }
+    }
+  }
+  if (down & HidNpadButton_B) { g_quickMenuPage = 0; return; }
+  if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) g_controlsSel = (g_controlsSel + rows - 1) % rows;
+  if (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) g_controlsSel = (g_controlsSel + 1) % rows;
+  if (down & (HidNpadButton_Left | HidNpadButton_StickLLeft)) changeControl(-1);
+  if (down & (HidNpadButton_Right | HidNpadButton_StickLRight)) changeControl(1);
+  if ((down & HidNpadButton_X) && g_controlsSel < kButtonMapCount && g_buttonMap[g_controlsSel] != g_controlsSel) {
+    g_buttonMap[g_controlsSel] = g_controlsSel;
+    saveButtonMap();
+  }
+  if ((down & HidNpadButton_A) || activate) {
+    if (g_controlsSel == kButtonMapCount) {
+      for (int k = 0; k < kButtonMapCount; k++) g_buttonMap[k] = k;
+      saveButtonMap();
+    } else if (g_controlsSel == kButtonMapCount + 1) {
+      g_quickMenuPage = 0;
+    } else {
+      changeControl(1);
+    }
+  }
+}
+
+u64 applyButtonMap(u64 bits) {
+  if (!g_buttonMapActive) return bits;
+  u64 out = bits;
+  for (int i = 0; i < kButtonMapCount; i++) out &= ~kButtonMapEntries[i].bit;
+  for (int p = 0; p < kButtonMapCount; p++) {
+    if ((bits & kButtonMapEntries[p].bit) && g_buttonMap[p] >= 0) out |= kButtonMapEntries[g_buttonMap[p]].bit;
+  }
+  return out;
 }
 
 void pollSwitchInput() {
@@ -1206,6 +1531,9 @@ void pollSwitchInput() {
     if (std::abs(s.x) > std::abs(stickR.x)) stickR.x = s.x;
     if (std::abs(s.y) > std::abs(stickR.y)) stickR.y = s.y;
   }
+  const u64 rawDown = kDown;  // the Quick Menu uses the real buttons, so a map can never lock it
+  kDown = applyButtonMap(kDown);
+  kHeld = applyButtonMap(kHeld);
   // Neutral unless this poll reaches the gamepad branch at the end (Quick Menu closed, gamepad mode).
   g_gamepad = {};
   if (g_quickMenuOpen) g_suppressedButtons = kHeld;
@@ -1247,6 +1575,7 @@ void pollSwitchInput() {
         g_minusHoldProgress = 0.0f;
         g_quickMenuOpen = true;
         g_quickMenuSel = 0;
+        g_quickMenuPage = 0;
         releaseAllHeldKeys();
         return;
       }
@@ -1259,14 +1588,19 @@ void pollSwitchInput() {
   int ty = touchDown ? static_cast<int>(ts.touches[0].y) : 0;
 
   if (g_quickMenuOpen) {
-    if (kDown & HidNpadButton_B) { g_quickMenuOpen = false; return; }
-    if (kDown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
+    if (g_quickMenuPage == 1) {
+      controlsPageInput(rawDown, touchDown && !g_prevTouchDown, tx, ty);
+      g_prevTouchDown = touchDown;
+      return;
+    }
+    if (rawDown & HidNpadButton_B) { g_quickMenuOpen = false; return; }
+    if (rawDown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
       g_quickMenuSel = (g_quickMenuSel + QUICK_MENU_COUNT - 1) % QUICK_MENU_COUNT;
     }
-    if (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
+    if (rawDown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
       g_quickMenuSel = (g_quickMenuSel + 1) % QUICK_MENU_COUNT;
     }
-    if (kDown & HidNpadButton_A) { executeQuickMenuAction(g_quickMenuSel); return; }
+    if (rawDown & HidNpadButton_A) { executeQuickMenuAction(g_quickMenuSel); return; }
     if (touchDown && !g_prevTouchDown) {
       int mw = QUICK_MENU_W, mh = QUICK_MENU_H;
       int mx = (SCREEN_W - mw) / 2, my = (SCREEN_H - mh) / 2;
@@ -1624,7 +1958,8 @@ void w2c_env_0x5Ftzset_js(struct w2c_env*, u32 tzP, u32 dlP, u32 stdP, u32 dstP)
 u32 w2c_env_0x5Fsetitimer_js(struct w2c_env*, u32, f64) { return 0; }
 
 // --- WolfVfs-backed POSIX / WASI / mmap Syscalls ---
-static void flushOpenFd(OpenFd& f) {
+static void flushOpenFd(OpenFd& f, bool close = false) {
+  if (f.persist && !close) return;
   if (f.writable && f.dirty) {
     g_vfs.writeMemFile(f.normVPath, f.rwBuf.data(), f.rwBuf.size());
     f.dirty = false;
@@ -1675,6 +2010,7 @@ u32 w2c_env_0x5F_syscall_chdir(struct w2c_env*, u32 pathP) {
 }
 
 u32 w2c_env_0x5F_syscall_openat(struct w2c_env*, u32 dirfd, u32 pathP, u32 flags, u32) {
+  if (wasmCStr(pathP).empty()) return static_cast<u32>(-44);  // like in a browser; it used to open a folder
   std::string vpath = resolveAtVPath(static_cast<s32>(dirfd), pathP);
   const u32 acc = flags & 3u;
   const bool wantWrite = (acc != 0u) || ((flags & 0100u) != 0u) || ((flags & 01000u) != 0u);
@@ -1683,8 +2019,11 @@ u32 w2c_env_0x5F_syscall_openat(struct w2c_env*, u32 dirfd, u32 pathP, u32 flags
   wolf::VfsStat st {};
   bool exists = g_vfs.statPath(vpath, st);
 
+  if (exists && (flags & 0100u) && (flags & 0200u)) return static_cast<u32>(-20);  // O_CREAT|O_EXCL: EEXIST
+  if (exists && st.isDir && acc != 0u) return static_cast<u32>(-31);                // EISDIR
   if (wantDir || (exists && st.isDir)) {
-    if (!exists || !st.isDir) return static_cast<u32>(-44);
+    if (!exists) return static_cast<u32>(-44);
+    if (!st.isDir) return static_cast<u32>(-54);  // ENOTDIR
     OpenFd ofd {};
     ofd.normVPath = vpath;
     ofd.isDir = true;
@@ -1727,6 +2066,18 @@ u32 w2c_env_0x5F_syscall_openat(struct w2c_env*, u32 dirfd, u32 pathP, u32 flags
   OpenFd ofd {};
   ofd.normVPath = vpath;
   ofd.writable = true;
+  {
+    std::string hostPath;
+    ofd.persist = g_vfs.isPersistentSavePath(vpath, hostPath);
+  }
+  std::string lowV = vpath;
+  for (char& ch : lowV) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+  if (!exists && !ofd.persist && lowV.find("save") == std::string::npos && g_seenWrites.size() < 32 &&
+      !g_seenWrites.count(vpath)) {
+    // files a game creates outside its saves stay in memory only; log them to see which games do it
+    g_seenWrites.insert(vpath);
+    logMsg("[vfs] new file: %s", vpath.c_str());
+  }
   if (exists && !(flags & 01000u)) {
     auto prev = g_vfs.readFile(vpath);
     if (prev) ofd.rwBuf = *prev;
@@ -1734,13 +2085,14 @@ u32 w2c_env_0x5F_syscall_openat(struct w2c_env*, u32 dirfd, u32 pathP, u32 flags
     ofd.dirty = true;
   }
   if (flags & 02000u) ofd.pos = static_cast<int64_t>(ofd.rwBuf.size());
-  flushOpenFd(ofd);
+  flushOpenFd(ofd, !exists);  // a new save is created now (empty), the old one stays until the new data is complete
   int fd = g_nextFd++;
   g_fds.emplace(fd, std::move(ofd));
   return static_cast<u32>(fd);
 }
 
 u32 w2c_env_0x5F_syscall_stat64(struct w2c_env*, u32 pathP, u32 bufP) {
+  if (wasmCStr(pathP).empty()) return static_cast<u32>(-44);
   wolf::VfsStat st {};
   if (!g_vfs.statPath(normalizeVPath(wasmCStr(pathP)), st)) return static_cast<u32>(-44);
   writeVfsStatToWasm(bufP, st);
@@ -1756,7 +2108,9 @@ u32 w2c_env_0x5F_syscall_fstat64(struct w2c_env*, u32 fd, u32 bufP) {
   if (it == g_fds.end()) return static_cast<u32>(-8);
   flushOpenFd(it->second);
   wolf::VfsStat st {};
-  if (!g_vfs.statPath(it->second.normVPath, st)) {
+  if (it->second.persist && it->second.writable && g_vfs.statPath(it->second.normVPath, st)) {
+    st.size = it->second.rwBuf.size();
+  } else if (!g_vfs.statPath(it->second.normVPath, st)) {
     if (!it->second.isDir) {
       st.dev = 2;
       st.ino = wolf::fnv1a64(it->second.normVPath);
@@ -1770,7 +2124,11 @@ u32 w2c_env_0x5F_syscall_fstat64(struct w2c_env*, u32 fd, u32 bufP) {
   return 0;
 }
 
-u32 w2c_env_0x5F_syscall_newfstatat(struct w2c_env*, u32 dirfd, u32 pathP, u32 bufP, u32) {
+u32 w2c_env_0x5F_syscall_newfstatat(struct w2c_env* env, u32 dirfd, u32 pathP, u32 bufP, u32 flags) {
+  if (wasmCStr(pathP).empty()) {
+    return (flags & 0x1000u) ? w2c_env_0x5F_syscall_fstat64(env, dirfd, bufP)  // AT_EMPTY_PATH
+                             : static_cast<u32>(-44);
+  }
   wolf::VfsStat st {};
   if (!g_vfs.statPath(resolveAtVPath(static_cast<s32>(dirfd), pathP), st)) return static_cast<u32>(-44);
   writeVfsStatToWasm(bufP, st);
@@ -1913,7 +2271,7 @@ u32 w2c_wasi__snapshot__preview1_fd_seek(struct w2c_wasi__snapshot__preview1*,
 u32 w2c_wasi__snapshot__preview1_fd_close(struct w2c_wasi__snapshot__preview1*, u32 fd) {
   auto it = g_fds.find(static_cast<int>(fd));
   if (it != g_fds.end()) {
-    flushOpenFd(it->second);
+    flushOpenFd(it->second, true);
     g_fds.erase(it);
   }
   return 0;
@@ -2420,6 +2778,7 @@ int main(int argc, char* argv[]) {
   logMsg("selfNro:     %s", g_selfNro.c_str());
   logMsg("launcherDir: %s", g_launcherDir.c_str());
   logMsg("gameDir:     %s", g_gameDir.c_str());
+  loadButtonMap(g_gameDir);
   logMsg("returnNro:   %s", g_returnNro.c_str());
   logMsg("projectId:   %s", g_projectId.c_str());
 
@@ -2503,7 +2862,7 @@ int main(int argc, char* argv[]) {
          g_returnToLauncher ? 1 : 0);
 
   for (auto& [fd, ofd] : g_fds) {
-    flushOpenFd(ofd);
+    flushOpenFd(ofd, true);
   }
   g_fds.clear();
   g_vfs.shutdown();

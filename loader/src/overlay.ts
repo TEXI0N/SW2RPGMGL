@@ -7,6 +7,7 @@ import type { InputBridge } from './input';
 import { getSwitch, log } from './log';
 import { outputLabel, toggleOutputSize, uiScale } from './output-size';
 import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode, type PerfHudSnapshot } from './perf-hud';
+import { createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys } from './quick-menu-ui';
 
 export interface OverlayController {
   isOpen(): boolean;
@@ -54,10 +55,10 @@ export function createOverlay(
   let hudMode: HudMode = 'off';
   let selected = 0;
 
-  let prevUp = false;
-  let prevDown = false;
-  let prevA = false;
-  let prevB = false;
+  let page: 'main' | 'controls' = 'main';
+  const controls = createControlsPage(game.gameDir, log);
+  // keys held when the menu opened (or on the last frame) do nothing until released
+  let prevKeys = { up: true, down: true, left: true, right: true, a: true, b: true, x: true };
 
   // Rolling FPS counter (for Basic HUD & fallback)
   let fpsFrames = 0;
@@ -114,9 +115,9 @@ export function createOverlay(
     };
   }
 
-  function drawHud(ctx: any) {
+  function drawHud(ctx: any, ui = 1) {
     if (hudMode === 'off') return;
-    drawPerfHud(ctx, hudMode, buildHudSnapshot());
+    drawPerfHud(ctx, hudMode, buildHudSnapshot(), ui);
   }
 
   // The HUD only occupies the top-left corner, so it is rasterized into a small cached canvas that is
@@ -141,12 +142,13 @@ export function createOverlay(
     return `basic|${fpsDisplay}|${host.getDisplayMode()}`;
   }
 
-  /** Returns the cached HUD canvas, redrawing it only when its content key changed. */
-  function renderHudCached(maxW: number): { canvas: any; changed: boolean } | null {
+  /** Returns the cached HUD canvas (at `ui` pixels per 720p unit), redrawn only when its content changed. */
+  function renderHudCached(ui: number): { canvas: any; changed: boolean } | null {
     if (hudMode === 'off' || typeof OffscreenCanvas === 'undefined') return null;
-    const w = Math.max(64, Math.min(HUD_MAX_W, maxW | 0));
-    if (!hudCanvas || hudCanvas.width !== w) {
-      hudCanvas = new OffscreenCanvas(w, HUD_MAX_H);
+    const w = Math.ceil(HUD_MAX_W * ui);
+    const h = Math.ceil(HUD_MAX_H * ui);
+    if (!hudCanvas || hudCanvas.width !== w || hudCanvas.height !== h) {
+      hudCanvas = new OffscreenCanvas(w, h);
       hudCtx = hudCanvas.getContext('2d');
       hudKey = '';
     }
@@ -155,7 +157,7 @@ export function createOverlay(
     if (key === hudKey) return { canvas: hudCanvas, changed: false };
     hudKey = key;
     hudCtx.clearRect(0, 0, hudCanvas.width, hudCanvas.height);
-    drawHud(hudCtx);
+    drawHud(hudCtx, ui);
     return { canvas: hudCanvas, changed: true };
   }
 
@@ -163,11 +165,9 @@ export function createOverlay(
     if (open === next) return;
     open = next;
     input.setOverlayOpen(open);
+    page = 'main';
     if (open) {
-      prevUp = true;
-      prevDown = true;
-      prevA = true;
-      prevB = true;
+      prevKeys = { up: true, down: true, left: true, right: true, a: true, b: true, x: true };
     } else {
       host.markLetterboxDirty();
     }
@@ -197,6 +197,13 @@ export function createOverlay(
         run: () => {
           toggleOutputSize();
           lastGlKey = '';
+        },
+      },
+      {
+        label: 'Controls…',
+        run: () => {
+          page = 'controls';
+          controls.reset();
         },
       },
       {
@@ -230,100 +237,67 @@ export function createOverlay(
     ];
   }
 
-  function drawMenu(ctx: any) {
-    const ui = uiScale(ctx.canvas);
-    const sw = (ctx.canvas?.width || 1280) / ui;
-    const sh = (ctx.canvas?.height || 720) / ui;
-    const list = items();
-
-    ctx.save();
-    if (ui !== 1) ctx.scale(ui, ui);
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
-    ctx.fillRect(0, 0, sw, sh);
-
-    const boxW = 580;
-    const rowH = 42;
-    const boxH = 112 + list.length * rowH + 62;
-    const bx = Math.floor((sw - boxW) / 2);
-    const by = Math.floor((sh - boxH) / 2);
-
-    ctx.fillStyle = '#141926';
-    ctx.fillRect(bx, by, boxW, boxH);
-    ctx.strokeStyle = '#5c7cfa';
-    ctx.lineWidth = 3;
-    ctx.strokeRect(bx, by, boxW, boxH);
-
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '23px sans-serif';
-    ctx.textBaseline = 'top';
-    const headerTitle = `${game.title} — Switch 2`;
-    ctx.fillText(headerTitle.length > 42 ? headerTitle.slice(0, 41) + '…' : headerTitle, bx + 28, by + 20);
-
-    ctx.fillStyle = '#9aa8c7';
-    ctx.font = '13px sans-serif';
-    ctx.fillText('A: Confirm  •  B / Minus: Resume  •  X: Menu  •  Y: Dash  •  ZL/ZR: Plugin Hotkeys', bx + 28, by + 56);
-
-    for (let i = 0; i < list.length; i++) {
-      const y = by + 98 + i * rowH;
-      if (i === selected) {
-        ctx.fillStyle = 'rgba(92, 124, 250, 0.32)';
-        ctx.fillRect(bx + 20, y - 5, boxW - 40, 35);
-      }
-      ctx.fillStyle = i === selected ? '#ffffff' : '#c7d1e8';
-      ctx.font = i === selected ? '19px sans-serif' : '18px sans-serif';
-      ctx.fillText(`${i === selected ? '> ' : '  '}${list[i].label}`, bx + 32, y + 3);
+  /** ui: canvas pixels per 720p unit (the screen canvas: uiScale; the game canvas in WebGL: gameCanvasUiScale). */
+  function drawMenu(ctx: any, ui: number) {
+    const w = ctx.canvas?.width || 1280;
+    const h = ctx.canvas?.height || 720;
+    const accent = '#5c7cfa';
+    const highlight = 'rgba(92, 124, 250, 0.32)';
+    if (page === 'controls') {
+      drawQuickMenuPanel(ctx, w, h, ui, controls.panel(accent, highlight));
+      return;
     }
-
-    ctx.fillStyle = '#7f8ca8';
-    ctx.font = '13px sans-serif';
-    const saveFooter = `Saves: ${game.saveDir}/`;
-    ctx.fillText(saveFooter.length > 74 ? saveFooter.slice(0, 73) + '…' : saveFooter, bx + 28, by + boxH - 32);
-    ctx.restore();
+    drawQuickMenuPanel(ctx, w, h, ui, {
+      title: `${game.title} - Switch 2 (MV)`,
+      hint: 'A: Confirm  •  B / Minus: Resume  •  X: Menu  •  Y: Dash  •  ZL/ZR: Plugin Hotkeys',
+      rows: items().map((it) => it.label),
+      selected,
+      footer: `Saves: ${game.saveDir}/`,
+      accent,
+      highlight,
+    });
   }
 
-  let glCanvas: any = null;
-  let glCtx2d: any = null;
-  let glTex: any = null;
-  let glSprite: any = null;
-  let glContainer: any = null;
+  // WebGL games: the menu and the hold hint are drawn at screen resolution and shown over the whole screen
+  let screenOverlay: ReturnType<typeof createScreenOverlay> | null = null;
   let lastGlKey = '';
 
-  let hudGlTex: any = null;
-  let hudGlContainer: any = null;
-  let hudGlSource: any = null;
-
-  function ensureGlHudLayer(source: any): boolean {
-    const PIXI = (globalThis as any).PIXI;
-    if (!PIXI || !source) return false;
-    if (hudGlSource !== source || !hudGlTex || !hudGlContainer) {
-      const isPixiV5Plus = /^([5-9]|\d{2,})\./.test(String(PIXI.VERSION ?? ''));
-      hudGlTex = !isPixiV5Plus && typeof PIXI.Texture?.fromCanvas === 'function'
-        ? PIXI.Texture.fromCanvas(source)
-        : PIXI.Texture.from(source);
-      const spr = new PIXI.Sprite(hudGlTex);
-      hudGlContainer = new PIXI.Container();
-      hudGlContainer.addChild(spr);
-      hudGlSource = source;
+  /** Draws (when `key` changed) and shows the screen-sized overlay. */
+  function renderScreenOverlay(renderer: any, gw: number, gh: number, key: string, draw: (ctx: any, ui: number) => void) {
+    const gl = host.getWebGLContext();
+    const sw = gl?.drawingBufferWidth || (globalThis as any).screen?.width || 1280;
+    const sh = gl?.drawingBufferHeight || (globalThis as any).screen?.height || 720;
+    screenOverlay ??= createScreenOverlay((globalThis as any).PIXI);
+    const so = screenOverlay.canvasFor(sw, sh);
+    if (!so) return;
+    if (so.fresh || key !== lastGlKey) {
+      lastGlKey = key;
+      so.ctx.clearRect(0, 0, sw, sh);
+      draw(so.ctx, sw / 1280);
+      screenOverlay.upload();
     }
-    return true;
+    try { screenOverlay.render(renderer, gl, gw, gh, sw, sh); } catch { /* ignore */ }
   }
 
-  function ensureGlOverlay(gw: number, gh: number): boolean {
-    const PIXI = (globalThis as any).PIXI;
-    if (!PIXI) return false;
-    if (!glCanvas || glCanvas.width !== gw || glCanvas.height !== gh) {
-      glCanvas = new OffscreenCanvas(gw, gh);
-      glCtx2d = glCanvas.getContext('2d');
-      const isPixiV5Plus = /^([5-9]|\d{2,})\./.test(String(PIXI.VERSION ?? ''));
-      glTex = !isPixiV5Plus && typeof PIXI.Texture?.fromCanvas === 'function'
-        ? PIXI.Texture.fromCanvas(glCanvas)
-        : PIXI.Texture.from(glCanvas);
-      glSprite = new PIXI.Sprite(glTex);
-      glContainer = new PIXI.Container();
-      glContainer.addChild(glSprite);
-      lastGlKey = '';
+  // WebGL games: the HUD at screen resolution in the top-left corner
+  let hudOverlay: ReturnType<typeof createScreenOverlay> | null = null;
+  function renderHudOverlay(renderer: any, gw: number, gh: number) {
+    const gl = host.getWebGLContext();
+    const sw = gl?.drawingBufferWidth || (globalThis as any).screen?.width || 1280;
+    const sh = gl?.drawingBufferHeight || (globalThis as any).screen?.height || 720;
+    const ui = sw / 1280;
+    hudOverlay ??= createScreenOverlay((globalThis as any).PIXI);
+    const so = hudOverlay.canvasFor(Math.ceil(HUD_MAX_W * ui), Math.ceil(HUD_MAX_H * ui));
+    if (!so) return;
+    if (so.fresh) hudKey = '';
+    const key = hudContentKey();
+    if (key !== hudKey) {
+      hudKey = key;
+      so.ctx.clearRect(0, 0, so.canvas.width, so.canvas.height);
+      drawHud(so.ctx, ui);
+      hudOverlay.upload();
     }
-    return Boolean(glCtx2d && glTex && glSprite && glContainer);
+    try { hudOverlay.render(renderer, gl, gw, gh, sw, sh); } catch { /* ignore */ }
   }
 
   return {
@@ -341,21 +315,28 @@ export function createOverlay(
       }
 
       if (open) {
-        const pad = input.pollGamepadRaw();
-        const up = Boolean(pad?.buttons?.[12]?.pressed || (pad?.axes?.[1] ?? 0) < -0.5);
-        const down = Boolean(pad?.buttons?.[13]?.pressed || (pad?.axes?.[1] ?? 0) > 0.5);
-        const a = Boolean(pad?.buttons?.[1]?.pressed);
-        const b = Boolean(pad?.buttons?.[0]?.pressed);
-
-        const list = items();
-        if (up && !prevUp) selected = (selected + list.length - 1) % list.length;
-        if (down && !prevDown) selected = (selected + 1) % list.length;
-        if (b && !prevB) { setOpen(false); }
-        else if (a && !prevA) list[selected]?.run();
-
-        prevUp = up; prevDown = down; prevA = a; prevB = b;
+        const held = readMenuKeys(input.pollGamepadRaw());
+        const k = {
+          up: held.up && !prevKeys.up,
+          down: held.down && !prevKeys.down,
+          left: held.left && !prevKeys.left,
+          right: held.right && !prevKeys.right,
+          a: held.a && !prevKeys.a,
+          b: held.b && !prevKeys.b,
+          x: held.x && !prevKeys.x,
+        };
+        prevKeys = held;
+        if (page === 'controls') {
+          if (controls.handle(k) === 'back') page = 'main';
+        } else {
+          const list = items();
+          if (k.up) selected = (selected + list.length - 1) % list.length;
+          if (k.down) selected = (selected + 1) % list.length;
+          if (k.b) { setOpen(false); }
+          else if (k.a) list[selected]?.run();
+        }
       } else {
-        prevUp = prevDown = prevA = prevB = false;
+        prevKeys = { up: false, down: false, left: false, right: false, a: false, b: false, x: false };
       }
 
       const holdProgress = open ? 0 : input.getMinusHoldProgress();
@@ -364,20 +345,19 @@ export function createOverlay(
           drawMinusHoldHint(ctx, ctx.canvas?.width || 1280, ctx.canvas?.height || 720, holdProgress, uiScale(ctx.canvas));
         }
         if (open) {
-          drawMenu(ctx);
+          drawMenu(ctx, uiScale(ctx.canvas));
         } else if (hudMode !== 'off') {
-          const cached = renderHudCached(ctx.canvas?.width || 1280);
+          const ui = uiScale(ctx.canvas);
+          const cached = renderHudCached(ui);
           if (cached) {
             ctx.save();
             if (typeof ctx.setTransform === 'function') ctx.setTransform(1, 0, 0, 1, 0, 0);
             ctx.globalAlpha = 1;
             ctx.globalCompositeOperation = 'source-over';
-            const ui = uiScale(ctx.canvas);
-            if (ui === 1) ctx.drawImage(cached.canvas, 0, 0);
-            else ctx.drawImage(cached.canvas, 0, 0, cached.canvas.width * ui, cached.canvas.height * ui);
+            ctx.drawImage(cached.canvas, 0, 0);
             ctx.restore();
           } else {
-            drawHud(ctx);
+            drawHud(ctx, ui);
           }
         }
         return;
@@ -390,15 +370,9 @@ export function createOverlay(
         const r = Gr?._renderer;
         const gw0 = Gr?.width || 816;
         const gh0 = Gr?.height || 624;
-        if (r && ensureGlOverlay(gw0, gh0)) {
-          const key = `hold|${Math.round(holdProgress * 10)}`;
-          if (key !== lastGlKey) {
-            lastGlKey = key;
-            glCtx2d.clearRect(0, 0, gw0, gh0);
-            drawMinusHoldHint(glCtx2d, gw0, gh0, holdProgress);
-            glTex.baseTexture?.update?.();
-          }
-          try { r.render(glContainer, undefined, false); } catch { /* ignore */ }
+        if (r) {
+          renderScreenOverlay(r, gw0, gh0, `hold|${Math.round(holdProgress * 10)}`, (c, ui) =>
+            drawMinusHoldHint(c, c.canvas.width, c.canvas.height, holdProgress, ui));
         }
         return;
       }
@@ -413,28 +387,14 @@ export function createOverlay(
       const gh = Graphics?.height || 624;
 
       if (!open) {
-        // HUD only: small cached texture, re-uploaded only when its content changes
+        // HUD only: small screen-resolution texture, re-uploaded only when its content changes
         lastGlKey = '';
-        const cached = renderHudCached(gw);
-        if (!cached || !ensureGlHudLayer(cached.canvas)) return;
-        if (cached.changed) hudGlTex.baseTexture?.update?.();
-        try {
-          renderer.render(hudGlContainer, undefined, false);
-        } catch { /* ignore */ }
+        renderHudOverlay(renderer, gw, gh);
         return;
       }
 
-      if (!ensureGlOverlay(gw, gh)) return;
-      const key = `menu|${selected}|${host.getDisplayMode()}|${host.getFilterMode()}|${hudMode}`;
-      if (key !== lastGlKey) {
-        lastGlKey = key;
-        glCtx2d.clearRect(0, 0, gw, gh);
-        drawMenu(glCtx2d);
-        glTex.baseTexture?.update?.();
-      }
-      try {
-        renderer.render(glContainer, undefined, false);
-      } catch { /* ignore */ }
+      const key = `menu|${page}|${selected}|${controls.key()}|${host.getDisplayMode()}|${host.getFilterMode()}|${hudMode}`;
+      renderScreenOverlay(renderer, gw, gh, key, (c, ui) => drawMenu(c, ui));
     },
   };
 }

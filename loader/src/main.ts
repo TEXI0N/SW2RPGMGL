@@ -7,6 +7,7 @@ import { createBrowserHost, installFontLeakGuard } from './browser-host';
 import { runGameSelect } from './game-select';
 import { discoverGames, engineFullLabel, findMkxpzNroPath, inspectSingleMvGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
+import { installButtonMap } from './button-map';
 import {
   errorText,
   SW2RPGMGL_VERSION,
@@ -373,6 +374,7 @@ async function launchGame(
   await updateSplash(0.94, 'Installing Switch 2 saves, controls & GPU acceleration…');
   const runtime = globalThis as any;
   logRuntimeDiagnostics(runtime, { skippedScripts: host.getSkippedScripts?.() });
+  installButtonMap(runtime, game.config.buttons, log);
   const input = createInputBridge();
   installNativeSaveCodec(runtime.LZString); // before installMvCompat wraps LZString
   installMvCompat(runtime, host, {

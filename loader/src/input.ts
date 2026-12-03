@@ -3,6 +3,7 @@
  * for Universal RPG Maker MV games (including Mano_InputConfig, Backlog, MessageSkip, etc.).
  */
 import type { ViewportRect } from './browser-host';
+import { getRawGamepads } from './button-map';
 
 /**
  * Standard nx.js / Web Gamepad button mapping for Nintendo Switch controllers
@@ -65,9 +66,9 @@ export interface InputBridge {
 }
 
 /** Hold Minus this long to open the Quick Menu; a shorter tap goes to the game as button 8. */
-export const MINUS_HOLD_MS = 700;
+export const MINUS_HOLD_MS = 500;
 /** The "Hold (-) for Quick Menu" hint shows only once Minus has been held this long. */
-export const MINUS_HINT_DELAY_MS = 350;
+export const MINUS_HINT_DELAY_MS = 200;
 
 export function createInputBridge(): InputBridge {
   let prevMinus = false;
@@ -113,7 +114,7 @@ export function createInputBridge(): InputBridge {
 
   function areMenuCloseButtonsHeld(): boolean {
     try {
-      const pads = navigator.getGamepads?.();
+      const pads = getRawGamepads();
       if (!pads) return false;
       for (const pad of pads) {
         if (!pad || !pad.connected) continue;
@@ -143,7 +144,7 @@ export function createInputBridge(): InputBridge {
 
   function pollGamepadRaw(): Gamepad | null {
     try {
-      const pads = navigator.getGamepads?.();
+      const pads = getRawGamepads(); // the real buttons, without the game's button map
       if (!pads) return null;
       let firstConnected: Gamepad | null = null;
       for (const pad of pads) {

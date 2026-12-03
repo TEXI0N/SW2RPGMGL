@@ -13,7 +13,7 @@ This guide gets you from zero to playing your PC RPG Maker or WOLF RPG Editor ga
 
 ---
 
-## Step 1 — Copy SW2RPGMGL to the SD card
+## Step 1 - Copy SW2RPGMGL to the SD card
 
 1. Put the SD card in your PC.
 2. From the download, copy the **`switch`** folder to the **top level** of the SD card. If a `switch` folder already exists, let your PC merge them.
@@ -28,62 +28,75 @@ switch/
     └── games/        ← your games go here
 ```
 
-## Step 2 — Add your games
+## Step 2 - Add your games
 
-Copy each game's **whole folder** (the folder that contains its `Game.exe`) into `switch/SW2RPGMGL/games/`. Use one folder per game:
+Copy each game's **whole folder** (the folder that contains its `Game.exe`) into `switch/SW2RPGMGL/games/`. One folder per game:
 
 ```text
 switch/SW2RPGMGL/games/
-    ├── My VX Game/
+    ├── My MV Game/
     ├── My MZ Game/
-    └── My MV Game/
+    ├── My VX Ace Game/
+    └── My WOLF Game/
 ```
 
-The launcher works out which engine each game needs by itself. It looks for these files:
-
-| Game made with | It's detected by |
-|---|---|
-| RPG Maker **MV** | `www/index.html` (or `index.html` + `js/rpg_core.js`) |
-| RPG Maker **MZ** | `index.html` + `js/rmmz_core.js` |
-| RPG Maker **VX Ace / VX / XP** | `Game.ini` + `Game.rgss3a` / `.rgss2a` / `.rgssad` |
-| **WOLF RPG Editor** | `Data.wolf` (or a `Data/` folder) |
+You don't need to change anything in the game folders. The launcher finds out by itself which engine a game needs (RPG Maker MV, MZ, VX Ace / VX / XP or WOLF RPG Editor).
 
 > **VX Ace games only:** if a game complains about missing graphics or sounds, it needs the free RPG Maker VX Ace **RTP**. Copy the RTP's `Audio`, `Fonts` and `Graphics` folders into `switch/SW2RPGMGL/RPGVXAce/`.
 
-## Step 3 — Play
+> **Copying over FTP?** Some FTP apps can't copy files with Japanese names. Use a card reader for those games, or the `make-ftp-safe.bat` helper described in the [README](../README.md#installing).
+
+## Step 3 - Play
 
 1. Put the SD card back into the Switch 2.
 2. Start **hbmenu** through kaiHEN.
 3. Open **SW2RPGMGL**.
 4. Pick a game with the D-Pad or touchscreen and press **A**.
 
-The first launch of a big game can take a little while; a loading screen with a progress bar shows what's happening.
+The first start of a big game can take a little while; a loading screen shows the progress.
 
 ---
 
-## Controls you need to know
+## The game list
 
 | Button | What it does |
 |---|---|
-| **A** | Confirm |
-| **B** | Cancel / open the game's menu |
-| **D-Pad / Left Stick** | Move |
-| **− (Minus), hold** | **Quick Menu**: change display mode and filter, show FPS, soft reset, go back to the game list, or exit. A short tap goes to the game. |
-| **+ (Plus)** | On the game list: exit to hbmenu |
-| **X** | On the game list: rescan the SD card for new games |
+| **D-Pad / Stick / Touch** | Browse |
+| **A** / tap | Start the game |
+| **Y** | Sort: name, last played, recently added or engine |
+| **− (Minus)** | Hide or unhide the game |
+| **ZL** | Show the hidden games |
+| **ZR** | Game settings: name, controls and display options |
+| **X** | Rescan the SD card (after adding games) |
+| **+ (Plus)** | Back to hbmenu |
 
-The full button list for each engine is in the [README](../README.md#controls).
+Want a different icon for a game? Put an `icon.png` in the game folder (for MV / MZ: `www/icon/icon.png`) and press **X**.
+
+---
+
+## In a game
+
+In most games **A** confirms, **B** cancels, **X** opens the menu, **Y** dashes and **L / R** turn pages.
+
+**Hold − (Minus)** for half a second to open the **Quick Menu** (a short tap still goes to the game):
+
+- **Display** options: screen mode, filter, 720p / 1080p
+- **Controls:** change what each button does in this game
+- **Performance HUD:** Off, Basic (FPS) or Pro (more details)
+- **Soft Reset**, **Return to Game Select** and **Exit**
+
+WOLF games can also switch between keyboard and gamepad input there. Try it if a WOLF game doesn't react to the buttons as expected.
 
 ---
 
 ## Saves
 
-Your saves are stored inside each game's folder, in the same format as on PC, so you can move them back and forth:
+Saves are kept inside each game's folder, in the same format as on PC, so you can move them back and forth:
 
 | Engine | Save location |
 |---|---|
 | MV / MZ | `<game>/save/` |
-| VX Ace / VX / XP | `<game>/` (`Save*.rvdata2`) |
+| VX Ace / VX / XP | `<game>/` (`Save*.rvdata2` and similar) |
 | WOLF RPG Editor | `<game>/Save/` |
 
 ---
@@ -91,7 +104,8 @@ Your saves are stored inside each game's folder, in the same format as on PC, so
 ## Something's not working?
 
 - **A game doesn't show up:** make sure you copied the game's whole folder (not just the `.exe`) straight into `games/`, not inside an extra folder. Press **X** on the game list to rescan.
-- **Files with Japanese names fail to copy over FTP:** copy them with a card reader instead, or use the `make-ftp-safe.bat` helper described in the [README](../README.md#key-features).
-- **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `launcher.log` is the game list, `mv.log` is RPG Maker MV, `mz.log` is RPG Maker MZ, `mkxpz.log` is VX Ace/VX/XP, and `wolf.log` is WOLF RPG Editor. Include the matching log file when reporting a problem.
+- **The buttons do the wrong thing:** change them with **Controls** in the Quick Menu, or **ZR** on the game list.
+- **A game is slow:** set **720p** in the Quick Menu (it takes effect at the next start).
+- **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor and `launcher.log` is the game list. Include the matching log when you report a problem.
 
 Compatibility is still a work in progress, so some games may have glitches, run slowly, or not start at all.
