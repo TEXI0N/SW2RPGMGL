@@ -14,7 +14,7 @@ export function errorText(err: unknown): string {
   return err.message && stack.includes(err.message) ? stack : `${head}\n${stack}`;
 }
 
-export const SW2RPGMGL_VERSION = '0.3.6';
+export const SW2RPGMGL_VERSION = '0.3.7';
 
 export interface SwitchApi {
   argv?: string[];
@@ -193,14 +193,13 @@ export function initLog(logFileName = 'mv.log', engineLabel = 'RPG Maker MV Engi
     `SW2RPGMGL v${SW2RPGMGL_VERSION} — ${engineLabel} (${activeLogFileName})`,
     divider,
     ...(isoNow ? [`Time:       ${isoNow}`] : []),
-    `Loader Dir: ${resolvedLoaderDir}`,
-    `Log File:   ${logPath}`,
-    `Engine NRO: ${sw.argv?.[0] || '(unknown)'}`,
-    `Game Arg:   ${directGameDir || '(standalone game select)'}`,
-    `Return NRO: ${returnNroPath || '(none)'}`,
+    `Game:       ${directGameDir || '(standalone game select)'}`,
     `Runtime:    ${formatRuntimeSummary(sw)}`,
-    `argv:       ${JSON.stringify(sw.argv ?? [])}`,
     '-'.repeat(72),
+  ];
+  launchDetails = [
+    `[paths] loader=${resolvedLoaderDir} | engine=${sw.argv?.[0] || '(unknown)'} | return=${returnNroPath || '(none)'}`,
+    `[paths] argv=${JSON.stringify(sw.argv ?? [])}`,
   ];
   try {
     ensureDir(sw, logDir);
@@ -211,12 +210,51 @@ export function initLog(logFileName = 'mv.log', engineLabel = 'RPG Maker MV Engi
   }
 }
 
+// --- Log detail. Basic (the default) writes the summary, problems and key events; Advanced (set per game
+//     in the launcher: "log": "advanced" in sw2rpgmgl.json) writes everything. Every line still goes to
+//     recentLogs() for error screens.
+let advancedLog = false;
+let launchDetails: string[] = [];
+
+/** Tags written in Basic mode. Any line that reports a problem is written in both modes. */
+const BASIC_TAGS = new Set([
+  'diag', 'output', 'saves', 'exit', 'mz-exit', 'overlay', 'mz-overlay', 'alert', 'confirm',
+  'error', 'mz-error', 'unhandledrejection', 'mz-unhandledrejection', 'handoff', 'select', 'log',
+]);
+const PROBLEM_RE = /error|exception|fail|fatal|crash|unhandled|warn|abort|missing|not found|found but|invalid|timed? ?out|rejected/i;
+
+/** True when a log line belongs in the Basic log. */
+export function isBasicLogLine(msg: string): boolean {
+  // the diagnostic summary's plugin list ("[diag]   Enabled: ..." and its continuation lines); plugin
+  // names such as "ThroughFailedToLoad" are not problems
+  if (/^\[diag\]\s{2,}/.test(msg)) return false;
+  if (PROBLEM_RE.test(msg)) return true;
+  const m = /^\[([A-Za-z0-9_-]+)\]/.exec(msg);
+  if (!m) return false;
+  return BASIC_TAGS.has(m[1]);
+}
+
+export function isAdvancedLog(): boolean {
+  return advancedLog;
+}
+
+/** Switches the log detail; Advanced also writes the launch paths left out of the header. */
+export function setAdvancedLog(on: boolean): void {
+  if (advancedLog === on) return;
+  advancedLog = on;
+  if (on) {
+    log('[log] advanced log on');
+    for (const line of launchDetails) log(line);
+  }
+}
+
 export function log(msg: string): void {
   const line = `[${Math.round(performance.now())}ms] ${msg}`;
   memoryLog.push(line);
   if (memoryLog.length > MAX_MEM_LOG) memoryLog.shift();
   try { console.log(line); } catch { /* ignore */ }
   if (!logReady) return;
+  if (!advancedLog && !isBasicLogLine(msg)) return;
   const sw = getSwitch();
   if (!sw) return;
   const logPath = getLogPath(sw);

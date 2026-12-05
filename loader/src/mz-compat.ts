@@ -4,9 +4,8 @@
  */
 import { textStatsSinceLast } from './text-stats';
 import type { AssetReader } from './assets';
-import { syncCanvas2DPluginPrototypes, type BrowserHost, type DisplayMode, type ScriptFilter } from './browser-host';
+import { FILTER_LABELS, MZ_FILTER_MODES, syncCanvas2DPluginPrototypes, type BrowserHost, type DisplayMode, type ScriptFilter } from './browser-host';
 import type { GameEntry } from './games';
-import { outputLabel, toggleOutputSize } from './output-size';
 import type { InputBridge } from './input';
 import { errorText, getSwitch, log } from './log';
 import { wrapAsmFactory } from './asm-native';
@@ -14,7 +13,7 @@ import { installFastBattle } from './mz-battle';
 import { addAnimated, installMzIncrementalTilemap } from './mz-tilemap';
 import { foldObfuscatedStringTable, isSceneHiddenForGc } from './mv-compat';
 import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode } from './perf-hud';
-import { createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys } from './quick-menu-ui';
+import { edgeKeys, createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys } from './quick-menu-ui';
 
 export const DEFAULT_MZ_SCRIPTS: string[] = [
   'js/libs/pixi.js',
@@ -2699,10 +2698,14 @@ export function installMzCompat(
       },
     },
     {
-      label: outputLabel(),
+      // WebGL: Auto (the game's own choice), Crisp or Smooth (browser-host.ts texParameteri)
+      label: `Scaling Filter: ${FILTER_LABELS[MZ_FILTER_MODES.includes(host.getFilterMode()) ? host.getFilterMode() : 'auto']}`,
       run: () => {
-        toggleOutputSize();
+        const cur = MZ_FILTER_MODES.indexOf(host.getFilterMode());
+        const next = MZ_FILTER_MODES[(cur + 1) % MZ_FILTER_MODES.length];
+        host.setFilterMode(next);
         lastOverlayRenderKey = '';
+        log(`[mz-overlay] filterMode -> ${next}`);
       },
     },
     {
@@ -2751,15 +2754,7 @@ export function installMzCompat(
 
     if (overlayOpen) {
       const held = readMenuKeys(input.pollGamepadRaw());
-      const k = {
-        up: held.up && !mzPrevKeys.up,
-        down: held.down && !mzPrevKeys.down,
-        left: held.left && !mzPrevKeys.left,
-        right: held.right && !mzPrevKeys.right,
-        a: held.a && !mzPrevKeys.a,
-        b: held.b && !mzPrevKeys.b,
-        x: held.x && !mzPrevKeys.x,
-      };
+      const k = edgeKeys(held, mzPrevKeys);
       mzPrevKeys = held;
       if (mzMenuPage === 'controls') {
         if (mzControls.handle(k) === 'back') mzMenuPage = 'main';
@@ -2785,7 +2780,8 @@ export function installMzCompat(
     const so = mzScreenOverlay.canvasFor(ssw, ssh);
     if (!so) return;
     const screenKey = overlayOpen
-      ? `menu|${mzMenuPage}|${selected}|${mzControls.key()}|${host.getDisplayMode()}|${hudMode}`
+      // every row's text is part of the key, so changing any setting redraws the menu
+      ? `menu|${mzMenuPage}|${selected}|${mzControls.key()}|${menuItems().map((it) => it.label).join('|')}`
       : `hold|${Math.round(holdProgress * 10)}`;
     if (so.fresh || screenKey !== mzScreenKey) {
       mzScreenKey = screenKey;

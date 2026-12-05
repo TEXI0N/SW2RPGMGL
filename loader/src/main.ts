@@ -8,6 +8,7 @@ import { runGameSelect } from './game-select';
 import { discoverGames, engineFullLabel, findMkxpzNroPath, inspectSingleMvGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
 import { installButtonMap } from './button-map';
+import { installHiResText } from './hires-text';
 import {
   errorText,
   SW2RPGMGL_VERSION,
@@ -19,6 +20,7 @@ import {
   logRuntimeDiagnostics,
   recentLogs,
   resolveLaunchArgs,
+  setAdvancedLog,
 } from './log';
 import {
   createScriptPreparer,
@@ -212,6 +214,7 @@ async function launchGame(
 ): Promise<void> {
   const enableWebGL = Boolean(webglReason);
   const title = game.title;
+  setAdvancedLog(game.config.log === 'advanced');
   const assets = createAssetReader(game.wwwRoot, sw);
   logGameDiagnostics(sw, game, assets, {
     rendererMode: enableWebGL ? `Hardware WebGL2 (OunceVK ES3, reason: ${webglReason})` : 'Canvas2D (Skia GPU)',
@@ -374,7 +377,8 @@ async function launchGame(
   await updateSplash(0.94, 'Installing Switch 2 saves, controls & GPU acceleration…');
   const runtime = globalThis as any;
   logRuntimeDiagnostics(runtime, { skippedScripts: host.getSkippedScripts?.() });
-  installButtonMap(runtime, game.config.buttons, log);
+  installButtonMap(runtime, game.config.buttons, log, game.config.keys);
+  if (game.config.sharpText !== false) installHiResText(runtime, log);
   const input = createInputBridge();
   installNativeSaveCodec(runtime.LZString); // before installMvCompat wraps LZString
   installMvCompat(runtime, host, {
@@ -488,7 +492,7 @@ async function boot(): Promise<void> {
       return;
     }
     const webglReason = detectMvNeedsWebGL(sw, directGame);
-    applyOutputSize(sw as any, loaderDir, directGame.config.output);
+    applyOutputSize(directGame.config.output);
     const screenCtx = webglReason ? null : screen?.getContext?.('2d');
     if (screenCtx) installFontLeakGuard(screenCtx);
     allowPlusExit = false;

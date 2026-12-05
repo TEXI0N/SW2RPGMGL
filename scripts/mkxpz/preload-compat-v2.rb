@@ -5,7 +5,7 @@
 # --- Structured MKXP-Z diagnostic summary written to sdmc:/switch/SW2RPGMGL/log/mkxpz.log at boot
 begin
 	module SW2Diag
-		VERSION = "0.3.6"
+		VERSION = "0.3.7"
 		RGSS_NAMES = {
 			1 => "RPG Maker XP (RGSS1)",
 			2 => "RPG Maker VX (RGSS2)",
@@ -455,3 +455,300 @@ unless defined?(::Pathname) && ::Pathname.method_defined?(:parent)
 		System.puts("[stdlib] pathname.rb not loaded: #{e.class}: #{e.message}") rescue nil
 	end
 end
+
+# --- Speed: IO.foreach (and File.foreach) with the default line separator. A line can only hold "\r\n"
+#     at its very end, so drop that '\r' directly instead of a gsub per line. Pokemon Infinite Fusion reads
+#     250 000-line files this way at boot and whenever a Pokemon is shown.
+class << IO
+	if method_defined?(:__sw2_orig_s_foreach)
+		def foreach(name, *args, **kwargs, &block)
+			return __sw2_orig_s_foreach(name, *args, **kwargs) unless block_given?
+			unless args.empty? && kwargs.empty?
+				return __sw2_orig_s_foreach(name, *args, **kwargs, &block) if Switch2TextModeCompat.binary_opts?(args, kwargs)
+				return __sw2_orig_s_foreach(name, *args, **kwargs) do |line|
+					block.call(line.is_a?(String) ? Switch2TextModeCompat.strip_crlf(line) : line)
+				end
+			end
+			__sw2_orig_s_foreach(name) do |line|
+				n = line.bytesize
+				if n >= 2 && line.getbyte(n - 1) == 10 && line.getbyte(n - 2) == 13
+					line = line.byteslice(0, n - 2) << "\n"
+				end
+				block.call(line)
+			end
+		end
+	end
+end
+
+# (once: a second run would stack the wrappers onto themselves)
+unless defined?(::SW2ExistCache)
+# --- Speed: games ask whether the same Graphics/ and Audio/ files exist over and over (Pokemon Essentials
+#     resolves the message windowskin every frame), and every answer is a stat on the SD card. Remember the
+#     answers for relative Graphics/ and Audio/ paths; any file write, rename or delete forgets them all.
+module SW2ExistCache
+	PATH = /\A(?:\.\/)?(?:graphics|audio)[\/\\]/i
+	@cache = { exist: {}, file: {}, dir: {} }
+
+	def self.get(kind, path)
+		return yield unless path.is_a?(String) && PATH.match?(path)
+		h = @cache[kind]
+		v = h[path]
+		return v unless v.nil?
+		v = yield
+		h[path] = v if v == true || v == false
+		v
+	end
+
+	def self.clear
+		@cache.each_value(&:clear)
+	end
+
+	def self.write_mode?(mode)
+		return false if mode.nil?
+		if mode.is_a?(Integer)
+			return (mode & (File::WRONLY | File::RDWR | File::CREAT | File::TRUNC | File::APPEND)) != 0
+		end
+		mode.to_s.split(":").first.to_s.match?(/[wa+]/)
+	end
+
+	def self.cached(target, map)
+		mod = Module.new do
+			map.each do |m, kind|
+				next unless target.respond_to?(m)
+				define_method(m) do |*a, **k, &b|
+					SW2ExistCache.get(kind, a[0]) { k.empty? ? super(*a, &b) : super(*a, **k, &b) }
+				end
+			end
+		end
+		target.singleton_class.prepend(mod)
+	end
+
+	# Calls that always change files
+	def self.writers(target, names)
+		mod = Module.new do
+			names.each do |m|
+				next unless target.respond_to?(m)
+				define_method(m) do |*a, **k, &b|
+					SW2ExistCache.clear
+					k.empty? ? super(*a, &b) : super(*a, **k, &b)
+				end
+			end
+		end
+		target.singleton_class.prepend(mod)
+	end
+
+	# open / new: only when opened for writing
+	def self.openers(target, names)
+		mod = Module.new do
+			names.each do |m|
+				next unless target.respond_to?(m)
+				define_method(m) do |*a, **k, &b|
+					SW2ExistCache.clear if SW2ExistCache.write_mode?(a[1] || k[:mode] || (k[:flags] && File::WRONLY))
+					k.empty? ? super(*a, &b) : super(*a, **k, &b)
+				end
+			end
+		end
+		target.singleton_class.prepend(mod)
+	end
+end
+SW2ExistCache.cached(File, { exist?: :exist, exists?: :exist, file?: :file, directory?: :dir })
+SW2ExistCache.cached(FileTest, { exist?: :exist, exists?: :exist, file?: :file, directory?: :dir })
+SW2ExistCache.cached(Dir, { exist?: :dir, exists?: :dir })
+SW2ExistCache.writers(File, [:delete, :unlink, :rename, :write, :binwrite, :symlink, :link, :truncate, :utime])
+SW2ExistCache.writers(IO, [:write, :binwrite, :copy_stream])
+SW2ExistCache.writers(Dir, [:mkdir, :rmdir, :delete, :unlink])
+SW2ExistCache.openers(File, [:open, :new])
+SW2ExistCache.openers(IO, [:sysopen])
+module Kernel
+	alias_method :__sw2_cache_open, :open
+	def open(*a, **k, &b)
+		SW2ExistCache.clear if a[0].is_a?(String) && SW2ExistCache.write_mode?(a[1] || k[:mode])
+		k.empty? ? __sw2_cache_open(*a, &b) : __sw2_cache_open(*a, **k, &b)
+	end
+	private :open
+end
+class Bitmap
+	if method_defined?(:to_file)
+		alias_method :__sw2_cache_to_file, :to_file
+		def to_file(*a, &b)
+			SW2ExistCache.clear
+			__sw2_cache_to_file(*a, &b)
+		end
+	end
+end
+
+# --- Faster versions of a few game functions, swapped in when the game defines them (same results):
+#     - Pokemon Infinite Fusion reads the 6.8 MB Data/sprites/Sprite_Credits.csv line by line each time a
+#       Pokemon is shown (getSpriteCredits) or a battle starts (map_alt_sprite_letters_for_pokemon): about
+#       1 s each on the Switch. Search the file in memory instead.
+#     - Pokemon Essentials' pbGetFileChar opens a Graphics/ or Audio/ file to read its first byte, to check
+#       that it exists, several times a frame. Remember the answer like the file checks above.
+module SW2GameFast
+	@data = nil
+	@defining = false
+	CHAR_NONE = Object.new
+	@chars = {}
+
+	def self.credits
+		@data ||= "\n".b + File.binread(Settings::CREDITS_FILE_PATH)
+	end
+
+	# The line (as File.foreach yields it) of every line starting with prefix, in file order
+	def self.each_line_starting(prefix)
+		data = credits
+		key = "\n#{prefix}".b
+		i = data.index(key)
+		while i
+			ls = i + 1
+			le = data.index("\n".b, ls)
+			line = le ? data.byteslice(ls, le - ls + 1) : data.byteslice(ls, data.bytesize - ls)
+			yield Switch2TextModeCompat.strip_crlf(line.force_encoding(Encoding::UTF_8))
+			break unless le
+			i = data.index(key, le)
+		end
+	end
+
+	def self.sprite_credits(name)
+		return nil if name.nil?
+		name = name.to_s
+		each_line_starting("#{name},") { |line| return line.split(",")[1] }
+		nil
+	end
+
+	def self.alt_sprite_letters(sprite_name)
+		raise ArgumentError, "empty name" if sprite_name.nil? || sprite_name.to_s.empty?
+		alt = {}
+		each_line_starting(sprite_name) do |line|
+			row = line.strip.split(",")
+			name = row[0]
+			next unless name && name.start_with?(sprite_name)
+			suffix = name[sprite_name.length..-1] || ""
+			if suffix.empty?
+				alt[""] = row[2]
+				next
+			end
+			next unless suffix.match?(/\A[a-zA-Z]+\z/)
+			alt[suffix] = row[2]
+		end
+		alt
+	end
+
+	def self.file_char(file)
+		return yield unless file.is_a?(String) && SW2ExistCache::PATH.match?(file)
+		v = @chars[file]
+		return (v.equal?(CHAR_NONE) ? nil : v.dup) unless v.nil?
+		v = yield
+		@chars[file] = v.nil? ? CHAR_NONE : v.dup.freeze if v.nil? || v.is_a?(String)
+		v
+	end
+
+	def self.clear_chars
+		@chars.clear
+	end
+
+	# name => [condition, how to call the fast version]
+	HOOKS = {
+		getSpriteCredits: [-> { defined?(::Settings::CREDITS_FILE_PATH) },
+			->(orig, args) { SW2GameFast.sprite_credits(args[0]) }],
+		map_alt_sprite_letters_for_pokemon: [-> { defined?(::Settings::CREDITS_FILE_PATH) },
+			->(orig, args) { SW2GameFast.alt_sprite_letters(args[0]) }],
+		pbGetFileChar: [-> { true },
+			->(orig, args) { SW2GameFast.file_char(args[0]) { orig.call(*args) } }],
+	}
+
+	def self.install(name)
+		return if @defining
+		cond, fast = HOOKS[name]
+		return unless cond.call
+		@defining = true
+		orig_name = :"__sw2_orig_#{name}"
+		Object.send(:alias_method, orig_name, name)
+		Object.send(:define_method, name) do |*args|
+			orig = method(orig_name)
+			begin
+				fast.call(orig, args)
+			rescue StandardError
+				orig.call(*args)
+			end
+		end
+		Object.send(:private, name)
+		System.puts("[compat] faster #{name}") rescue nil
+	ensure
+		@defining = false
+	end
+end
+module SW2ExistCache
+	class << self
+		alias_method :__sw2_clear_paths, :clear
+		def clear
+			__sw2_clear_paths
+			SW2GameFast.clear_chars
+		end
+	end
+end
+# --- Pokemon Essentials' SpriteWindow redraws its whole frame (privRefresh: ~25 sprites) after every property
+#     set, so creating one window (a message box, the map name popup) redraws it 20-30 times in one frame.
+#     While windows are being created, remember that a redraw is due and do it once when creation is done.
+#     privRefresh only copies the window's current settings onto its sprites, so the result is the same.
+module SW2WindowBatch
+	@depth = 0
+	@pending = {}.compare_by_identity
+	@installed = false
+
+	class << self
+		attr_reader :depth
+
+		def defer(win, change_bitmap)
+			@pending[win] = (@pending[win] || false) || change_bitmap
+		end
+
+		def build
+			@depth += 1
+			yield
+		ensure
+			@depth -= 1
+			flush if @depth == 0
+		end
+
+		def flush
+			return if @pending.empty?
+			list = @pending
+			@pending = {}.compare_by_identity
+			list.each do |win, change_bitmap|
+				begin
+					win.send(:privRefresh, change_bitmap) unless win.disposed?
+				rescue StandardError
+				end
+			end
+		end
+
+		def install(klass)
+			return if @installed
+			@installed = true
+			klass.prepend(Module.new do
+				def privRefresh(changeBitmap = false)
+					return SW2WindowBatch.defer(self, changeBitmap ? true : false) if SW2WindowBatch.depth > 0
+					super
+				end
+			end)
+			klass.singleton_class.prepend(Module.new do
+				def new(*a, **k, &b)
+					SW2WindowBatch.build { k.empty? ? super(*a, &b) : super(*a, **k, &b) }
+				end
+			end)
+			System.puts("[compat] windows draw their frame once when created") rescue nil
+		end
+	end
+end
+
+Object.singleton_class.prepend(Module.new do
+	def method_added(name)
+		super
+		if equal?(Object)
+			SW2GameFast.install(name) if SW2GameFast::HOOKS.key?(name)
+		elsif name == :privRefresh && Module.instance_method(:name).bind(self).call == "SpriteWindow"
+			SW2WindowBatch.install(self)
+		end
+	end
+end)
+end # unless defined?(::SW2ExistCache)

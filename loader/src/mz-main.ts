@@ -12,6 +12,7 @@ import { createBrowserHost } from './browser-host';
 import { discoverGames, inspectSingleMzGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
 import { installButtonMap } from './button-map';
+import { installHiResText } from './hires-text';
 import {
   errorText,
   SW2RPGMGL_VERSION,
@@ -22,6 +23,7 @@ import {
   logRuntimeDiagnostics,
   recentLogs,
   resolveLaunchArgs,
+  setAdvancedLog,
 } from './log';
 import { mountIndexHtmlCanvases } from './mv-compat';
 import {
@@ -53,6 +55,7 @@ async function launchMzGame(
   game: GameEntry,
   returnNroPath: string | null,
 ): Promise<void> {
+  setAdvancedLog(game.config.log === 'advanced');
   const assets = createAssetReader(game.wwwRoot, sw);
   logGameDiagnostics(sw, game, assets, {
     rendererMode: 'Hardware WebGL2 (OunceVK ES3)',
@@ -143,7 +146,8 @@ async function launchMzGame(
 
   await splash?.draw(game.title, 0.94, 'Starting RPG Maker MZ (WebGL2)...', 'Launching Scene_Boot');
   logRuntimeDiagnostics(runtime, { skippedScripts: host.getSkippedScripts?.() });
-  installButtonMap(runtime, game.config.buttons, log);
+  installButtonMap(runtime, game.config.buttons, log, game.config.keys);
+  if (game.config.sharpText !== false) installHiResText(runtime, log);
   const input = createInputBridge();
   let fatalShown = false;
   installMzCompat(runtime, host, input, game, {
@@ -323,7 +327,7 @@ async function boot(): Promise<void> {
     }
   }
 
-  applyOutputSize(sw as any, loaderDir, game.config.output);
+  applyOutputSize(game.config.output);
   await launchMzGame(sw, game, returnNroPath);
 }
 

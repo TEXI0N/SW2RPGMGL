@@ -39,6 +39,7 @@ const bundleRes = await build({
       export * from './src/input.ts';
       export * from './src/png-decode.ts';
       export * from './src/perf-hud.ts';
+      export * from './src/hires-text.ts';
     `,
     resolveDir: loaderDir,
     loader: 'ts',
@@ -4339,7 +4340,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.6', 'SW2RPGMGL_VERSION must be bumped to 0.3.6');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.7', 'SW2RPGMGL_VERSION must be bumped to 0.3.7');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4429,8 +4430,15 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.6 — RPG Maker MV Engine (mv.log)'));
-    assert.ok(mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.7 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
+    assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
+    mod.setAdvancedLog(true);
+    mod.logGameDiagnostics(logSw, mvGame, mvAssets, { rendererMode: 'Canvas2D (Skia GPU)' });
+    mod.setAdvancedLog(false);
+    const mvLogAdv = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
+    assert.ok(mvLogAdv.includes('YEP_CoreEngine, MOG_TitleParticles'), 'advanced log lists the plugins');
+    assert.ok(mvLogAdv.includes('[paths] argv='), 'advanced log adds the launch paths');
 
     // Verify OMORI custom encryption detection
     const omoriGame = mod.inspectSingleMvGame(logSw, 'sdmc:/switch/SW2RPGMGL/games/SampleOmori');
@@ -4461,7 +4469,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.6 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.7 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4470,7 +4478,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.6 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.7 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -5735,7 +5743,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   console.log('[PASS] Undeclared font files fall back to the default font like on PC');
 }
 
-// Output size: 1080p unless output.txt says 720; set before the screen is used; the interface scales with it
+// Output size: 1080p unless the game is set to 720p; set before the screen is used; the interface scales with it
 {
   const prevScreen = globalThis.screen;
   const built = await build({
@@ -5744,22 +5752,18 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   });
   const out = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
   try {
-    let file = null;
-    const sw = { readFileSync: () => file, writeFileSync: (_p, b) => { file = b; } };
     globalThis.screen = { width: 1280, height: 720 };
-    assert.equal(out.applyOutputSize(sw, '/x'), '1080p');
+    assert.equal(out.applyOutputSize(), '1080p', 'the default');
     assert.deepEqual([globalThis.screen.width, globalThis.screen.height], [1920, 1080]);
     assert.equal(out.uiScale(globalThis.screen), 1.5);
     assert.equal(out.uiScale({ width: 1920, height: 1080 }), 1, 'other canvases are not scaled');
-    out.toggleOutputSize();
-    assert.equal(out.outputLabel(), 'Output: 720p (next start)');
     globalThis.screen = { width: 1280, height: 720 };
-    assert.equal(out.applyOutputSize(sw, '/x'), '720p');
+    assert.equal(out.applyOutputSize('720p'), '720p', 'the game setting');
     assert.equal(globalThis.screen.width, 1280);
     assert.equal(out.uiScale(globalThis.screen), 1);
-    assert.equal(out.applyOutputSize(sw, '/x', '1080p'), '1080p', 'mv-loader.json wins');
     globalThis.screen = Object.freeze({ width: 1280, height: 720 });
-    assert.equal(out.applyOutputSize(sw, '/x', '1080p'), '720p', 'a screen that cannot change stays 720p');
+    assert.equal(out.applyOutputSize('1080p'), '720p', 'a screen that cannot change stays 720p');
+    assert.equal(out.outputLabel, undefined, 'no Quick Menu item any more');
   } finally {
     globalThis.screen = prevScreen;
   }
@@ -5776,7 +5780,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   assert.equal(bm.parseButtonMap({ A: 'A' }), undefined, 'no change, no map');
   assert.equal(bm.parseButtonMap('x'), undefined);
   const map = bm.parseButtonMap({ A: 'B', B: 'A', ZL: 'None', X: 'A', Minus: 'A', Y: 'Bogus' });
-  assert.deepEqual(map, { A: 'B', B: 'A', ZL: 'None', X: 'A' }, 'Minus and unknown names are ignored');
+  assert.deepEqual(map, { A: 'B', B: 'A', ZL: 'None', X: 'A', Minus: 'A' }, 'unknown names are ignored; Minus (the tap) can be mapped');
   const btn = (pressed) => ({ pressed, touched: pressed, value: pressed ? 1 : 0 });
   const raw = Array.from({ length: 16 }, () => btn(false));
   raw[1] = btn(true); // Switch A
@@ -5795,6 +5799,26 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   raw[3] = btn(true); // X -> A
   assert.equal(target.navigator.getGamepads()[0].buttons[1].pressed, true, 'X acts as A');
   assert.equal(bm.installButtonMap(target, map), false, 'installed once');
+  // keys: ZL presses Q (as keydown / keyup on the document), the Minus tap presses B
+  const events = [];
+  const doc = new EventTarget();
+  doc.addEventListener('keydown', (e) => events.push(`down ${e.keyCode} ${e.key} ${e.code}`));
+  doc.addEventListener('keyup', (e) => events.push(`up ${e.keyCode}`));
+  const raw2 = Array.from({ length: 16 }, () => btn(false));
+  const target2 = { navigator: { getGamepads: () => [{ id: 'p', index: 0, connected: true, axes: [], buttons: raw2 }] }, document: doc };
+  assert.equal(bm.installButtonMap(target2, { Minus: 'B' }, undefined, { ZL: 'Q' }), true);
+  raw2[6] = btn(true);
+  let pad2 = target2.navigator.getGamepads()[0];
+  assert.deepEqual(events, ['down 81 q KeyQ'], 'ZL presses Q');
+  assert.equal(pad2.buttons[6].pressed, false, 'a button with a key is no button');
+  raw2[6] = btn(false);
+  target2.navigator.getGamepads();
+  assert.deepEqual(events, ['down 81 q KeyQ', 'up 81']);
+  assert.equal(bm.hasMinusMapping(), true);
+  bm.pulseMinus();
+  assert.equal(target2.navigator.getGamepads()[0].buttons[0].pressed, true, 'the Minus tap presses B');
+  assert.deepEqual(bm.parseKeyMap({ A: 'Q', B: 'Nope', Minus: 'F5' }), { A: 'Q', Minus: 'F5' });
+  assert.deepEqual(bm.keyInfo('F5'), { keyCode: 116, key: 'F5', code: 'F5' });
   console.log('[PASS] Per-game button map');
 }
 
@@ -5814,16 +5838,36 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   };
   try {
     const page = qm.createControlsPage('/g');
-    const none = { up: false, down: false, left: false, right: false, a: false, b: false, x: false };
+    const none = { up: false, down: false, left: false, right: false, a: false, b: false, x: false, l: false, r: false };
+    page.handle({ ...none, down: true }); // row 0 is the view switch
     page.handle({ ...none, right: true }); // A -> B
     let saved = JSON.parse(files.get('/g/sw2rpgmgl.json'));
     assert.deepEqual(saved, { title: 'T', skipPlugins: ['X.js'], buttons: { A: 'B' } });
     assert.equal(files.has('/g/mv-loader.json'), false, 'the old file is replaced');
-    assert.match(page.panel('#fff', '#000').rows[0], /A:\s+<\s+B\s+>/);
+    assert.match(page.panel('#fff', '#000').rows[1], /A:\s+<\s+B\s+>/);
     page.handle({ ...none, x: true }); // back to default
     saved = JSON.parse(files.get('/g/sw2rpgmgl.json'));
     assert.equal(saved.buttons, undefined);
-    for (let i = 0; i < 12; i++) page.handle({ ...none, down: true });
+    // keyboard view (R): A presses Enter, Escape, ... (the first key after "Default")
+    page.handle({ ...none, r: true });
+    assert.equal(page.panel('#fff', '#000').title, 'Controls - Keyboard');
+    page.handle({ ...none, right: true });
+    saved = JSON.parse(files.get('/g/sw2rpgmgl.json'));
+    assert.deepEqual(saved.keys, { A: 'Enter' });
+    assert.match(page.panel('#fff', '#000').rows[1], /A:\s+<\s+Enter\s+>/);
+    page.handle({ ...none, l: true }); // back to the buttons view: A shows its key
+    assert.match(page.panel('#fff', '#000').rows[1], /Key Enter/);
+    page.handle({ ...none, x: true }); // X in the Controller view: back to plain default, the key too
+    assert.equal(JSON.parse(files.get('/g/sw2rpgmgl.json')).keys, undefined);
+    assert.match(page.panel('#fff', '#000').rows[1], /A:\s+<\s+Default\s+>/);
+    assert.equal(page.panel('#fff', '#000').title, 'Controls - Controller');
+    // the short tap of Minus (row 12) can be mapped too
+    for (let i = 0; i < 11; i++) page.handle({ ...none, down: true });
+    assert.match(page.panel('#fff', '#000').rows[12], /- \(tap\):\s+<\s+Default \(game\)/);
+    page.handle({ ...none, right: true });
+    saved = JSON.parse(files.get('/g/sw2rpgmgl.json'));
+    assert.deepEqual(saved.buttons, { Minus: 'A' });
+    for (let i = 0; i < 2; i++) page.handle({ ...none, down: true });
     assert.equal(page.handle({ ...none, a: true }), 'back', 'the last row goes back');
     assert.equal(page.handle({ ...none, b: true }), 'back');
     // drawing scales with the canvas: a 544x416 game canvas shown 1080 px high on a 1920x1080 screen
@@ -5836,6 +5880,148 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
   console.log('[PASS] Quick Menu Controls page');
+}
+
+// --- Basic / Advanced log
+{
+  const basic = (m) => mod.isBasicLogLine(m);
+  assert.ok(basic('[diag] Game Title:   X'), 'summary');
+  assert.ok(!basic('[diag]   Enabled:    A, B'), 'plugin list is advanced');
+  assert.ok(!basic('[diag]               C, D'), 'plugin list continuation is advanced');
+  assert.ok(!basic('[diag]               Mano_InputConfig, ThroughFailedToLoad, FontLoad'), 'plugin names are not problems');
+  assert.ok(basic('[output] 1080p (1920x1080)'));
+  assert.ok(basic('[saves] SD-card saves mounted at x'));
+  assert.ok(basic('[overlay] clean exit requested'));
+  assert.ok(!basic('[compat] drawTextEx: plain runs'), 'compat notes are advanced');
+  assert.ok(!basic('[mv-hitch] 62ms: update=58.0ms'), 'hitches are advanced');
+  assert.ok(!basic('[script] folded 6690 string-table calls'));
+  assert.ok(!basic('Parsed 14 core scripts from index.html'), 'untagged lines are advanced');
+  assert.ok(basic('[video] decode error for a.webm: x'), 'problems are always written');
+  assert.ok(basic('[fonts] could not load x: not found'));
+  assert.ok(basic('[node-compat] .OMORI plugins found but no Riruka24.ini'));
+  assert.equal(mod.isAdvancedLog(), false, 'basic by default');
+  console.log('[PASS] Basic / Advanced log');
+}
+
+// --- Sharp window text (hires-text.ts)
+{
+  assert.equal(mod.hiResTextScale(624, 1080), 2, '816x624 on 1080p');
+  assert.equal(mod.hiResTextScale(720, 720), 1, '1280x720 on 720p stays 1x');
+  assert.equal(mod.hiResTextScale(1080, 1080), 1);
+  const makeCtx = () => {
+    const calls = [];
+    return {
+      calls,
+      t: [1, 0, 0, 1, 0, 0],
+      setTransform(...a) { this.t = a; },
+      getImageData(x, y) { calls.push(['get', x, y]); return { data: [1, 2, 3, 4] }; },
+      drawImage(...a) { calls.push(['draw', ...a]); },
+    };
+  };
+  const makeBitmap = (pixiV5) => {
+    const canvas = { width: 300, height: 100 };
+    const ctx = makeCtx();
+    const bt = pixiV5
+      ? { setRealSize(w, h, r) { this.realWidth = w; this.realHeight = h; this.resolution = r; this.width = w / r; this.height = h / r; }, update() {} }
+      : { source: canvas, resolution: 1, update() { this.realWidth = canvas.width; this.realHeight = canvas.height; this.width = canvas.width / this.resolution; this.height = canvas.height / this.resolution; } };
+    return { _canvas: canvas, _context: ctx, _baseTexture: bt, isReady: () => true };
+  };
+  for (const v5 of [false, true]) {
+    const b = makeBitmap(v5);
+    assert.ok(mod.makeBitmapHiRes(b, 2));
+    assert.equal(b.width, 300, 'logical width stays');
+    assert.equal(b.height, 100);
+    assert.equal(b._canvas.width, 600, 'canvas is 2x');
+    assert.deepEqual(b._context.t, [2, 0, 0, 2, 0, 0], 'drawing is scaled 2x');
+    assert.equal(b._baseTexture.resolution, 2);
+    assert.equal(b._baseTexture.width, 300, 'PIXI sees the logical size');
+    b.getPixel(10, 5);
+    assert.deepEqual(b._context.calls.at(-1), ['get', 20, 10], 'pixel reads use canvas pixels');
+    b.resize(50, 40);
+    assert.equal(b.width, 50);
+    assert.equal(b._canvas.width, 100);
+    assert.deepEqual(b._context.t, [2, 0, 0, 2, 0, 0], 'resize keeps the 2x drawing');
+    assert.ok(!mod.makeBitmapHiRes(b, 2), 'only once');
+  }
+  const img = makeBitmap(false);
+  img._image = {};
+  assert.ok(!mod.makeBitmapHiRes(img, 2), 'loaded images keep their pixels');
+
+  // createContents hook + blt from a sharp bitmap
+  class Bitmap { constructor(w, h) { Object.assign(this, makeBitmap(false)); this._canvas.width = w; this._canvas.height = h; } }
+  Bitmap.prototype.blt = function (src, sx, sy, sw, sh, dx, dy) { this._context.drawImage('orig', sx, sy, sw, sh, dx, dy); };
+  Bitmap.prototype._setDirty = function () { this.dirty = true; };
+  class Window_Base { createContents() { this.contents = new Bitmap(200, 80); } resetFontSettings() { this.fontReset = true; } }
+  const rt = { Window_Base, Bitmap, Graphics: { height: 624 }, screen: { height: 1080 } };
+  const logs = [];
+  assert.ok(mod.installHiResText(rt, (m) => logs.push(m)));
+  const w = new Window_Base();
+  w.createContents();
+  assert.equal(w.contents.__drHiRes, 2, 'window contents are sharp');
+  assert.equal(w.contents.width, 200);
+  assert.ok(w.fontReset);
+  assert.match(logs[0], /sharp window text: 2x/);
+  const dst = new Bitmap(100, 100);
+  dst.blt(w.contents, 4, 6, 10, 12, 1, 2);
+  assert.deepEqual(dst._context.calls.at(-1), ['draw', w.contents._canvas, 8, 12, 20, 24, 1, 2, 10, 12], 'blt reads the 2x canvas');
+  dst.blt(new Bitmap(10, 10), 1, 1, 2, 2, 0, 0);
+  assert.equal(dst._context.calls.at(-1)[1], 'orig', 'normal bitmaps use the game blt');
+  const rt1 = { Window_Base: class { createContents() { this.contents = new Bitmap(200, 80); } }, Bitmap, Graphics: { height: 720 }, screen: { height: 720 } };
+  mod.installHiResText(rt1);
+  const w1 = new rt1.Window_Base();
+  w1.createContents();
+  assert.equal(w1.contents.__drHiRes, undefined, 'no change when the game is not scaled up');
+  console.log('[PASS] Sharp window text');
+}
+
+// --- Scaling filter for WebGL games (MZ)
+{
+  const params = [];
+  let bound = null;
+  const screenNode = {
+    width: 1280,
+    height: 720,
+    getContext(type) {
+      if (type !== 'webgl2') return null;
+      return {
+        FRAMEBUFFER: 0x8d40, DRAW_FRAMEBUFFER: 0x8ca9, SCISSOR_TEST: 0x0c11, TEXTURE_2D: 0x0de1, TEXTURE0: 0x84c0,
+        TEXTURE_MAG_FILTER: 0x2800, TEXTURE_MIN_FILTER: 0x2801, NEAREST: 0x2600, LINEAR: 0x2601, TEXTURE_WRAP_S: 0x2802,
+        drawingBufferWidth: 1280, drawingBufferHeight: 720,
+        createBuffer() { return {}; }, deleteBuffer() {}, bindBuffer() {}, bufferData() {}, bufferSubData() {},
+        bindFramebuffer() {}, viewport() {}, scissor() {}, enable() {}, disable() {}, clearColor() {}, clear() {},
+        texImage2D() {}, texSubImage2D() {}, getError() { return 0; }, activeTexture() {}, useProgram() {},
+        bindTexture(_t, tex) { bound = tex; },
+        texParameteri(_t, pname, value) { params.push([bound, pname, value]); },
+        deleteTexture() {},
+      };
+    },
+  };
+  const host = mod.createBrowserHost({ readFile: () => null, exists: () => false }, (p, src) => src, screenNode, {
+    gameTitle: 'FilterTest', enableWebGL: true,
+  });
+  const gl = host.ensureWebGLContext();
+  const t1 = { id: 1 };
+  gl.bindTexture(gl.TEXTURE_2D, t1);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, 0x812f);
+  assert.deepEqual(params.slice(-3), [[t1, 0x2800, 0x2601], [t1, 0x2801, 0x2601], [t1, 0x2802, 0x812f]], 'auto keeps the game filter');
+  host.setFilterMode('nearest');
+  assert.deepEqual(params.slice(-2), [[t1, 0x2801, 0x2600], [t1, 0x2800, 0x2600]], 'existing textures switch to nearest');
+  assert.equal(bound, t1, 'the bound texture is restored');
+  const t2 = { id: 2 };
+  gl.bindTexture(gl.TEXTURE_2D, t2);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  assert.deepEqual(params.at(-1), [t2, 0x2800, 0x2600], 'new textures get nearest too');
+  host.setFilterMode('auto');
+  assert.ok(params.slice(-4).every((x) => x[2] === 0x2601), 'auto restores the game filters');
+  gl.deleteTexture(t2);
+  const n = params.length;
+  host.setFilterMode('bilinear');
+  assert.equal(params.length - n, 2, 'deleted textures are forgotten');
+  assert.equal(mod.FILTER_LABELS.nearest, 'Crisp (Nearest)');
+  assert.deepEqual(mod.MZ_FILTER_MODES, ['auto', 'nearest', 'bilinear']);
+  console.log('[PASS] Scaling filter for WebGL games');
 }
 
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

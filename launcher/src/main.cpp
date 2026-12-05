@@ -37,7 +37,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.6"
+#define SW2RPGMGL_VERSION "0.3.7"
 #endif
 
 namespace {
@@ -1808,17 +1808,28 @@ struct SettingChoice {
     bool isBool;
 };
 struct SettingDef {
-    enum Kind { Text, Choice, ResetAll, Controls, Button } kind = Choice;
+    enum Kind { Text, Choice, ResetAll, Controls, Button, ControlsView } kind = Choice;
     std::string label;
     std::string key;
     std::vector<SettingChoice> choices;
 };
 
-// ---- Button map: "buttons": {"A": "B", "ZL": "None"} = each listed button does what the named one does ----
+// ---- Controls: "buttons": {"A": "B", "ZL": "None", "Minus": "X"} = each listed button does what the named one
+// does ("Minus": the short tap of Minus); "keys": {"L": "Q"} = the button presses that keyboard key instead ----
 const char* const kBtnNames[] = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "Plus", "LStick", "RStick"};
 const char* const kBtnLabels[] = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "L3 (left stick press)",
                                   "R3 (right stick press)"};
 constexpr int kBtnCount = sizeof(kBtnNames) / sizeof(kBtnNames[0]);
+// keyboard keys a button can press (the same list in all engines)
+const char* const kKeyNames[] = {
+    "Enter", "Escape", "Space", "Shift", "Ctrl", "Alt", "Tab", "Backspace", "Up", "Down", "Left", "Right",
+    "PageUp", "PageDown", "Home", "End", "Insert", "Delete",
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U",
+    "V", "W", "X", "Y", "Z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+};
+constexpr int kKeyCount = sizeof(kKeyNames) / sizeof(kKeyNames[0]);
+int g_ctlView = 0;  // Controls page: 0 = Buttons, 1 = Keyboard
 
 std::string buttonLabel(const std::string& name) {
     if (name == "None") return "Nothing";
@@ -1826,46 +1837,56 @@ std::string buttonLabel(const std::string& name) {
     return name;
 }
 
-// The button `name` acts as; "" when it is not changed.
-std::string buttonTarget(const JVal& root, const std::string& name) {
-    const JVal* b = jsonGet(root, "buttons");
+// An entry of the "buttons" / "keys" object; "" when there is none.
+std::string controlEntry(const JVal& root, const char* obj, const std::string& name) {
+    const JVal* b = jsonGet(root, obj);
     if (!b || b->type != JVal::Obj) return "";
     const JVal* v = jsonGet(*b, name);
     if (!v || v->type != JVal::Str || v->s == name) return "";
     return v->s;
 }
 
-void setButtonTarget(JVal& root, const std::string& name, const std::string& target) {
+void setControlEntry(JVal& root, const char* obj, const std::string& name, const std::string& value) {
     JVal* b = nullptr;
-    for (auto& [k, v] : root.obj) if (k == "buttons") b = &v;
+    for (auto& [k, v] : root.obj) if (k == obj) b = &v;
+    const bool clear = value.empty() || value == name;
     if (!b || b->type != JVal::Obj) {
-        if (target.empty() || target == name) return;
+        if (clear) return;
         JVal o;
         o.type = JVal::Obj;
-        jsonSet(root, "buttons", std::move(o));
-        for (auto& [k, v] : root.obj) if (k == "buttons") b = &v;
+        jsonSet(root, obj, std::move(o));
+        for (auto& [k, v] : root.obj) if (k == obj) b = &v;
     }
-    if (target.empty() || target == name) {
+    if (clear) {
         jsonRemove(*b, name);
     } else {
         JVal v;
         v.type = JVal::Str;
-        v.s = target;
+        v.s = value;
         jsonSet(*b, name, std::move(v));
     }
-    if (b->obj.empty()) jsonRemove(root, "buttons");
+    if (b->obj.empty()) jsonRemove(root, obj);
 }
+
+// The button `name` acts as; "" when it is not changed.
+std::string buttonTarget(const JVal& root, const std::string& name) { return controlEntry(root, "buttons", name); }
+std::string keyTarget(const JVal& root, const std::string& name) { return controlEntry(root, "keys", name); }
 
 int changedButtonCount(const JVal& root) {
     int n = 0;
-    for (int i = 0; i < kBtnCount; i++) n += buttonTarget(root, kBtnNames[i]).empty() ? 0 : 1;
+    for (const char* obj : {"buttons", "keys"}) {
+        const JVal* b = jsonGet(root, obj);
+        if (b && b->type == JVal::Obj) n += static_cast<int>(b->obj.size());
+    }
     return n;
 }
 
 std::vector<SettingDef> controlDefs() {
     std::vector<SettingDef> d;
+    d.push_back({SettingDef::ControlsView, "View", "", {}});
     for (int i = 0; i < kBtnCount; i++) d.push_back({SettingDef::Button, kBtnLabels[i], kBtnNames[i], {}});
-    d.push_back({SettingDef::ResetAll, "Reset Controls to Default", "", {}});
+    d.push_back({SettingDef::Button, "- (short tap)", "Minus", {}});
+    d.push_back({SettingDef::ResetAll, g_ctlView == 0 ? "Reset All to Default" : "Reset Keys to Default", "", {}});
     return d;
 }
 
@@ -1875,15 +1896,25 @@ std::vector<SettingDef> settingDefsFor(GameEngine e) {
     d.push_back({SettingDef::Controls, "Controls", "", {}});
     if (e == GameEngine::MV || e == GameEngine::MZ) {
         d.push_back({SettingDef::Choice, "Output", "output",
-                     {{nullptr, "Default (Quick Menu)", false}, {"1080p", "1080p", false}, {"720p", "720p", false}}});
+                     {{nullptr, "Default (1080p)", false}, {"1080p", "1080p", false}, {"720p", "720p", false}}});
         d.push_back({SettingDef::Choice, "Display", "displayMode",
                      {{nullptr, "Default", false}, {"fit", "Fit", false}, {"pixel", "Pixel-perfect", false},
                       {"stretch", "Stretch", false}}});
-        d.push_back({SettingDef::Choice, "Filter", "filterMode",
-                     {{nullptr, "Default", false}, {"auto", "Auto", false}, {"nearest", "Nearest", false},
-                      {"bilinear", "Bilinear", false}, {"trilinear", "Trilinear", false}, {"bicubic", "Bicubic", false}}});
+        if (e == GameEngine::MV) {
+            d.push_back({SettingDef::Choice, "Scaling Filter", "filterMode",
+                         {{nullptr, "Default (Auto)", false}, {"auto", "Auto", false}, {"nearest", "Crisp", false},
+                          {"bilinear", "Smooth", false}, {"trilinear", "Trilinear", false}, {"bicubic", "Bicubic", false}}});
+        } else {
+            // MZ draws with WebGL: Auto (the game's choice), Crisp or Smooth
+            d.push_back({SettingDef::Choice, "Scaling Filter", "filterMode",
+                         {{nullptr, "Default (Auto)", false}, {"auto", "Auto", false}, {"nearest", "Crisp", false},
+                          {"bilinear", "Smooth", false}}});
+        }
         d.push_back({SettingDef::Choice, "Audio", "audioFormat",
                      {{nullptr, "Default", false}, {"auto", "Auto", false}, {"ogg", "OGG", false}, {"m4a", "M4A", false}}});
+        // Window text drawn at 2x (loader/src/hires-text.ts)
+        d.push_back({SettingDef::Choice, "Sharp Text", "sharpText",
+                     {{nullptr, "Default (On)", false}, {"true", "On", true}, {"false", "Off", true}}});
     }
     if (e == GameEngine::MV) {
         d.push_back({SettingDef::Choice, "Fast Menu", "fastMenu",
@@ -1891,6 +1922,16 @@ std::vector<SettingDef> settingDefsFor(GameEngine e) {
         d.push_back({SettingDef::Choice, "Live2D Rate", "live2dUpdateRate",
                      {{nullptr, "Default", false}, {"auto", "Auto", false}, {"half", "Half", false}, {"full", "Full", false}}});
     }
+    if (e == GameEngine::VXAce || e == GameEngine::VX || e == GameEngine::XP) {
+        // Scaling filter (also in the Quick Menu): scripts/patch-mkxpz-switch2.py, patch_quickmenu_scaling_filter
+        d.push_back({SettingDef::Choice, "Scaling Filter", "filterMode",
+                     {{nullptr, "Default (Sharp)", false}, {"sharp", "Sharp", false}, {"bilinear", "Smooth", false},
+                      {"nearest", "Crisp", false}, {"bicubic", "Bicubic", false}, {"lanczos", "Lanczos3", false},
+                      {"xbrz", "xBRZ", false}}});
+    }
+    // Log detail for this game's engine log (from the next start): Basic or Advanced
+    d.push_back({SettingDef::Choice, "Log", "log",
+                 {{nullptr, "Basic", false}, {"advanced", "Advanced", false}}});
     d.push_back({SettingDef::ResetAll, "Reset All to Default", "", {}});
     return d;
 }
@@ -1914,11 +1955,16 @@ std::string settingValueText(const JVal& root, const SettingDef& d, const std::s
     if (d.kind == SettingDef::Controls) {
         const int n = changedButtonCount(root);
         if (n == 0) return "Default  >";
-        return std::to_string(n) + (n == 1 ? " button changed  >" : " buttons changed  >");
+        return std::to_string(n) + (n == 1 ? " change  >" : " changes  >");
     }
+    if (d.kind == SettingDef::ControlsView) return g_ctlView == 0 ? "Controller" : "Keyboard";
     if (d.kind == SettingDef::Button) {
+        const std::string k = keyTarget(root, d.key);
+        if (g_ctlView == 1) return k.empty() ? "Default (button)" : k;
+        if (!k.empty()) return "Key " + k;
         const std::string t = buttonTarget(root, d.key);
-        return t.empty() ? d.label + " (default)" : buttonLabel(t);
+        if (t.empty()) return d.key == "Minus" ? "Default (game)" : "Default";
+        return buttonLabel(t);
     }
     if (d.kind == SettingDef::Text) {
         const JVal* v = jsonGet(root, d.key);
@@ -2244,22 +2290,52 @@ int main(int argc, char* argv[]) {
             sortGames(allGames, state.sort);
             rebuildView(settingsId);
         }
-        logMsg("[settings] saved %s/%s", g->gameDir.c_str(), kGameCfgName);
+        static std::string lastSavedDir;
+        if (lastSavedDir != g->gameDir) {
+            lastSavedDir = g->gameDir;
+            logMsg("[settings] saved %s/%s", g->gameDir.c_str(), kGameCfgName);
+        }
+    };
+    // Controls page: Buttons <-> Keyboard (L / R or the first row)
+    auto toggleControlsView = [&]() {
+        g_ctlView ^= 1;
+        const int sel = settingsSel;
+        settingsDefs = controlDefs();
+        settingsSel = sel;
     };
     auto changeSetting = [&](int dir) {
         if (settingsSel < 0 || settingsSel >= static_cast<int>(settingsDefs.size())) return;
         const SettingDef& d = settingsDefs[static_cast<size_t>(settingsSel)];
+        if (d.kind == SettingDef::ControlsView) {
+            toggleControlsView();
+            return;
+        }
         if (d.kind == SettingDef::Button) {
-            // the button's own name, the others, then "None"
-            std::vector<std::string> opts(kBtnNames, kBtnNames + kBtnCount);
-            opts.push_back("None");
-            const std::string cur = buttonTarget(settingsCfg.root, d.key);
-            const std::string curName = cur.empty() ? d.key : cur;
+            std::vector<std::string> opts;
+            std::string cur;
+            if (g_ctlView == 1) {
+                // no key, then the keys
+                opts.push_back("");
+                for (int k = 0; k < kKeyCount; k++) opts.push_back(kKeyNames[k]);
+                cur = keyTarget(settingsCfg.root, d.key);
+            } else {
+                // the button's own name (the Minus tap: the game's own Minus), the others, then "None"
+                if (d.key == "Minus") opts.push_back("");
+                for (int k = 0; k < kBtnCount; k++) opts.push_back(kBtnNames[k]);
+                opts.push_back("None");
+                cur = buttonTarget(settingsCfg.root, d.key);
+                if (cur.empty() && d.key != "Minus") cur = d.key;
+            }
             int idx = 0;
-            for (size_t k = 0; k < opts.size(); k++) if (opts[k] == curName) idx = static_cast<int>(k);
+            for (size_t k = 0; k < opts.size(); k++) if (opts[k] == cur) idx = static_cast<int>(k);
             const int n = static_cast<int>(opts.size());
             idx = (idx + dir + n) % n;
-            setButtonTarget(settingsCfg.root, d.key, opts[static_cast<size_t>(idx)]);
+            if (g_ctlView == 1) {
+                setControlEntry(settingsCfg.root, "keys", d.key, opts[static_cast<size_t>(idx)]);
+            } else {
+                setControlEntry(settingsCfg.root, "keys", d.key, "");  // a button takes the key away
+                setControlEntry(settingsCfg.root, "buttons", d.key, opts[static_cast<size_t>(idx)]);
+            }
             commitSettings();
             return;
         }
@@ -2316,19 +2392,23 @@ int main(int argc, char* argv[]) {
         if (settingsSel < 0 || settingsSel >= static_cast<int>(settingsDefs.size())) return;
         const SettingDef& d = settingsDefs[static_cast<size_t>(settingsSel)];
         if (d.kind == SettingDef::Text) editName();
-        else if (d.kind == SettingDef::Choice || d.kind == SettingDef::Button) changeSetting(1);
+        else if (d.kind == SettingDef::Choice || d.kind == SettingDef::Button ||
+                 d.kind == SettingDef::ControlsView) changeSetting(1);
         else if (d.kind == SettingDef::Controls) {
             settingsPage = 1;
+            g_ctlView = 0;
             settingsDefs = controlDefs();
             settingsSel = 0;
         } else if (settingsPage == 1) {
-            jsonRemove(settingsCfg.root, "buttons");
+            if (g_ctlView == 0) jsonRemove(settingsCfg.root, "buttons");
+            jsonRemove(settingsCfg.root, "keys");
             commitSettings();
-            showToast("Controls reset to default", 1800.0);
+            showToast(g_ctlView == 0 ? "Controls reset to default" : "Keys reset to default", 1800.0);
         } else {
             // only the settings this screen shows; other entries (e.g. skipPlugins) stay
             for (const auto& x : settingsDefs) if (!x.key.empty()) jsonRemove(settingsCfg.root, x.key);
             jsonRemove(settingsCfg.root, "buttons");
+            jsonRemove(settingsCfg.root, "keys");
             commitSettings();
             showToast("Settings reset to default", 1800.0);
         }
@@ -2351,14 +2431,18 @@ int main(int argc, char* argv[]) {
         if (settingsSel < 0 || settingsSel >= static_cast<int>(settingsDefs.size())) return;
         const SettingDef& d = settingsDefs[static_cast<size_t>(settingsSel)];
         if (d.kind == SettingDef::Button) {
-            if (buttonTarget(settingsCfg.root, d.key).empty()) return;
-            setButtonTarget(settingsCfg.root, d.key, "");
+            // Controller view: back to plain default (no other button, no key); Keyboard view: no key
+            if (controlEntry(settingsCfg.root, "keys", d.key).empty() &&
+                (g_ctlView == 1 || controlEntry(settingsCfg.root, "buttons", d.key).empty())) return;
+            setControlEntry(settingsCfg.root, "keys", d.key, "");
+            if (g_ctlView == 0) setControlEntry(settingsCfg.root, "buttons", d.key, "");
             commitSettings();
             return;
         }
         if (d.kind == SettingDef::Controls) {
-            if (!jsonGet(settingsCfg.root, "buttons")) return;
+            if (!jsonGet(settingsCfg.root, "buttons") && !jsonGet(settingsCfg.root, "keys")) return;
             jsonRemove(settingsCfg.root, "buttons");
+            jsonRemove(settingsCfg.root, "keys");
             commitSettings();
             return;
         }
@@ -2433,6 +2517,7 @@ int main(int argc, char* argv[]) {
             if (kDown & HidNpadButton_A) activateSetting();
             if (kDown & HidNpadButton_X) resetSetting();
             if (kDown & HidNpadButton_B) backSettings();
+            if (settingsPage == 1 && (kDown & (HidNpadButton_L | HidNpadButton_R))) toggleControlsView();
             if (kDown & (HidNpadButton_ZR | HidNpadButton_Plus)) settingsOpen = false;
 
             HidTouchScreenState ts {};
@@ -2947,13 +3032,17 @@ int main(int argc, char* argv[]) {
             const int by = std::max(20, (SCREEN_H - boxH) / 2 - 10);
             settingsBoxRect = {bx, by, boxW, boxH};
             canvas.drawRoundedRect(bx, by, boxW, boxH, 16, hexColor(0x141926), 2, hexColor(0x5c7cfa));
-            font.drawText(canvas, settingsPage == 1 ? "Controls" : "Game Settings", bx + 28, by + 22, 24,
-                          hexColor(0xffffff));
+            font.drawText(canvas,
+                          settingsPage == 0 ? "Game Settings"
+                                            : (g_ctlView == 0 ? "Controls - Controller" : "Controls - Keyboard"),
+                          bx + 28, by + 22, 24, hexColor(0xffffff));
             if (sg) {
                 font.drawText(canvas, font.truncate(sg->title, 16, boxW - 180), bx + 28, by + 58, 16, hexColor(0x9db4ff));
                 font.drawText(canvas,
                               settingsPage == 1
-                                  ? std::string("Each button does what you pick here. (-) always opens the Quick Menu.")
+                                  ? std::string(g_ctlView == 0
+                                                    ? "What each button does. Holding (-) always opens the Quick Menu."
+                                                    : "A keyboard key the button presses instead.")
                                   : font.truncate(sg->folderName + "/" + kGameCfgName, 13, boxW - 56),
                               bx + 28, by + 84, 13, hexColor(0x6f7e9e));
             }
@@ -2979,16 +3068,22 @@ int main(int argc, char* argv[]) {
                 }
                 font.drawText(canvas, d.label, rr.x + 16, cy, 15, hexColor(0x8b98b8), FontRenderer::Align::Left, true);
                 bool isSet = !d.key.empty() && jsonGet(settingsCfg.root, d.key) != nullptr;
-                if (d.kind == SettingDef::Button) isSet = !buttonTarget(settingsCfg.root, d.key).empty();
+                if (d.kind == SettingDef::Button) {
+                    isSet = !keyTarget(settingsCfg.root, d.key).empty() ||
+                            (g_ctlView == 0 && !buttonTarget(settingsCfg.root, d.key).empty());
+                }
+                if (d.kind == SettingDef::ControlsView) isSet = true;
                 if (d.kind == SettingDef::Controls) isSet = changedButtonCount(settingsCfg.root) > 0;
                 std::string val = settingValueText(settingsCfg.root, d, sg ? sg->baseTitle : "");
-                if ((d.kind == SettingDef::Choice || d.kind == SettingDef::Button) && on) val = "<  " + val + "  >";
+                if ((d.kind == SettingDef::Choice || d.kind == SettingDef::Button || d.kind == SettingDef::ControlsView) && on) {
+                    val = "<  " + val + "  >";
+                }
                 font.drawText(canvas, font.truncate(val, 15, rr.w - 200), rr.x + rr.w - 16, cy, 15,
                               isSet ? hexColor(0xffffff) : hexColor(0x9aa8c7), FontRenderer::Align::Right, true);
             }
             font.drawText(canvas,
                           settingsPage == 1
-                              ? "Up/Down: Select   \xE2\x80\xA2   Left/Right or A: Change   \xE2\x80\xA2   X: Default   "
+                              ? "L/R: Controller / Keyboard   \xE2\x80\xA2   Left/Right or A: Change   \xE2\x80\xA2   X: Default   "
                                 "\xE2\x80\xA2   B: Back"
                               : "Up/Down: Select   \xE2\x80\xA2   Left/Right or A: Change   \xE2\x80\xA2   A on Name: Keyboard   "
                                 "\xE2\x80\xA2   X: Default",

@@ -55,7 +55,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.6"
+#define SW2RPGMGL_VERSION "0.3.7"
 #endif
 
 namespace {
@@ -92,6 +92,7 @@ u32 g_mainLoopFn = 0;
 bool g_mainLoopPaused = false;
 bool g_shouldExit = false;
 bool g_returnToLauncher = false;
+bool g_expectReset = false;  // Soft Reset from the Quick Menu (F12): the next game reset is not a Quit
 
 constexpr int MAX_JMP_DEPTH = 128;
 jmp_buf g_jmpStack[MAX_JMP_DEPTH];
@@ -108,14 +109,34 @@ double nowMs() {
   return static_cast<double>(armTicksToNs(dt)) / 1e6;
 }
 
+// Log detail, set per game in the launcher ("log": "advanced" in sw2rpgmgl.json). Basic writes the summary,
+// problems and key events; Advanced writes everything.
+bool g_logAdvanced = false;
+
+// True when a log line belongs in the Basic log.
+bool isBasicLogLine(const char* msg) {
+  std::string low(msg);
+  for (auto& c : low) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  static const char* const kProblem[] = {"error", "fail", "fatal", "warning", "abort", "trap", "exception",
+                                         "missing", "not found", "invalid", "crash"};
+  for (const char* w : kProblem)
+    if (low.find(w) != std::string::npos) return true;
+  static const char* const kBasic[] = {"===", "gameTitle:", "gameDir:", "[buttons]", "[input]", "[exit]",
+                                       "[handoff]", "[shutdown]", "[boot]", "[proc_exit]", "[gameMsg]", "[log]"};
+  for (const char* t : kBasic)
+    if (strncmp(msg, t, strlen(t)) == 0) return true;
+  return false;
+}
+
 void logMsg(const char* fmt, ...) {
   if (!g_logFile) return;
-  fprintf(g_logFile, "[%7.1fms] ", nowMs());
+  char buf[2048];
   va_list ap;
   va_start(ap, fmt);
-  vfprintf(g_logFile, fmt, ap);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
-  fputc('\n', g_logFile);
+  if (!g_logAdvanced && !isBasicLogLine(buf)) return;
+  fprintf(g_logFile, "[%7.1fms] %s\n", nowMs(), buf);
   fflush(g_logFile);
 }
 
@@ -840,6 +861,7 @@ constexpr int QUICK_MENU_H = 552;
 constexpr int CONTROLS_ROW_H = 36;
 int g_quickMenuPage = 0;  // 0: main, 1: controls
 int g_controlsSel = 0;
+int g_controlsView = 0;  // Controls page: 0 = Buttons, 1 = Keyboard
 int controlsRowCount();
 std::string controlsRowText(int row);
 
@@ -931,8 +953,44 @@ void drawPerfHud(const ViewRect& vr, double nowMsValue) {
                     -1.0f + 2.0f * (px0 + g_hudW) / g_screenW, 1.0f - 2.0f * py0 / g_screenH, g_hudPixels.data());
 }
 
+// Many WOLF games draw only black while they load their title data. Until the game shows something, keep
+// the loading screen up instead of black frames (at most 20 s).
+bool g_gameShown = false;
+double g_holdStartMs = 0.0;
+
+bool gameFboHasContent() {
+  if (!g_gameFbo || g_gameW <= 0 || g_gameH <= 0) return false;
+  static std::vector<uint8_t> row;
+  row.resize(static_cast<size_t>(g_gameW) * 4);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, g_gameFbo);
+  for (int k = 1; k <= 3; k++) {
+    glReadPixels(0, g_gameH * k / 4, g_gameW, 1, GL_RGBA, GL_UNSIGNED_BYTE, row.data());
+    for (int x = 0; x < g_gameW; x++) {
+      const uint8_t* q = &row[static_cast<size_t>(x) * 4];
+      if (q[0] > 12 || q[1] > 12 || q[2] > 12) return true;
+    }
+  }
+  return false;
+}
+
 void presentGameAndOverlay() {
   if (g_eglDpy == EGL_NO_DISPLAY) return;
+
+  if (!g_gameShown && !g_quickMenuOpen) {
+    const double now = nowMs();
+    if (g_holdStartMs == 0.0) g_holdStartMs = now;
+    if (gameFboHasContent() || now - g_holdStartMs > 20000.0) {
+      g_gameShown = true;
+      logMsg("[boot] first game picture after %.0f ms", now - g_holdStartMs);
+    } else {
+      GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
+      if (sc) glDisable(GL_SCISSOR_TEST);
+      renderBootLoadingFrame(1.0f, "Starting game\xE2\x80\xA6");
+      if (sc) glEnable(GL_SCISSOR_TEST);
+      g_gameFrameDirty = false;
+      return;
+    }
+  }
 
   g_fpsFrames++;
   double t = nowMs();
@@ -1004,7 +1062,8 @@ void presentGameAndOverlay() {
       const int mx = (SCREEN_W - mw) / 2, my = (SCREEN_H - mh) / 2;
       fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx - 2, my - 2, mw + 4, mh + 4, 0x5C7CFAFFu);
       fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx, my, mw, mh, 0x141A29FAu);
-      g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H, "Controls", mx + 28, my + 20, 23, 0xFFFFFFFFu, 0);
+      g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H, g_controlsView == 0 ? "Controls - Controller" : "Controls - Keyboard",
+                  mx + 28, my + 20, 23, 0xFFFFFFFFu, 0);
       g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H, "(-) always opens this menu", mx + mw - 28, my + 24, 15,
                   0x8FA6D8FFu, 2);
       fillOverlayRect(g_uiPixels.data(), SCREEN_W, SCREEN_H, mx + 24, my + 58, mw - 48, 1, 0x2A3654FFu);
@@ -1017,7 +1076,7 @@ void presentGameAndOverlay() {
                     sel ? 0xFFFFFFFFu : 0xD2DCF2FFu, 0);
       }
       g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H,
-                  "Left/Right or A: Change   \xE2\x80\xA2   X: Default   \xE2\x80\xA2   B: Back",
+                  "L/R: Controller / Keyboard  \xE2\x80\xA2  Left/Right: Change  \xE2\x80\xA2  X: Default  \xE2\x80\xA2  B: Back",
                   mx + mw / 2, my + mh - 32, 14, 0x7D90B8FFu, 1);
       drawOverlayBuffer(SCREEN_W, SCREEN_H, -1.0f, -1.0f, 1.0f, 1.0f);
       eglSwapBuffers(g_eglDpy, g_eglSurf);
@@ -1250,7 +1309,10 @@ bool g_prevTouchDown = false;
 int g_lastGameTouchX = 0, g_lastGameTouchY = 0;
 int g_pendingF12ReleaseFrames = 0;
 
+void updateCustomKeys(u64 held, bool minusPulse);
+
 void releaseAllHeldKeys() {
+  updateCustomKeys(0, false);
   for (auto& kb : g_keyBinds) {
     if (kb.wasHeld) {
       kb.wasHeld = false;
@@ -1316,6 +1378,7 @@ void executeQuickMenuAction(int idx) {
       g_quickMenuOpen = false;
       emitKeyEvent(true, 123, "F12", "F12", false, false);
       g_pendingF12ReleaseFrames = 3;
+      g_expectReset = true;
       break;
     case 7:
       if (!g_returnNro.empty()) {
@@ -1332,8 +1395,10 @@ void executeQuickMenuAction(int idx) {
   }
 }
 
-// ---- Per-game button map from the launcher's game settings: sw2rpgmgl.json "buttons": {"A": "B", "ZL": "None"} ----
-// Each listed button does what the named one does ("None": nothing). Minus (Quick Menu) is never remapped.
+// ---- Per-game controls (launcher game settings / Quick Menu), saved in the game's sw2rpgmgl.json ----
+// "buttons": {"A": "B", "ZL": "None", "Minus": "X"}: each listed button does what the named one does ("None":
+//   nothing); "Minus" is the short tap of Minus (holding Minus always opens the Quick Menu).
+// "keys": {"L": "Q", "Minus": "F5"}: the button presses that keyboard key instead (in both input modes).
 struct ButtonMapEntry {
   const char* name;
   u64 bit;
@@ -1345,15 +1410,78 @@ const ButtonMapEntry kButtonMapEntries[] = {
     {"LStick", HidNpadButton_StickL}, {"RStick", HidNpadButton_StickR},
 };
 constexpr int kButtonMapCount = sizeof(kButtonMapEntries) / sizeof(kButtonMapEntries[0]);
+constexpr int kMinusSrc = kButtonMapCount;  // the short tap of Minus, after the buttons
+constexpr int kSourceCount = kButtonMapCount + 1;
 int g_buttonMap[kButtonMapCount];  // index of the button it acts as, -1 = nothing
-bool g_buttonMapActive = false;
+int g_minusMap = -2;               // the Minus tap: -2 the game's own Minus, -1 nothing, else a button
+std::string g_buttonKey[kSourceCount];  // keyboard key a source presses instead ("" = none)
+int g_minusPulseFrames = 0;
+std::map<std::string, bool> g_customKeyDown;
 
 int buttonMapIndex(const std::string& n) {
   for (int i = 0; i < kButtonMapCount; i++) if (n == kButtonMapEntries[i].name) return i;
   return -2;
 }
+int sourceIndex(const std::string& n) { return n == "Minus" ? kMinusSrc : buttonMapIndex(n); }
+const char* sourceName(int i) { return i == kMinusSrc ? "Minus" : kButtonMapEntries[i].name; }
 
-const char* const kButtonMapLabels[] = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "L3", "R3"};
+const char* const kButtonMapLabels[] = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "L3", "R3", "- (tap)"};
+
+// Keyboard keys a button can press (the same list in all engines and in the launcher)
+const std::vector<std::string>& keyNames() {
+  static std::vector<std::string> names;
+  if (names.empty()) {
+    for (const char* n : {"Enter", "Escape", "Space", "Shift", "Ctrl", "Alt", "Tab", "Backspace", "Up", "Down", "Left",
+                          "Right", "PageUp", "PageDown", "Home", "End", "Insert", "Delete"}) {
+      names.push_back(n);
+    }
+    for (char c = 'A'; c <= 'Z'; c++) names.push_back(std::string(1, c));
+    for (char c = '0'; c <= '9'; c++) names.push_back(std::string(1, c));
+    for (int f = 1; f <= 12; f++) names.push_back("F" + std::to_string(f));
+  }
+  return names;
+}
+
+// keyCode, key and code of a key name, as a browser reports them
+bool keyInfo(const std::string& n, int& keyCode, std::string& key, std::string& code) {
+  static const struct { const char* name; int keyCode; const char* key; const char* code; } kSpecial[] = {
+      {"Enter", 13, "Enter", "Enter"},     {"Escape", 27, "Escape", "Escape"}, {"Space", 32, " ", "Space"},
+      {"Shift", 16, "Shift", "ShiftLeft"}, {"Ctrl", 17, "Control", "ControlLeft"}, {"Alt", 18, "Alt", "AltLeft"},
+      {"Tab", 9, "Tab", "Tab"},            {"Backspace", 8, "Backspace", "Backspace"},
+      {"Up", 38, "ArrowUp", "ArrowUp"},    {"Down", 40, "ArrowDown", "ArrowDown"},
+      {"Left", 37, "ArrowLeft", "ArrowLeft"}, {"Right", 39, "ArrowRight", "ArrowRight"},
+      {"PageUp", 33, "PageUp", "PageUp"},  {"PageDown", 34, "PageDown", "PageDown"}, {"Home", 36, "Home", "Home"},
+      {"End", 35, "End", "End"},           {"Insert", 45, "Insert", "Insert"}, {"Delete", 46, "Delete", "Delete"},
+  };
+  for (const auto& e : kSpecial) {
+    if (n == e.name) { keyCode = e.keyCode; key = e.key; code = e.code; return true; }
+  }
+  if (n.size() == 1 && n[0] >= 'A' && n[0] <= 'Z') {
+    keyCode = n[0]; key = std::string(1, static_cast<char>(n[0] - 'A' + 'a')); code = "Key" + n; return true;
+  }
+  if (n.size() == 1 && n[0] >= '0' && n[0] <= '9') { keyCode = n[0]; key = n; code = "Digit" + n; return true; }
+  if (n.size() >= 2 && n[0] == 'F') {
+    const int f = atoi(n.c_str() + 1);
+    if (f >= 1 && f <= 12 && n == "F" + std::to_string(f)) { keyCode = 111 + f; key = n; code = n; return true; }
+  }
+  return false;
+}
+
+std::string describeControls() {
+  std::string desc;
+  auto add = [&](const std::string& part) { desc += (desc.empty() ? "" : ", ") + part; };
+  for (int k = 0; k < kButtonMapCount; k++) {
+    if (g_buttonMap[k] != k) {
+      add(std::string(kButtonMapEntries[k].name) + "->" +
+          (g_buttonMap[k] < 0 ? "None" : kButtonMapEntries[g_buttonMap[k]].name));
+    }
+  }
+  if (g_minusMap != -2) add(std::string("Minus->") + (g_minusMap < 0 ? "None" : kButtonMapEntries[g_minusMap].name));
+  for (int k = 0; k < kSourceCount; k++) {
+    if (!g_buttonKey[k].empty()) add(std::string(sourceName(k)) + "->key " + g_buttonKey[k]);
+  }
+  return desc;
+}
 
 // Reads the game's settings file; false when it is there but is not a JSON object (it is then never written).
 bool readGameSettings(const std::string& gameDir, sw2json::JVal& root, std::string& source) {
@@ -1379,7 +1507,8 @@ bool readGameSettings(const std::string& gameDir, sw2json::JVal& root, std::stri
 
 void loadButtonMap(const std::string& gameDir) {
   for (int i = 0; i < kButtonMapCount; i++) g_buttonMap[i] = i;
-  g_buttonMapActive = false;
+  g_minusMap = -2;
+  for (auto& k : g_buttonKey) k.clear();
   sw2json::JVal root;
   std::string source;
   if (!readGameSettings(gameDir, root, source)) {
@@ -1390,25 +1519,28 @@ void loadButtonMap(const std::string& gameDir) {
   if (b && b->type == sw2json::JVal::Obj) {
     for (const auto& [key, val] : b->obj) {
       if (val.type != sw2json::JVal::Str) continue;
-      const int p = buttonMapIndex(key);
+      const int p = sourceIndex(key);
       const int l = val.s == "None" ? -1 : buttonMapIndex(val.s);
       if (p < 0 || l == -2) continue;
-      g_buttonMap[p] = l;
-      if (l != p) g_buttonMapActive = true;
+      if (p == kMinusSrc) g_minusMap = l;
+      else g_buttonMap[p] = l;
     }
   }
-  if (g_buttonMapActive) {
-    std::string desc;
-    for (int k = 0; k < kButtonMapCount; k++) {
-      if (g_buttonMap[k] == k) continue;
-      desc += std::string(desc.empty() ? "" : ", ") + kButtonMapEntries[k].name + "->" +
-              (g_buttonMap[k] < 0 ? "None" : kButtonMapEntries[g_buttonMap[k]].name);
+  const sw2json::JVal* keys = sw2json::jsonGet(root, "keys");
+  if (keys && keys->type == sw2json::JVal::Obj) {
+    for (const auto& [key, val] : keys->obj) {
+      int kc = 0;
+      std::string k, c;
+      const int p = sourceIndex(key);
+      if (p < 0 || val.type != sw2json::JVal::Str || !keyInfo(val.s, kc, k, c)) continue;
+      g_buttonKey[p] = val.s;
     }
-    logMsg("[buttons] per-game button map: %s", desc.c_str());
   }
+  const std::string desc = describeControls();
+  if (!desc.empty()) logMsg("[buttons] per-game controls: %s", desc.c_str());
 }
 
-// Writes the current map into the game's sw2rpgmgl.json, keeping the rest of it.
+// Writes the current controls into the game's sw2rpgmgl.json, keeping the rest of it.
 void saveButtonMap() {
   sw2json::JVal root;
   std::string source;
@@ -1416,19 +1548,27 @@ void saveButtonMap() {
     logMsg("[buttons] %s is not valid JSON; not saved", source.c_str());
     return;
   }
-  sw2json::JVal buttons;
-  buttons.type = sw2json::JVal::Obj;
-  g_buttonMapActive = false;
+  auto str = [](const std::string& v) {
+    sw2json::JVal j;
+    j.type = sw2json::JVal::Str;
+    j.s = v;
+    return j;
+  };
+  sw2json::JVal buttons, keys;
+  buttons.type = keys.type = sw2json::JVal::Obj;
   for (int k = 0; k < kButtonMapCount; k++) {
     if (g_buttonMap[k] == k) continue;
-    g_buttonMapActive = true;
-    sw2json::JVal v;
-    v.type = sw2json::JVal::Str;
-    v.s = g_buttonMap[k] < 0 ? "None" : kButtonMapEntries[g_buttonMap[k]].name;
-    sw2json::jsonSet(buttons, kButtonMapEntries[k].name, std::move(v));
+    sw2json::jsonSet(buttons, kButtonMapEntries[k].name,
+                     str(g_buttonMap[k] < 0 ? "None" : kButtonMapEntries[g_buttonMap[k]].name));
+  }
+  if (g_minusMap != -2) sw2json::jsonSet(buttons, "Minus", str(g_minusMap < 0 ? "None" : kButtonMapEntries[g_minusMap].name));
+  for (int k = 0; k < kSourceCount; k++) {
+    if (!g_buttonKey[k].empty()) sw2json::jsonSet(keys, sourceName(k), str(g_buttonKey[k]));
   }
   if (buttons.obj.empty()) sw2json::jsonRemove(root, "buttons");
   else sw2json::jsonSet(root, "buttons", std::move(buttons));
+  if (keys.obj.empty()) sw2json::jsonRemove(root, "keys");
+  else sw2json::jsonSet(root, "keys", std::move(keys));
   const std::string path = g_gameDir + "/sw2rpgmgl.json";
   const std::string oldPath = g_gameDir + "/mv-loader.json";
   if (root.obj.empty()) {
@@ -1447,26 +1587,58 @@ void saveButtonMap() {
     rename(tmp.c_str(), path.c_str());
   }
   if (source == oldPath) remove(oldPath.c_str());
-  logMsg("[buttons] saved the button map");
+  logMsg("[buttons] saved: %s", describeControls().empty() ? "default" : describeControls().c_str());
 }
 
-int controlsRowCount() { return kButtonMapCount + 2; }
+// Controls page: two views (L / R or the first row): 0 = Buttons, 1 = Keyboard.
+// Rows: the view, one per source (11 buttons and the Minus tap), Reset, Back.
+int controlsRowCount() { return 1 + kSourceCount + 2; }
 
 std::string controlsRowText(int row) {
-  if (row == kButtonMapCount) return "Reset Controls to Default";
-  if (row == kButtonMapCount + 1) return "Back";
-  const int t = g_buttonMap[row];
-  std::string v = t == row ? "Default" : (t < 0 ? "Nothing" : kButtonMapLabels[t]);
-  if (row == g_controlsSel) v = "<  " + v + "  >";
-  return std::string(kButtonMapLabels[row]) + ":   " + v;
+  const bool sel = row == g_controlsSel;
+  auto arrows = [sel](const std::string& v) { return sel ? "<  " + v + "  >" : v; };
+  if (row == 0) return "View:   " + arrows(g_controlsView == 0 ? "Controller" : "Keyboard");
+  if (row == kSourceCount + 1) return g_controlsView == 0 ? "Reset All to Default" : "Reset Keys to Default";
+  if (row == kSourceCount + 2) return "Back";
+  const int src = row - 1;
+  std::string v;
+  if (g_controlsView == 1) {
+    v = g_buttonKey[src].empty() ? "Default (button)" : g_buttonKey[src];
+  } else if (!g_buttonKey[src].empty()) {
+    v = "Key " + g_buttonKey[src];
+  } else if (src == kMinusSrc) {
+    v = g_minusMap == -2 ? "Default (game)" : (g_minusMap < 0 ? "Nothing" : kButtonMapLabels[g_minusMap]);
+  } else {
+    const int t = g_buttonMap[src];
+    v = t == src ? "Default" : (t < 0 ? "Nothing" : kButtonMapLabels[t]);
+  }
+  return std::string(kButtonMapLabels[src]) + ":   " + arrows(v);
 }
 
 void changeControl(int dir) {
-  if (g_controlsSel >= kButtonMapCount) return;
-  // the button itself, the others, then "Nothing" (-1, stored at index kButtonMapCount)
-  int idx = g_buttonMap[g_controlsSel] < 0 ? kButtonMapCount : g_buttonMap[g_controlsSel];
-  idx = (idx + dir + kButtonMapCount + 1) % (kButtonMapCount + 1);
-  g_buttonMap[g_controlsSel] = idx == kButtonMapCount ? -1 : idx;
+  const int src = g_controlsSel - 1;
+  if (src < 0 || src >= kSourceCount) return;
+  if (g_controlsView == 0) {
+    g_buttonKey[src].clear();  // choosing a button takes the key away
+    if (src == kMinusSrc) {
+      // the game's own Minus (0), the buttons (1..n), nothing (n + 1)
+      int pos = g_minusMap == -2 ? 0 : (g_minusMap < 0 ? kButtonMapCount + 1 : g_minusMap + 1);
+      pos = (pos + dir + kButtonMapCount + 2) % (kButtonMapCount + 2);
+      g_minusMap = pos == 0 ? -2 : (pos == kButtonMapCount + 1 ? -1 : pos - 1);
+    } else {
+      // the button itself, the others, then "Nothing" (-1, stored at index kButtonMapCount)
+      int idx = g_buttonMap[src] < 0 ? kButtonMapCount : g_buttonMap[src];
+      idx = (idx + dir + kButtonMapCount + 1) % (kButtonMapCount + 1);
+      g_buttonMap[src] = idx == kButtonMapCount ? -1 : idx;
+    }
+  } else {
+    const auto& names = keyNames();
+    const int n = static_cast<int>(names.size());
+    int pos = 0;  // 0 = no key
+    for (int i = 0; i < n; i++) if (names[i] == g_buttonKey[src]) pos = i + 1;
+    pos = (pos + dir + n + 1) % (n + 1);
+    g_buttonKey[src] = pos == 0 ? "" : names[pos - 1];
+  }
   saveButtonMap();
 }
 
@@ -1486,19 +1658,37 @@ void controlsPageInput(u64 down, bool tapped, int tx, int ty) {
     }
   }
   if (down & HidNpadButton_B) { g_quickMenuPage = 0; return; }
+  if (down & (HidNpadButton_L | HidNpadButton_R)) { g_controlsView ^= 1; return; }
   if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) g_controlsSel = (g_controlsSel + rows - 1) % rows;
   if (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) g_controlsSel = (g_controlsSel + 1) % rows;
-  if (down & (HidNpadButton_Left | HidNpadButton_StickLLeft)) changeControl(-1);
-  if (down & (HidNpadButton_Right | HidNpadButton_StickLRight)) changeControl(1);
-  if ((down & HidNpadButton_X) && g_controlsSel < kButtonMapCount && g_buttonMap[g_controlsSel] != g_controlsSel) {
-    g_buttonMap[g_controlsSel] = g_controlsSel;
+  const bool left = (down & (HidNpadButton_Left | HidNpadButton_StickLLeft)) != 0;
+  const bool right = (down & (HidNpadButton_Right | HidNpadButton_StickLRight)) != 0;
+  const bool a = (down & HidNpadButton_A) != 0 || activate;
+  if (g_controlsSel == 0) {
+    if (left || right || a) g_controlsView ^= 1;
+    return;
+  }
+  if (left) changeControl(-1);
+  if (right) changeControl(1);
+  const int src = g_controlsSel - 1;
+  if ((down & HidNpadButton_X) && src < kSourceCount) {
+    // Controller view: back to plain default (no other button, no key); Keyboard view: no key
+    g_buttonKey[src].clear();
+    if (g_controlsView == 0) {
+      if (src == kMinusSrc) g_minusMap = -2;
+      else g_buttonMap[src] = src;
+    }
     saveButtonMap();
   }
-  if ((down & HidNpadButton_A) || activate) {
-    if (g_controlsSel == kButtonMapCount) {
-      for (int k = 0; k < kButtonMapCount; k++) g_buttonMap[k] = k;
+  if (a) {
+    if (src == kSourceCount) {
+      for (auto& k : g_buttonKey) k.clear();
+      if (g_controlsView == 0) {
+        for (int k = 0; k < kButtonMapCount; k++) g_buttonMap[k] = k;
+        g_minusMap = -2;
+      }
       saveButtonMap();
-    } else if (g_controlsSel == kButtonMapCount + 1) {
+    } else if (src == kSourceCount + 1) {
       g_quickMenuPage = 0;
     } else {
       changeControl(1);
@@ -1507,13 +1697,32 @@ void controlsPageInput(u64 down, bool tapped, int tx, int ty) {
 }
 
 u64 applyButtonMap(u64 bits) {
-  if (!g_buttonMapActive) return bits;
   u64 out = bits;
   for (int i = 0; i < kButtonMapCount; i++) out &= ~kButtonMapEntries[i].bit;
   for (int p = 0; p < kButtonMapCount; p++) {
     if ((bits & kButtonMapEntries[p].bit) && g_buttonMap[p] >= 0) out |= kButtonMapEntries[g_buttonMap[p]].bit;
   }
   return out;
+}
+
+// Presses / releases the keyboard keys of the buttons that have one (`held`: the real buttons).
+void updateCustomKeys(u64 held, bool minusPulse) {
+  std::map<std::string, bool> want;
+  for (int k = 0; k < kButtonMapCount; k++) {
+    if (!g_buttonKey[k].empty()) want[g_buttonKey[k]] = want[g_buttonKey[k]] || (held & kButtonMapEntries[k].bit);
+  }
+  if (!g_buttonKey[kMinusSrc].empty()) want[g_buttonKey[kMinusSrc]] = want[g_buttonKey[kMinusSrc]] || minusPulse;
+  for (auto& [name, was] : g_customKeyDown) {
+    if (!want.count(name)) want[name] = false;
+  }
+  for (const auto& [name, now] : want) {
+    bool& was = g_customKeyDown[name];
+    if (was == now) continue;
+    was = now;
+    int kc = 0;
+    std::string key, code;
+    if (keyInfo(name, kc, key, code)) emitKeyEvent(now, kc, key.c_str(), code.c_str(), false, false);
+  }
 }
 
 void pollSwitchInput() {
@@ -1532,8 +1741,17 @@ void pollSwitchInput() {
     if (std::abs(s.y) > std::abs(stickR.y)) stickR.y = s.y;
   }
   const u64 rawDown = kDown;  // the Quick Menu uses the real buttons, so a map can never lock it
-  kDown = applyButtonMap(kDown);
-  kHeld = applyButtonMap(kHeld);
+  const u64 rawHeld = kHeld;
+  u64 keyed = 0;  // buttons that press a keyboard key instead
+  for (int k = 0; k < kButtonMapCount; k++) if (!g_buttonKey[k].empty()) keyed |= kButtonMapEntries[k].bit;
+  kDown = applyButtonMap(kDown & ~keyed);
+  kHeld = applyButtonMap(kHeld & ~keyed);
+  // the short tap of Minus, mapped to a button or a key: pressed for a few polls
+  const bool minusPulse = g_minusPulseFrames > 0 && !g_quickMenuOpen;
+  if (minusPulse) {
+    g_minusPulseFrames--;
+    if (g_buttonKey[kMinusSrc].empty() && g_minusMap >= 0) kHeld |= kButtonMapEntries[g_minusMap].bit;
+  }
   // Neutral unless this poll reaches the gamepad branch at the end (Quick Menu closed, gamepad mode).
   g_gamepad = {};
   if (g_quickMenuOpen) g_suppressedButtons = kHeld;
@@ -1559,7 +1777,10 @@ void pollSwitchInput() {
       g_minusHoldFired = false;
     }
     if (!minusHeld) {
-      if (g_minusDownMs >= 0.0 && !g_minusHoldFired && g_inputMode == InputMode::Gamepad) g_minusTapFrames = 3;
+      if (g_minusDownMs >= 0.0 && !g_minusHoldFired) {
+        if (g_minusMap != -2 || !g_buttonKey[kMinusSrc].empty()) g_minusPulseFrames = 3;
+        else if (g_inputMode == InputMode::Gamepad) g_minusTapFrames = 3;
+      }
       if (g_minusHoldProgress > 0.0f) g_gameFrameDirty = true;  // repaint once to clear the hint
       g_minusDownMs = -1.0;
       g_minusHoldProgress = 0.0f;
@@ -1618,6 +1839,7 @@ void pollSwitchInput() {
   }
 
   kHeld &= ~g_suppressedButtons;  // the press that closed the Quick Menu must not reach the game
+  updateCustomKeys(rawHeld & ~g_suppressedButtons, minusPulse);
   if (g_inputMode == InputMode::Gamepad) {
     static constexpr struct { u64 npad; int button; } MAP[] = {
         {HidNpadButton_A, wolfpad::BTN_A}, {HidNpadButton_B, wolfpad::BTN_B},
@@ -1849,7 +2071,9 @@ void w2c_env_emscripten_sleep(struct w2c_env*, u32 ms) {
       g_shouldExit = true;
       unwindOrJump(JMP_EXIT);
     }
-    if (g_gameFrameDirty || g_quickMenuOpen) {
+    // While the game loads (no frame loop yet) the loading screen stays up: the game's early glClear
+    // calls would otherwise show its empty (black) picture between the loading steps.
+    if ((g_gameFrameDirty && g_mainLoopFn != 0) || g_quickMenuOpen) {
       presentGameAndOverlay();
     } else if (ms > 0) {
       svcSleepThread(static_cast<uint64_t>(std::min<u32>(ms, 16u)) * 1000000ULL);
@@ -2009,6 +2233,40 @@ u32 w2c_env_0x5F_syscall_chdir(struct w2c_env*, u32 pathP) {
   return 0;
 }
 
+// "Quit" in a WOLF game: a browser can't close, so BrowserWoditor resets the game instead (it reloads
+// Data/BasicData/Game.dat and shows the title again). "Back to title" resets the same way. A reset that comes
+// while the game has shown only its first map since the last reset (the title) is the title's Quit: return
+// to the launcher. After real play (another map) a reset stays a normal reset; so does the Quick Menu's.
+std::set<std::string> g_mapsSinceReset;
+bool g_mapSinceGameDat = false;
+
+void noteGameFileOpen(const std::string& vpath) {
+  if (!g_mainLoopFn) return;
+  std::string low = vpath;
+  for (char& c : low) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  if (low.size() > 6 && low.compare(low.size() - 6, 6, ".wolfx") == 0) low.resize(low.size() - 6);
+  const size_t slash = low.find_last_of('/');
+  const std::string name = slash == std::string::npos ? low : low.substr(slash + 1);
+  if (name.size() > 4 && name.compare(name.size() - 4, 4, ".mps") == 0) {
+    g_mapsSinceReset.insert(name);
+    g_mapSinceGameDat = true;
+    return;
+  }
+  if (name != "game.dat" || low.find("/basicdata/") == std::string::npos || !g_mapSinceGameDat) return;
+  const bool titleQuit = g_mapsSinceReset.size() <= 1 && !g_expectReset;
+  g_mapsSinceReset.clear();
+  g_mapSinceGameDat = false;
+  g_expectReset = false;
+  if (!titleQuit) {
+    logMsg("[reset] game reset (back to title)");
+    return;
+  }
+  logMsg("[exit] the game quit from its title screen -> %s", g_returnNro.empty() ? "exit" : "launcher");
+  g_returnToLauncher = !g_returnNro.empty();
+  g_shouldExit = true;
+  unwindOrJump(JMP_EXIT);
+}
+
 u32 w2c_env_0x5F_syscall_openat(struct w2c_env*, u32 dirfd, u32 pathP, u32 flags, u32) {
   if (wasmCStr(pathP).empty()) return static_cast<u32>(-44);  // like in a browser; it used to open a folder
   std::string vpath = resolveAtVPath(static_cast<s32>(dirfd), pathP);
@@ -2034,6 +2292,7 @@ u32 w2c_env_0x5F_syscall_openat(struct w2c_env*, u32 dirfd, u32 pathP, u32 flags
   }
 
   if (!wantWrite) {
+    noteGameFileOpen(vpath);
     auto bytes = g_vfs.readFile(vpath);
     if (!bytes) {
       // Missing game files are the usual cause of in-game "file not found" errors; log the first few
@@ -2773,7 +3032,17 @@ int main(int argc, char* argv[]) {
 
   mkdirsHost(g_launcherDir + "/log");
   g_logFile = fopen((g_launcherDir + "/log/wolf.log").c_str(), "wb");
+  {
+    // Basic / Advanced log, before anything else is written
+    sw2json::JVal settings;
+    std::string source;
+    if (readGameSettings(g_gameDir, settings, source)) {
+      const sw2json::JVal* lv = sw2json::jsonGet(settings, "log");
+      g_logAdvanced = lv && lv->type == sw2json::JVal::Str && lv->s == "advanced";
+    }
+  }
   logMsg("=== SW2RPGMGL v" SW2RPGMGL_VERSION " — WOLF RPG Editor Engine (wolf.log) ===");
+  if (g_logAdvanced) logMsg("[log] advanced log on");
   logMsg("gameTitle:   %s", g_loadingTitle.c_str());
   logMsg("selfNro:     %s", g_selfNro.c_str());
   logMsg("launcherDir: %s", g_launcherDir.c_str());

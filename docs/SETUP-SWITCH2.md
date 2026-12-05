@@ -80,8 +80,8 @@ In most games **A** confirms, **B** cancels, **X** opens the menu, **Y** dashes 
 
 **Hold − (Minus)** for half a second to open the **Quick Menu** (a short tap still goes to the game):
 
-- **Display** options: screen mode, filter, 720p / 1080p
-- **Controls:** change what each button does in this game
+- **Display** options: screen mode, scaling filter
+- **Controls:** change what each button does in this game (**Controller** view), or which keyboard key it presses (**Keyboard** view; switch views with **L / R**). **X** sets a button back to default. The short tap of − can be changed too
 - **Performance HUD:** Off, Basic (FPS) or Pro (more details)
 - **Soft Reset**, **Return to Game Select** and **Exit**
 
@@ -105,7 +105,7 @@ Saves are kept inside each game's folder, in the same format as on PC, so you ca
 
 - **A game doesn't show up:** make sure you copied the game's whole folder (not just the `.exe`) straight into `games/`, not inside an extra folder. Press **X** on the game list to rescan.
 - **The buttons do the wrong thing:** change them with **Controls** in the Quick Menu, or **ZR** on the game list.
-- **A game is slow:** set **720p** in the Quick Menu (it takes effect at the next start).
+- **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR** on the game list).
 - **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor and `launcher.log` is the game list. Include the matching log when you report a problem.
 
 Compatibility is still a work in progress, so some games may have glitches, run slowly, or not start at all.

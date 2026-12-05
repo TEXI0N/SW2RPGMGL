@@ -62,7 +62,7 @@ ELF_BIN="$WORK_DIR/build-switch2/mkxp-z.cortex-a78c"
 if [ -n "$APP_VERSION" ] && [ -f "$ELF_BIN" ]; then
   echo "=== Stamping mkxp-z-switch2.nro with SW2RPGMGL version $APP_VERSION ==="
   STAMP_DIR="$(mktemp -d)"
-  nacptool --create mkxp-z "SW2RPGMGL XP/VX/VX Ace engine (mkxp-z)" "$APP_VERSION" "$STAMP_DIR/mkxp-z.nacp" > /dev/null
+  nacptool --create mkxp-z "Texion" "$APP_VERSION" "$STAMP_DIR/mkxp-z.nacp" > /dev/null
   python3 "$WORK_DIR/switch/nro/make_nro.py" "$DEVKITPRO/tools/bin/elf2nro" "$ELF_BIN" "$STAMP_DIR/mkxp-z.nacp" \
     "$WORK_DIR/switch/icon.jpg" "$STAMP_DIR/mkxp-z.nro" "$STAMP_DIR/staging" \
     "$WORK_DIR/switch/romfs-root" "$WORK_DIR/scripts/preload/win32_wrap.rb" > /dev/null

@@ -4744,6 +4744,836 @@ def patch_hud_basic_fps_only() -> None:
     )
 
 
+def patch_all(rel: str, marker: str, old: str, new: str) -> None:
+    """Replaces every occurrence of `old` (there must be one at least)."""
+    p = ROOT / rel
+    text = p.read_text(encoding="utf-8").replace("\r\n", "\n")
+    if marker in text:
+        print(f"[ok] {rel} already patched ({marker})")
+        return
+    if old not in text:
+        raise RuntimeError(f"Pattern not found in {rel}:\n{old[:200]}")
+    text = text.replace(old, new)
+    p.write_text(text, encoding="utf-8", newline="\n")
+    print(f"[patched] {rel} ({marker})")
+
+
+def patch_controls_keys_minus() -> None:
+    # Per-game controls, part 2: the short tap of Minus can be mapped ("buttons": {"Minus": "X"}), and buttons can
+    # press keyboard keys instead ("keys": {"L": "Q", "Minus": "F5"}). Holding Minus always opens the Quick Menu.
+    core = (
+        "// [switch2-controls-keys]\n"
+        "int g_sw2MinusMap = -2;           // the Minus tap: -2 the game's own, -1 nothing, else a button\n"
+        "std::string g_sw2KeyName[kSw2N + 1];  // key a source presses instead (index kSw2N: the Minus tap)\n"
+        "bool g_sw2MinusPulse = false;\n"
+        "std::set<int> g_sw2HeldKeys;      // scancodes pressed for a button\n"
+        "\n"
+        "const char *const kSw2KeyNames[] = {\n"
+        "    \"Enter\", \"Escape\", \"Space\", \"Shift\", \"Ctrl\", \"Alt\", \"Tab\", \"Backspace\", \"Up\", \"Down\", \"Left\", \"Right\",\n"
+        "    \"PageUp\", \"PageDown\", \"Home\", \"End\", \"Insert\", \"Delete\",\n"
+        "    \"A\", \"B\", \"C\", \"D\", \"E\", \"F\", \"G\", \"H\", \"I\", \"J\", \"K\", \"L\", \"M\", \"N\", \"O\", \"P\", \"Q\", \"R\", \"S\", \"T\", \"U\",\n"
+        "    \"V\", \"W\", \"X\", \"Y\", \"Z\", \"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\",\n"
+        "    \"F1\", \"F2\", \"F3\", \"F4\", \"F5\", \"F6\", \"F7\", \"F8\", \"F9\", \"F10\", \"F11\", \"F12\",\n"
+        "};\n"
+        "\n"
+        "// SDL scancode of a key name of the list above (0 = not one of them)\n"
+        "int sw2KeyScancode(const std::string &n) {\n"
+        "    bool known = false;\n"
+        "    for (const char *k : kSw2KeyNames) known = known || n == k;\n"
+        "    if (!known) return 0;\n"
+        "    const char *sdl = n == \"Enter\" ? \"Return\" : n == \"Shift\" ? \"Left Shift\" : n == \"Ctrl\" ? \"Left Ctrl\"\n"
+        "                    : n == \"Alt\" ? \"Left Alt\" : n.c_str();\n"
+        "    const SDL_Scancode sc = SDL_GetScancodeFromName(sdl);\n"
+        "    return sc == SDL_SCANCODE_UNKNOWN ? 0 : (int)sc;\n"
+        "}\n"
+        "\n"
+        "int sw2SourceIndex(const std::string &n) { return n == \"Minus\" ? kSw2N : sw2Index(n); }\n"
+        "\n"
+        "void sw2RecomputeActive() {\n"
+        "    g_sw2MapActive = g_sw2MinusMap != -2;\n"
+        "    for (int i = 0; i < kSw2N; i++) g_sw2MapActive = g_sw2MapActive || g_sw2Map[i] != i;\n"
+        "    for (int i = 0; i <= kSw2N; i++) g_sw2MapActive = g_sw2MapActive || !g_sw2KeyName[i].empty();\n"
+        "}\n"
+        "\n"
+        "void sw2LoadButtonMap() {\n"
+        "    for (int i = 0; i < kSw2N; i++) g_sw2Map[i] = i;\n"
+        "    g_sw2MinusMap = -2;\n"
+        "    for (auto &k : g_sw2KeyName) k.clear();\n"
+        "    std::string text;\n"
+        "    for (const char *name : {\"sw2rpgmgl.json\", \"mv-loader.json\"}) {\n"
+        "        std::ifstream in(name, std::ios::binary);\n"
+        "        if (!in) continue;\n"
+        "        std::stringstream ss;\n"
+        "        ss << in.rdbuf();\n"
+        "        text = ss.str();\n"
+        "        break;\n"
+        "    }\n"
+        "    if (text.empty()) return;\n"
+        "    try {\n"
+        "        json5pp::value v = json5pp::parse5(text);\n"
+        "        if (!v.is_object()) return;\n"
+        "        auto &o = v.as_object();\n"
+        "        auto it = o.find(\"buttons\");\n"
+        "        if (it != o.end() && it->second.is_object()) {\n"
+        "            for (auto &kv : it->second.as_object()) {\n"
+        "                const int p = sw2SourceIndex(kv.first);\n"
+        "                if (p < 0 || !kv.second.is_string()) continue;\n"
+        "                const std::string t = kv.second.as_string();\n"
+        "                const int l = (t == \"None\") ? -1 : sw2Index(t);\n"
+        "                if (l == -2) continue;\n"
+        "                if (p == kSw2N) g_sw2MinusMap = l;\n"
+        "                else g_sw2Map[p] = l;\n"
+        "            }\n"
+        "        }\n"
+        "        auto kit = o.find(\"keys\");\n"
+        "        if (kit != o.end() && kit->second.is_object()) {\n"
+        "            for (auto &kv : kit->second.as_object()) {\n"
+        "                const int p = sw2SourceIndex(kv.first);\n"
+        "                if (p < 0 || !kv.second.is_string() || !sw2KeyScancode(kv.second.as_string())) continue;\n"
+        "                g_sw2KeyName[p] = kv.second.as_string();\n"
+        "            }\n"
+        "        }\n"
+        "    } catch (...) {\n"
+        "        Debug() << \"[buttons] could not read sw2rpgmgl.json\";\n"
+        "        return;\n"
+        "    }\n"
+        "    sw2RecomputeActive();\n"
+        "    if (g_sw2MapActive) Debug() << \"[buttons] per-game controls active\";\n"
+        "}\n"
+        "\n"
+        "void sw2ApplyButtonMap(bool *outB, int *outA) {\n"
+        "    memcpy(outB, g_sw2PhysB, sizeof(g_sw2PhysB));\n"
+        "    memcpy(outA, g_sw2PhysA, sizeof(g_sw2PhysA));\n"
+        "    if (!g_sw2MapActive) return;\n"
+        "    for (int i = 0; i < kSw2N; i++) {\n"
+        "        if (kSw2Srcs[i].axis) outA[kSw2Srcs[i].idx] = 0;\n"
+        "        else outB[kSw2Srcs[i].idx] = false;\n"
+        "    }\n"
+        "    auto press = [&](int l, int val) {\n"
+        "        const Sw2Src &d = kSw2Srcs[l];\n"
+        "        if (d.axis) { if (val > outA[d.idx]) outA[d.idx] = val; }\n"
+        "        else if (val > 0x4000) outB[d.idx] = true;\n"
+        "    };\n"
+        "    for (int p = 0; p < kSw2N; p++) {\n"
+        "        const int l = g_sw2Map[p];\n"
+        "        if (l < 0 || !g_sw2KeyName[p].empty()) continue;  // a button with a key is no button\n"
+        "        const Sw2Src &s = kSw2Srcs[p];\n"
+        "        press(l, s.axis ? g_sw2PhysA[s.idx] : (g_sw2PhysB[s.idx] ? 32767 : 0));\n"
+        "    }\n"
+        "    if (g_sw2MinusPulse && g_sw2MinusMap >= 0 && g_sw2KeyName[kSw2N].empty()) press(g_sw2MinusMap, 32767);\n"
+        "}\n"
+        "\n"
+        "// Presses / releases the keyboard keys of the buttons that have one\n"
+        "void sw2ApplyKeys(uint8_t *keyStates) {\n"
+        "    std::set<int> want;\n"
+        "    for (int p = 0; p <= kSw2N; p++) {\n"
+        "        if (g_sw2KeyName[p].empty()) continue;\n"
+        "        bool down;\n"
+        "        if (p == kSw2N) down = g_sw2MinusPulse;\n"
+        "        else down = kSw2Srcs[p].axis ? g_sw2PhysA[kSw2Srcs[p].idx] > 0x4000 : g_sw2PhysB[kSw2Srcs[p].idx];\n"
+        "        const int sc = sw2KeyScancode(g_sw2KeyName[p]);\n"
+        "        if (down && sc) want.insert(sc);\n"
+        "    }\n"
+        "    for (int sc : g_sw2HeldKeys) if (!want.count(sc)) keyStates[sc] = 0;\n"
+        "    for (int sc : want) keyStates[sc] = 1;\n"
+        "    g_sw2HeldKeys = want;\n"
+        "}\n"
+    )
+    patch_between(
+        "src/eventthread.cpp",
+        "// [switch2-controls-keys]",
+        "void sw2LoadButtonMap() {\n",
+        "        else if (val > 0x4000) outB[d.idx] = true;\n    }\n}\n",
+        core,
+    )
+    patch_file(
+        "src/eventthread.cpp",
+        "// [switch2-controls-keys-set]",
+        [("#include <sstream>\nnamespace {\n", "#include <sstream>\n#include <set>\n// [switch2-controls-keys-set]\nnamespace {\n")],
+    )
+    patch_all(
+        "src/eventthread.cpp",
+        "sw2ApplyKeys(keyStates);",
+        "                switch_controls_update(controllerState.buttons, controllerState.axes, keyStates);\n",
+        "                switch_controls_update(controllerState.buttons, controllerState.axes, keyStates);\n"
+        "                sw2ApplyKeys(keyStates);\n",
+    )
+    api = (
+        "// [switch2-controls-keys-api] the Quick Menu's Controls page (binding/input-binding.cpp)\n"
+        "static void sw2SaveControls() {\n"
+        "    std::string text, source;\n"
+        "    for (const char *f : {\"sw2rpgmgl.json\", \"mv-loader.json\"}) {\n"
+        "        std::ifstream in(f, std::ios::binary);\n"
+        "        if (!in) continue;\n"
+        "        std::stringstream ss;\n"
+        "        ss << in.rdbuf();\n"
+        "        text = ss.str();\n"
+        "        source = f;\n"
+        "        break;\n"
+        "    }\n"
+        "    json5pp::value root = json5pp::object({});\n"
+        "    if (!text.empty()) {\n"
+        "        try {\n"
+        "            root = json5pp::parse5(text);\n"
+        "        } catch (...) {\n"
+        "            Debug() << \"[buttons] sw2rpgmgl.json is not valid JSON; not saved\";\n"
+        "            return;\n"
+        "        }\n"
+        "        if (!root.is_object()) return;\n"
+        "    }\n"
+        "    json5pp::value buttons = json5pp::object({});\n"
+        "    json5pp::value keys = json5pp::object({});\n"
+        "    for (int i = 0; i < kSw2N; i++) {\n"
+        "        if (g_sw2Map[i] == i) continue;\n"
+        "        buttons.as_object()[kSw2Srcs[i].name] =\n"
+        "            json5pp::value(std::string(g_sw2Map[i] < 0 ? \"None\" : kSw2Srcs[g_sw2Map[i]].name));\n"
+        "    }\n"
+        "    if (g_sw2MinusMap != -2)\n"
+        "        buttons.as_object()[\"Minus\"] =\n"
+        "            json5pp::value(std::string(g_sw2MinusMap < 0 ? \"None\" : kSw2Srcs[g_sw2MinusMap].name));\n"
+        "    for (int i = 0; i <= kSw2N; i++) {\n"
+        "        if (!g_sw2KeyName[i].empty())\n"
+        "            keys.as_object()[i == kSw2N ? \"Minus\" : kSw2Srcs[i].name] = json5pp::value(g_sw2KeyName[i]);\n"
+        "    }\n"
+        "    auto &o = root.as_object();\n"
+        "    if (buttons.as_object().empty()) o.erase(\"buttons\");\n"
+        "    else o[\"buttons\"] = buttons;\n"
+        "    if (keys.as_object().empty()) o.erase(\"keys\");\n"
+        "    else o[\"keys\"] = keys;\n"
+        "    if (o.empty()) {\n"
+        "        remove(\"sw2rpgmgl.json\");\n"
+        "    } else {\n"
+        "        {\n"
+        "            std::ofstream out(\"sw2rpgmgl.json.tmp\", std::ios::binary | std::ios::trunc);\n"
+        "            out << root.stringify() << \"\\n\";\n"
+        "            if (!out) { Debug() << \"[buttons] could not write sw2rpgmgl.json\"; return; }\n"
+        "        }\n"
+        "        remove(\"sw2rpgmgl.json\");\n"
+        "        rename(\"sw2rpgmgl.json.tmp\", \"sw2rpgmgl.json\");\n"
+        "    }\n"
+        "    if (source == \"mv-loader.json\") remove(\"mv-loader.json\");\n"
+        "    Debug() << \"[buttons] saved the controls\";\n"
+        "}\n"
+        "\n"
+        "static void sw2Reapply() {\n"
+        "    sw2RecomputeActive();\n"
+        "    sw2ApplyButtonMap(EventThread::controllerState.buttons, EventThread::controllerState.axes);\n"
+        "    sw2ApplyKeys(EventThread::keyStates);\n"
+        "}\n"
+        "\n"
+        "const char *sw2_button_target(const char *name) {\n"
+        "    static std::string out;\n"
+        "    out.clear();\n"
+        "    const int p = sw2SourceIndex(name ? name : \"\");\n"
+        "    if (p == kSw2N) {\n"
+        "        if (g_sw2MinusMap != -2) out = g_sw2MinusMap < 0 ? \"None\" : kSw2Srcs[g_sw2MinusMap].name;\n"
+        "    } else if (p >= 0 && g_sw2Map[p] != p) {\n"
+        "        out = g_sw2Map[p] < 0 ? \"None\" : kSw2Srcs[g_sw2Map[p]].name;\n"
+        "    }\n"
+        "    return out.c_str();\n"
+        "}\n"
+        "\n"
+        "const char *sw2_key_target(const char *name) {\n"
+        "    const int p = sw2SourceIndex(name ? name : \"\");\n"
+        "    return p >= 0 ? g_sw2KeyName[p].c_str() : \"\";\n"
+        "}\n"
+        "\n"
+        "bool sw2_phys_button(const char *name) {\n"
+        "    const int p = sw2Index(name ? name : \"\");\n"
+        "    if (p < 0) return false;\n"
+        "    const Sw2Src &s = kSw2Srcs[p];\n"
+        "    return s.axis ? g_sw2PhysA[s.idx] > 0x4000 : g_sw2PhysB[s.idx];\n"
+        "}\n"
+        "\n"
+        "bool sw2_set_button_target(const char *name, const char *target) {\n"
+        "    const int p = sw2SourceIndex(name ? name : \"\");\n"
+        "    if (p < 0) return false;\n"
+        "    const std::string t = target ? target : \"\";\n"
+        "    const int l = t.empty() ? -2 : (t == \"None\" ? -1 : sw2Index(t));\n"
+        "    if (!t.empty() && l == -2) return false;\n"
+        "    if (p == kSw2N) g_sw2MinusMap = l;\n"
+        "    else g_sw2Map[p] = l == -2 ? p : l;\n"
+        "    sw2Reapply();\n"
+        "    sw2SaveControls();\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "bool sw2_set_key(const char *name, const char *key) {\n"
+        "    const int p = sw2SourceIndex(name ? name : \"\");\n"
+        "    if (p < 0) return false;\n"
+        "    const std::string k = key ? key : \"\";\n"
+        "    if (!k.empty() && !sw2KeyScancode(k)) return false;\n"
+        "    g_sw2KeyName[p] = k;\n"
+        "    sw2Reapply();\n"
+        "    sw2SaveControls();\n"
+        "    return true;\n"
+        "}\n"
+        "\n"
+        "bool sw2_minus_mapped() { return g_sw2MinusMap != -2 || !g_sw2KeyName[kSw2N].empty(); }\n"
+        "\n"
+        "void sw2_set_minus_pulse(bool on) {\n"
+        "    if (g_sw2MinusPulse == on) return;\n"
+        "    g_sw2MinusPulse = on;\n"
+        "    sw2ApplyButtonMap(EventThread::controllerState.buttons, EventThread::controllerState.axes);\n"
+        "    sw2ApplyKeys(EventThread::keyStates);\n"
+        "}\n"
+    )
+    patch_between(
+        "src/eventthread.cpp",
+        "// [switch2-controls-keys-api]",
+        "const char *sw2_button_target(const char *name) {\n",
+        "    Debug() << \"[buttons] saved:\" << name << \"->\" << (t.empty() ? std::string(\"default\") : t);\n"
+        "    return true;\n}\n",
+        api,
+    )
+    patch_file(
+        "binding/input-binding.cpp",
+        "// [switch2-controls-keys-ruby]",
+        [
+            (
+                "RB_METHOD(inputSw2PhysPress) {\n",
+                "// [switch2-controls-keys-ruby]\n"
+                "const char *sw2_key_target(const char *name);\n"
+                "bool sw2_set_key(const char *name, const char *key);\n"
+                "bool sw2_minus_mapped();\n"
+                "void sw2_set_minus_pulse(bool on);\n"
+                "\n"
+                "RB_METHOD(inputSw2KeyTarget) {\n"
+                "    RB_UNUSED_PARAM;\n"
+                "    char *name = 0;\n"
+                "    rb_get_args(argc, argv, \"z\", &name RB_ARG_END);\n"
+                "    return rb_str_new_cstr(sw2_key_target(name));\n"
+                "}\n"
+                "\n"
+                "RB_METHOD(inputSw2SetKey) {\n"
+                "    RB_UNUSED_PARAM;\n"
+                "    char *name = 0, *key = 0;\n"
+                "    rb_get_args(argc, argv, \"zz\", &name, &key RB_ARG_END);\n"
+                "    return rb_bool_new(sw2_set_key(name, key));\n"
+                "}\n"
+                "\n"
+                "RB_METHOD(inputSw2MinusMapped) {\n"
+                "    RB_UNUSED_PARAM;\n"
+                "    return rb_bool_new(sw2_minus_mapped());\n"
+                "}\n"
+                "\n"
+                "RB_METHOD(inputSw2MinusPulse) {\n"
+                "    RB_UNUSED_PARAM;\n"
+                "    bool on = false;\n"
+                "    rb_get_args(argc, argv, \"b\", &on RB_ARG_END);\n"
+                "    sw2_set_minus_pulse(on);\n"
+                "    return Qnil;\n"
+                "}\n"
+                "\n"
+                "RB_METHOD(inputSw2PhysPress) {\n",
+            ),
+            (
+                '    _rb_define_module_function(module, "sw2_phys_press?", inputSw2PhysPress);\n',
+                '    _rb_define_module_function(module, "sw2_phys_press?", inputSw2PhysPress);\n'
+                '    _rb_define_module_function(module, "sw2_key_target", inputSw2KeyTarget);\n'
+                '    _rb_define_module_function(module, "sw2_set_key", inputSw2SetKey);\n'
+                '    _rb_define_module_function(module, "sw2_minus_mapped?", inputSw2MinusMapped);\n'
+                '    _rb_define_module_function(module, "sw2_minus_pulse", inputSw2MinusPulse);\n',
+            ),
+        ],
+    )
+
+    # Ruby: the tap pulse and the Controls page with two views
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-minus-tap-map]",
+        [
+            (
+                "\t\t$__sw2_minus_tap_frames = $__sw2_minus_tap_frames.to_i - 1 if $__sw2_minus_tap_frames.to_i > 0\n",
+                "\t\t$__sw2_minus_tap_frames = $__sw2_minus_tap_frames.to_i - 1 if $__sw2_minus_tap_frames.to_i > 0\n"
+                "\t\t# [switch2-minus-tap-map] the tap, mapped to a button or key in Controls: pressed for a few frames\n"
+                "\t\tif Input.respond_to?(:sw2_minus_pulse)\n"
+                "\t\t\tpulse = @minus_pulse.to_i > 0\n"
+                "\t\t\tInput.sw2_minus_pulse(pulse) if pulse || @minus_pulsing\n"
+                "\t\t\t@minus_pulsing = pulse\n"
+                "\t\t\t@minus_pulse -= 1 if pulse\n"
+                "\t\tend\n",
+            ),
+            (
+                "\t\t\t$__sw2_minus_tap_frames = 3 if @menu_hold_t0 && !@menu_hold_fired\n",
+                "\t\t\tif @menu_hold_t0 && !@menu_hold_fired\n"
+                "\t\t\t\tif Input.respond_to?(:sw2_minus_mapped?) && Input.sw2_minus_mapped?\n"
+                "\t\t\t\t\t@minus_pulse = 4\n"
+                "\t\t\t\telse\n"
+                "\t\t\t\t\t$__sw2_minus_tap_frames = 3\n"
+                "\t\t\t\tend\n"
+                "\t\t\tend\n",
+            ),
+        ],
+    )
+    new_page = _tabs("""    # [switch2-controls-views] Controls page: Buttons and Keyboard views (L / R or the first row)
+    CONTROL_BUTTONS = [["A", "A"], ["B", "B"], ["X", "X"], ["Y", "Y"], ["L", "L"], ["R", "R"], ["ZL", "ZL"],
+                       ["ZR", "ZR"], ["Plus", "+"], ["LStick", "L3"], ["RStick", "R3"], ["Minus", "- (tap)"]]
+    BUTTON_TARGETS = CONTROL_BUTTONS[0...-1].map { |n, _| n }
+    KEY_NAMES = %w[Enter Escape Space Shift Ctrl Alt Tab Backspace Up Down Left Right PageUp PageDown Home End
+                   Insert Delete] + ("A".."Z").to_a + ("0".."9").to_a + (1..12).map { |i| "F#{i}" }
+
+    def self.controls_available?
+        Input.respond_to?(:sw2_button_target)
+    end
+
+    # A press of a real button (the menu works whatever the game's button map is)
+    def self.phys_trigger?(name)
+        @phys_prev ||= {}
+        now = Input.sw2_phys_press?(name)
+        was = @phys_prev[name]
+        @phys_prev[name] = now
+        now && !was
+    end
+
+    def self.menu_a?
+        controls_available? ? phys_trigger?("A") : raw_trigger?(:C, Input::C)
+    end
+
+    def self.menu_b?
+        controls_available? ? phys_trigger?("B") : raw_trigger?(:B, Input::B)
+    end
+
+    def self.prime_menu_buttons
+        return unless controls_available?
+        %w[A B X L R].each { |b| phys_trigger?(b) }
+    end
+
+    def self.key_of(name)
+        Input.respond_to?(:sw2_key_target) ? Input.sw2_key_target(name).to_s : ""
+    end
+
+    def self.control_value(name, view)
+        k = key_of(name)
+        return(k.empty? ? "Default (button)" : k) if view == :keys
+        return "Key #{k}" unless k.empty?
+        t = Input.sw2_button_target(name)
+        return(name == "Minus" ? "Default (game)" : "Default") if t.nil? || t.empty?
+        return "Nothing" if t == "None"
+        (CONTROL_BUTTONS.find { |n, _| n == t } || [t, t])[1]
+    end
+
+    def self.change_control(name, dir, view)
+        if view == :keys
+            opts = [""] + KEY_NAMES
+            Input.sw2_set_key(name, opts[((opts.index(key_of(name)) || 0) + dir) % opts.length])
+        else
+            opts = name == "Minus" ? [""] + BUTTON_TARGETS + ["None"] : BUTTON_TARGETS + ["None"]
+            t = Input.sw2_button_target(name)
+            cur = (t.nil? || t.empty?) ? (name == "Minus" ? "" : name) : t
+            nxt = opts[((opts.index(cur) || 0) + dir) % opts.length]
+            Input.sw2_set_key(name, "") if Input.respond_to?(:sw2_set_key)  # a button takes the key away
+            Input.sw2_set_button(name, nxt == name ? "" : nxt)
+        end
+    end
+
+    def self.clear_control(name, view)
+        view == :keys ? Input.sw2_set_key(name, "") : Input.sw2_set_button(name, "")
+    end
+
+    def self.run_controls_page(bmp)
+        sel = 0
+        view = :buttons
+        keys_ok = Input.respond_to?(:sw2_set_key)
+        n = CONTROL_BUTTONS.length + 3
+        draw = lambda do
+            rows = ["View:   #{sel == 0 ? '<  ' : ''}#{view == :buttons ? 'Buttons' : 'Keyboard'}#{sel == 0 ? '  >' : ''}"]
+            CONTROL_BUTTONS.each_with_index do |(name, label), i|
+                v = control_value(name, view)
+                rows << "#{label}:   #{sel == i + 1 ? "<  #{v}  >" : v}"
+            end
+            rows << (view == :buttons ? "Reset Buttons to Default" : "Reset Keys to Default")
+            rows << "Back"
+            title = view == :buttons ? "Controls - Buttons" : "Controls - Keyboard"
+            hint = view == :buttons ? "What each button does. Hold (-): this menu.  L/R: Keyboard  X: Default  B: Back" :
+                                      "A key a button presses instead.  L/R: Buttons  X: Default  B: Back"
+            draw_menu_panel(bmp, title, hint, rows, sel)
+        end
+        draw.call
+        prime_menu_buttons
+        loop do
+            Graphics.__switch_update
+            raw_update
+            a = phys_trigger?("A")
+            b = phys_trigger?("B")
+            x = phys_trigger?("X")
+            lr = phys_trigger?("L") | phys_trigger?("R")
+            return if b
+            left = raw_repeat?(:LEFT, Input::LEFT)
+            right = raw_repeat?(:RIGHT, Input::RIGHT)
+            name = sel >= 1 && sel <= CONTROL_BUTTONS.length ? CONTROL_BUTTONS[sel - 1][0] : nil
+            if keys_ok && (lr || (sel == 0 && (a || left || right)))
+                view = view == :buttons ? :keys : :buttons
+            elsif raw_repeat?(:UP, Input::UP)
+                sel = (sel - 1) % n
+            elsif raw_repeat?(:DOWN, Input::DOWN)
+                sel = (sel + 1) % n
+            elsif name && left
+                change_control(name, -1, view)
+            elsif name && right
+                change_control(name, 1, view)
+            elsif name && x
+                clear_control(name, view)
+            elsif a
+                return if sel == n - 1
+                if sel == n - 2
+                    CONTROL_BUTTONS.each { |nm, _| clear_control(nm, view) }
+                elsif name
+                    change_control(name, 1, view)
+                end
+            else
+                next
+            end
+            draw.call
+        end
+    end
+""")
+    patch_between(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-controls-views]",
+        "\tCONTROL_BUTTONS = [[",
+        "\t\t\telse\n\t\t\t\tnext\n\t\t\tend\n\t\t\tdraw.call\n\t\tend\n\tend\n",
+        new_page,
+    )
+
+
+def patch_controls_controller_view() -> None:
+    # The "Buttons" view is called "Controller"; X / Reset there also take a button's key away.
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-controls-controller-view]",
+        [
+            (
+                "\t\tview == :keys ? Input.sw2_set_key(name, \"\") : Input.sw2_set_button(name, \"\")\n",
+                "\t\t# [switch2-controls-controller-view] Controller view: plain default (no other button, no key)\n"
+                "\t\tInput.sw2_set_key(name, \"\") if Input.respond_to?(:sw2_set_key)\n"
+                "\t\tInput.sw2_set_button(name, \"\") unless view == :keys\n",
+            ),
+            ("view == :buttons ? 'Buttons' : 'Keyboard'", "view == :buttons ? 'Controller' : 'Keyboard'"),
+            ("\"Reset Buttons to Default\"", "\"Reset All to Default\""),
+            ("\"Controls - Buttons\"", "\"Controls - Controller\""),
+            ("presses instead.  L/R: Buttons  X: Default", "presses instead.  L/R: Controller  X: Default"),
+        ],
+    )
+
+
+def patch_ui_font_present() -> None:
+    # Font.name = "SW2RPGMGL UI" must count as an existing font; otherwise mkxp falls back to the
+    # built-in font and logs "Primary font not found" every time the Quick Menu / HUD sets the name.
+    patch_file(
+        "src/display/font.cpp",
+        "// [switch2-ui-font-present]",
+        [
+            (
+                "\tconst FontSet &set = p->sets[family];\n"
+                "\n"
+                "\treturn !set->empty();\n",
+                "#ifdef __SWITCH__\n"
+                "\t// [switch2-ui-font-present] the Switch system font (switch/switch_pickerui.cpp)\n"
+                "\tif (family == \"sw2rpgmgl ui\")\n"
+                "\t{\n"
+                "\t\tconst void *data = nullptr;\n"
+                "\t\tsize_t size = 0;\n"
+                "\t\tif (sw2_ui_font_data(&data, &size))\n"
+                "\t\t\treturn true;\n"
+                "\t}\n"
+                "#endif\n"
+                "\n"
+                "\tconst FontSet &set = p->sets[family];\n"
+                "\n"
+                "\treturn !set->empty();\n",
+            ),
+        ],
+    )
+
+
+def patch_perf_trace_stutter() -> None:
+    # The slow-frame tracer: also on with sdmc:/switch/SW2RPGMGL/debug.txt, and it logs short
+    # stutters too (a frame over 1.6x the game's frame time, e.g. 40 ms at 40 FPS) instead of 80 ms+.
+    patch_file(
+        "switch/romfs-root/preload/perf_trace.rb",
+        "# [switch2-perf-stutter]",
+        [
+            (
+                'if File.exist?("sdmc:/switch/mkxp-z/debug.txt")\n',
+                '# [switch2-perf-stutter] also sdmc:/switch/SW2RPGMGL/debug.txt; short stutters are logged too\n'
+                'if File.exist?("sdmc:/switch/SW2RPGMGL/debug.txt") || File.exist?("sdmc:/switch/mkxp-z/debug.txt")\n',
+            ),
+            (
+                "\t\tSLOW = 0.08\n",
+                "\t\tSLOW = 0.08\n"
+                "\n"
+                "\t\tdef self.slow_limit\n"
+                "\t\t\trate = (Graphics.frame_rate rescue 60).to_f\n"
+                "\t\t\trate = 60.0 if rate <= 0\n"
+                "\t\t\t[1.6 / rate, 0.03].max\n"
+                "\t\tend\n",
+            ),
+            (
+                "\t\t\tif @last && t - @last > SLOW\n",
+                "\t\t\tif @last && t - @last > slow_limit\n",
+            ),
+        ],
+    )
+
+
+def patch_perf_trace_prepend() -> None:
+    # win32api_stub.rb prepends path fixes to File / Dir / FileTest / IO. Aliasing a prepended method and
+    # redefining it below the prepend makes its `super` loop back forever (SystemStackError at boot with
+    # debug.txt on). Time those through a prepended module as well.
+    patch_file(
+        "switch/romfs-root/preload/perf_trace.rb",
+        "# [switch2-perf-prepend]",
+        [
+            (
+                "\t\tdef self.wrap(owner, names, label)\n"
+                "\t\t\tnames.each do |name|\n",
+                "\t\tdef self.wrap(owner, names, label)\n"
+                "\t\t\t# [switch2-perf-prepend] a class with a prepended module (the path fixes) is timed\n"
+                "\t\t\t# through another prepended module; aliasing there makes super loop forever\n"
+                "\t\t\tif owner.ancestors.first != owner\n"
+                "\t\t\t\tmod = Module.new\n"
+                "\t\t\t\tnames.each do |name|\n"
+                "\t\t\t\t\tnext unless owner.method_defined?(name) || owner.private_method_defined?(name)\n"
+                "\t\t\t\t\tkey = \"#{label}#{name}\"\n"
+                "\t\t\t\t\tmod.send(:define_method, name) do |*args, **kw, &blk|\n"
+                "\t\t\t\t\t\tSwitchPerf.time(key, args[0]) { super(*args, **kw, &blk) }\n"
+                "\t\t\t\t\tend\n"
+                "\t\t\t\tend\n"
+                "\t\t\t\towner.prepend(mod)\n"
+                "\t\t\t\treturn\n"
+                "\t\t\tend\n"
+                "\t\t\tnames.each do |name|\n",
+            ),
+        ],
+    )
+
+
+def patch_perf_trace_game_probes() -> None:
+    # Slow frames whose time is the game's own Ruby code: once the map scene runs, time a list of common
+    # RPG Maker / Pokemon Essentials methods (map, events, sprites, windows, text) and log the slowest.
+    probes = (
+        "\t# [switch2-perf-probes] the game's own methods, timed once the map scene runs (inclusive times)\n"
+        "\tmodule SwitchPerf\n"
+        "\t\tPROBES = {\n"
+        "\t\t\t\"Scene_Map\" => %i[updateSpritesets updateMaps showLocationWindow transfer_player createSpritesets],\n"
+        "\t\t\t\"Spriteset_Map\" => %i[initialize update dispose],\n"
+        "\t\t\t\"Spriteset_Global\" => %i[update],\n"
+        "\t\t\t\"Game_Map\" => %i[update refresh setup],\n"
+        "\t\t\t\"PokemonMapFactory\" => %i[updateMaps setMapChanged setup],\n"
+        "\t\t\t\"Game_Player\" => %i[update],\n"
+        "\t\t\t\"Game_Event\" => %i[update refresh],\n"
+        "\t\t\t\"Game_Character\" => %i[update],\n"
+        "\t\t\t\"Interpreter\" => %i[update setup],\n"
+        "\t\t\t\"Sprite_Character\" => %i[initialize update],\n"
+        "\t\t\t\"Sprite_Reflection\" => %i[update],\n"
+        "\t\t\t\"TilemapRenderer\" => %i[update refresh],\n"
+        "\t\t\t\"LocationWindow\" => %i[initialize update],\n"
+        "\t\t\t\"SpriteWindow_Base\" => %i[initialize update privRefresh],\n"
+        "\t\t\t\"Window_AdvancedTextPokemon\" => %i[initialize text= refresh resizeToFit],\n"
+        "\t\t\t\"Window_UnformattedTextPokemon\" => %i[initialize refresh],\n"
+        "\t\t\t\"Game_Screen\" => %i[update],\n"
+        "\t\t\t\"Game_System\" => %i[update],\n"
+        "\t\t\t\"Object\" => %i[getFormattedText drawFormattedChars pbDayNightTint pbUpdateSceneMap pbMapInterpreter],\n"
+        "\t\t}\n"
+        "\t\t@game_times = Hash.new(0.0)\n"
+        "\t\t@game_counts = Hash.new(0)\n"
+        "\t\t@probes_done = false\n"
+        "\n"
+        "\t\tdef self.install_probes\n"
+        "\t\t\t@probes_done = true\n"
+        "\t\t\tPROBES.each do |cname, names|\n"
+        "\t\t\t\tklass = Object.const_get(cname) rescue nil\n"
+        "\t\t\t\tnext unless klass.is_a?(Module)\n"
+        "\t\t\t\tmod = Module.new\n"
+        "\t\t\t\tnames.each do |name|\n"
+        "\t\t\t\t\tnext unless klass.method_defined?(name) || klass.private_method_defined?(name)\n"
+        "\t\t\t\t\tnext if cname == \"Object\" && name.to_s.empty?\n"
+        "\t\t\t\t\tkey = cname == \"Object\" ? name.to_s : \"#{cname}##{name}\"\n"
+        "\t\t\t\t\tpriv = klass.private_method_defined?(name)\n"
+        "\t\t\t\t\tmod.send(:define_method, name) do |*args, **kw, &blk|\n"
+        "\t\t\t\t\t\tt = SwitchPerf.now\n"
+        "\t\t\t\t\t\tbegin\n"
+        "\t\t\t\t\t\t\tsuper(*args, **kw, &blk)\n"
+        "\t\t\t\t\t\tensure\n"
+        "\t\t\t\t\t\t\tSwitchPerf.game_time(key, SwitchPerf.now - t)\n"
+        "\t\t\t\t\t\tend\n"
+        "\t\t\t\t\tend\n"
+        "\t\t\t\t\tmod.send(:private, name) if priv\n"
+        "\t\t\t\tend\n"
+        "\t\t\t\tklass.prepend(mod)\n"
+        "\t\t\tend\n"
+        "\t\t\tputs \"[perf] timing the game's map, sprite and window methods\"\n"
+        "\t\trescue StandardError => e\n"
+        "\t\t\tputs \"[perf] probes not installed: #{e.class}: #{e.message}\"\n"
+        "\t\tend\n"
+        "\n"
+        "\t\tdef self.game_time(key, dt)\n"
+        "\t\t\t@game_times[key] += dt\n"
+        "\t\t\t@game_counts[key] += 1\n"
+        "\t\tend\n"
+        "\n"
+        "\t\tdef self.game_summary\n"
+        "\t\t\treturn nil if @game_times.empty?\n"
+        "\t\t\t@game_times.sort_by { |_, v| -v }.first(8).map do |k, v|\n"
+        "\t\t\t\tformat(\"%s=%dms(%d)\", k, v * 1000, @game_counts[k])\n"
+        "\t\t\tend.join(\" \")\n"
+        "\t\tend\n"
+        "\n"
+        "\t\tdef self.game_clear\n"
+        "\t\t\tinstall_probes if !@probes_done && defined?(::Scene_Map) && $scene.is_a?(::Scene_Map)\n"
+        "\t\t\t@game_times.clear\n"
+        "\t\t\t@game_counts.clear\n"
+        "\t\tend\n"
+        "\tend\n"
+        "\n"
+    )
+    patch_file(
+        "switch/romfs-root/preload/perf_trace.rb",
+        "# [switch2-perf-probes]",
+        [
+            (
+                "\t\t\t\tline << \" major_gc_in=#{@major_in.join(\",\")}\" unless @major_in.empty?\n",
+                "\t\t\t\tline << \" major_gc_in=#{@major_in.join(\",\")}\" unless @major_in.empty?\n"
+                "\t\t\t\tgame = SwitchPerf.game_summary\n"
+                "\t\t\t\tline << \" || game: #{game}\" if game\n",
+            ),
+            (
+                "\t\t\t@major_in.clear\n",
+                "\t\t\t@major_in.clear\n"
+                "\t\t\tSwitchPerf.game_clear\n",
+            ),
+            (
+                "\tputs \"[perf] tracing slow frames\"\nend\n",
+                probes + "\tputs \"[perf] tracing slow frames\"\nend\n",
+            ),
+        ],
+    )
+
+
+def patch_log_level() -> None:
+    # Basic / Advanced log (launcher game settings: "log": "advanced"). Basic filters the noise out of mkxpz.log.
+    filter_code = '// [switch2-log-level] Basic / Advanced log, set per game in the launcher ("log": "advanced" in\n// sw2rpgmgl.json). Advanced writes everything to mkxpz.log, as before. Basic filters stdout/stderr line by\n// line: driver chatter, font fallbacks, script warnings and per-frame details are left out; errors stay.\n#include <sys/iosupport.h>\n#include <mutex>\n#include <string>\n#include <cstring>\n\nstatic int g_sw2LogFd = -1;\nstatic bool g_sw2LogAdvanced = false;\nstatic std::mutex g_sw2LogMutex;\nstatic std::string g_sw2LogLine[2];\nstatic devoptab_t g_sw2LogDev[2];\n\nstatic bool sw2LogKeep(const std::string &l) {\n    static const char *const kDrop[] = {\n        "MESA: info", "WARNING: NVK is not a conformant", "launch: ", "GL Vendor", "GL Renderer",\n        "GL Version", "GLSL Version", "Loading path cache", "Path cache completed", "ALC_SOFT_pause_device",\n        "Warning: No soundfont", "RGSS version", "Primary font not found", "Fallback font not found",\n        "[screen] ", "[perf]", "[compat] ", "[quickmenu] opened", "[bindings] ", "EventThread termination",\n        "RGSS thread ack", "openal: ", "[fs] Recovered Japanese filename alias",\n    };\n    for (const char *p : kDrop)\n        if (l.compare(0, strlen(p), p) == 0) return false;\n    // Ruby warnings from the game\'s scripts ("x.rb:12: warning: already initialized constant ...")\n    if (l.find(": warning: ") != std::string::npos) return false;\n    return true;\n}\n\nstatic void sw2LogEmit(int stream, const char *ptr, size_t len) {\n    std::lock_guard<std::mutex> lock(g_sw2LogMutex);\n    std::string &buf = g_sw2LogLine[stream];\n    size_t start = 0;\n    for (size_t i = 0; i < len; i++) {\n        if (ptr[i] != \'\\n\') continue;\n        buf.append(ptr + start, i - start + 1);\n        if (sw2LogKeep(buf)) write(g_sw2LogFd, buf.data(), buf.size());\n        buf.clear();\n        start = i + 1;\n    }\n    buf.append(ptr + start, len - start);\n    if (buf.size() > 4096) {\n        write(g_sw2LogFd, buf.data(), buf.size());\n        buf.clear();\n    }\n}\n\nstatic ssize_t sw2LogWriteOut(struct _reent *, void *, const char *ptr, size_t len) {\n    sw2LogEmit(0, ptr, len);\n    return (ssize_t)len;\n}\n\nstatic ssize_t sw2LogWriteErr(struct _reent *, void *, const char *ptr, size_t len) {\n    sw2LogEmit(1, ptr, len);\n    return (ssize_t)len;\n}\n\n// Reads "log" from the game\'s sw2rpgmgl.json (or mv-loader.json) before logging starts\nextern "C" void switch_set_log_game_dir(const char *dir) {\n    g_sw2LogAdvanced = false;\n    if (!dir || !dir[0]) return;\n    for (const char *name : {"sw2rpgmgl.json", "mv-loader.json"}) {\n        std::string path = std::string(dir) + "/" + name;\n        FILE *f = fopen(path.c_str(), "rb");\n        if (!f) continue;\n        std::string text;\n        char chunk[4096];\n        size_t n;\n        while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) text.append(chunk, n);\n        fclose(f);\n        size_t k = text.find("\\"log\\"");\n        if (k != std::string::npos) {\n            k += 5;\n            while (k < text.size() && (text[k] == \' \' || text[k] == \'\\t\' || text[k] == \'\\r\' || text[k] == \'\\n\' || text[k] == \':\')) k++;\n            g_sw2LogAdvanced = text.compare(k, 10, "\\"advanced\\"") == 0;\n        }\n        break;\n    }\n    if (g_sw2LogAdvanced) setenv("SW2_LOG_ADVANCED", "1", 1);\n}\n\n// Helper to redirect stdout/stderr to a file on the SD card\n'
+    patch_file(
+        "switch/switch_main.cpp",
+        "// [switch2-log-level]",
+        [
+            ("// Helper to redirect stdout/stderr to a file on the SD card\n", filter_code),
+            (
+                "        // Redirect stdout (1) and stderr (2) to the file descriptor\n"
+                "        dup2(fd, STDOUT_FILENO);\n"
+                "        dup2(fd, STDERR_FILENO);\n"
+                "        \n"
+                "        // Close the original file descriptor (dup2 kept a copy)\n"
+                "        close(fd);\n",
+                "        if (g_sw2LogAdvanced || switch_trace_enabled_file()) {\n"
+                "            // Redirect stdout (1) and stderr (2) to the file descriptor\n"
+                "            dup2(fd, STDOUT_FILENO);\n"
+                "            dup2(fd, STDERR_FILENO);\n"
+                "            // Close the original file descriptor (dup2 kept a copy)\n"
+                "            close(fd);\n"
+                "        } else {\n"
+                "            // [switch2-log-level] Basic: stdout / stderr go through the line filter above\n"
+                "            g_sw2LogFd = fd;\n"
+                "            for (int s = 0; s < 2; s++) {\n"
+                "                std::memset(&g_sw2LogDev[s], 0, sizeof(devoptab_t));\n"
+                "                g_sw2LogDev[s].name = s == 0 ? \"sw2out\" : \"sw2err\";\n"
+                "                g_sw2LogDev[s].write_r = s == 0 ? sw2LogWriteOut : sw2LogWriteErr;\n"
+                "            }\n"
+                "            devoptab_list[STD_OUT] = &g_sw2LogDev[0];\n"
+                "            devoptab_list[STD_ERR] = &g_sw2LogDev[1];\n"
+                "        }\n",
+            ),
+            (
+                "        printf(\"--- MKXP-Z Switch Log Start ---%s\\n\",\n"
+                "               switch_trace_enabled ? \" (debug tracing on)\" : \"\");\n",
+                "        printf(\"--- MKXP-Z Switch Log Start ---%s%s\\n\",\n"
+                "               switch_trace_enabled ? \" (debug tracing on)\" : \"\",\n"
+                "               g_sw2LogAdvanced ? \" (advanced log)\" : \"\");\n",
+            ),
+        ],
+    )
+    # debug.txt (the developer trace) also keeps the full, unfiltered log
+    patch_file(
+        "switch/switch_main.cpp",
+        "// [switch2-log-level-debug]",
+        [
+            (
+                "// Helper to redirect stdout/stderr to a file on the SD card\n",
+                "// [switch2-log-level-debug] the developer trace file keeps the full log\n"
+                "static bool switch_trace_enabled_file() {\n"
+                "    struct stat st;\n"
+                "    return stat(DEBUG_FLAG_FILE, &st) == 0 || stat(\"sdmc:/switch/SW2RPGMGL/debug.txt\", &st) == 0;\n"
+                "}\n"
+                "\n"
+                "// Helper to redirect stdout/stderr to a file on the SD card\n",
+            ),
+        ],
+    )
+    patch_file(
+        "src/main.cpp",
+        "// [switch2-log-level]",
+        [
+            (
+                "extern \"C\" void switch_enable_logging();\n",
+                "extern \"C\" void switch_enable_logging();\n"
+                "// [switch2-log-level] Basic / Advanced log from the game's sw2rpgmgl.json\n"
+                "extern \"C\" void switch_set_log_game_dir(const char *dir);\n",
+            ),
+            (
+                "    switch_enable_logging();\n"
+                "    // Before the bindings are generated: a custom profile replaces the\n",
+                "    switch_set_log_game_dir(switchGameDir);\n"
+                "    switch_enable_logging();\n"
+                "    // Before the bindings are generated: a custom profile replaces the\n",
+            ),
+        ],
+    )
+    # The slow-frame tracer also runs with the advanced log
+    patch_file(
+        "switch/romfs-root/preload/perf_trace.rb",
+        "# [switch2-perf-advanced-log]",
+        [
+            (
+                'if File.exist?("sdmc:/switch/SW2RPGMGL/debug.txt") || File.exist?("sdmc:/switch/mkxp-z/debug.txt")\n',
+                '# [switch2-perf-advanced-log] also with the advanced log (launcher game settings)\n'
+                'if ENV["SW2_LOG_ADVANCED"] == "1" || File.exist?("sdmc:/switch/SW2RPGMGL/debug.txt") ||\n'
+                '   File.exist?("sdmc:/switch/mkxp-z/debug.txt")\n',
+            ),
+        ],
+    )
+
+
+def patch_quickmenu_scaling_filter() -> None:
+    # VX Ace / VX / XP: a "Scaling Filter" Quick Menu item (Sharp by default, like the WOLF engine), saved per game.
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-scaling-filter]",
+        [
+            ("\tdef self.cycle_hud\n", '\t# [switch2-scaling-filter] Scaling filter (Quick Menu, and "filterMode" in sw2rpgmgl.json), like the WOLF\n\t# engine\'s: Sharp = whole-number scale with crisp pixels, then a smooth last step (no blur, no uneven\n\t# pixels); also mkxp-z\'s own Bicubic, Lanczos3 and xBRZ (a pixel-art upscaler).\n\tFILTERS = [\n\t\t["sharp", "Sharp", 1, true],\n\t\t["bilinear", "Smooth (Bilinear)", 1, false],\n\t\t["nearest", "Crisp (Nearest)", 0, false],\n\t\t["bicubic", "Bicubic", 2, false],\n\t\t["lanczos", "Lanczos3", 3, false],\n\t\t["xbrz", "xBRZ (pixel art)", 4, false],\n\t]\n\t@filter = "sharp"\n\n\tdef self.filter_label\n\t\t(FILTERS.find { |f| f[0] == @filter } || FILTERS[0])[1]\n\tend\n\n\tdef self.apply_filter\n\t\tf = FILTERS.find { |x| x[0] == @filter } || FILTERS[0]\n\t\tGraphics.smooth_scaling = f[2] if Graphics.respond_to?(:smooth_scaling=)\n\t\tGraphics.last_mile_scaling = true if f[3] && Graphics.respond_to?(:last_mile_scaling=)\n\t\tGraphics.integer_scaling = f[3] if Graphics.respond_to?(:integer_scaling=)\n\trescue StandardError => e\n\t\tputs "[screen] scaling filter #{@filter} not applied: #{e.class}: #{e.message}"\n\tend\n\n\tdef self.settings_text\n\t\t["sw2rpgmgl.json", "mv-loader.json"].each do |name|\n\t\t\tnext unless File.file?(name)\n\t\t\tt = File.binread(name) rescue nil\n\t\t\treturn t if t && !t.strip.empty?\n\t\tend\n\t\tnil\n\tend\n\n\tdef self.load_filter\n\t\tt = settings_text\n\t\tm = t && t.match(/"filterMode"\\s*:\\s*"([a-z]+)"/)\n\t\t@filter = m[1] if m && FILTERS.any? { |f| f[0] == m[1] }\n\t\tapply_filter\n\tend\n\n\tdef self.save_filter\n\t\tt = settings_text || "{}"\n\t\tt = t.dup.force_encoding(Encoding::BINARY)\n\t\tentry = %("filterMode": "#{@filter}").b\n\t\tif t =~ /"filterMode"\\s*:\\s*"[^"]*"/n\n\t\t\tt = t.sub(/"filterMode"\\s*:\\s*"[^"]*"/n, entry)\n\t\telsif t =~ /\\{\\s*\\}/n\n\t\t\tt = t.sub(/\\{\\s*\\}/n, "{ #{entry} }".b)\n\t\telse\n\t\t\tt = t.sub("{".b, "{\\n  #{entry},".b)\n\t\tend\n\t\tFile.binwrite("sw2rpgmgl.json.tmp", t)\n\t\tFile.delete("sw2rpgmgl.json") if File.exist?("sw2rpgmgl.json")\n\t\tFile.rename("sw2rpgmgl.json.tmp", "sw2rpgmgl.json")\n\trescue StandardError => e\n\t\tputs "[screen] scaling filter not saved: #{e.class}: #{e.message}"\n\tend\n\n\tdef self.cycle_filter\n\t\ti = FILTERS.index { |f| f[0] == @filter } || 0\n\t\t@filter = FILTERS[(i + 1) % FILTERS.length][0]\n\t\tapply_filter\n\t\tsave_filter\n\tend\n\n\tdef self.cycle_hud\n'),
+            (
+                '\t\t\titems = [[:resume, "Resume Game"]]\n',
+                '\t\t\titems = [[:resume, "Resume Game"]]\n'
+                '\t\t\titems << [:filter, "Scaling Filter: #{SwitchControls.filter_label}"]\n',
+            ),
+            (
+                "\t\t\t\telsif chosen == :hud\n",
+                "\t\t\t\telsif chosen == :filter\n"
+                "\t\t\t\t\tSwitchControls.cycle_filter\n"
+                "\t\t\t\t\titems = draw_menu.call\n"
+                "\t\t\t\telsif chosen == :hud\n",
+            ),
+            (
+                "class << Graphics\nend\n",
+                "class << Graphics\nend\n"
+                "\n"
+                "# [switch2-scaling-filter] the game's scaling filter from its settings (Sharp when none is set)\n"
+                "SwitchControls.load_filter\n",
+            ),
+        ],
+    )
+
+
 def patch_zl_yields_to_xinput_games() -> None:
     # Games with their own XInput gamepad layer (LonaRPG's WolfPad, Rachnera Mixed Input) read ZL as their
     # Left Trigger (LonaRPG: "LT + direction" looks around). ZL is also the engine's soft-reset button, so
@@ -5036,5 +5866,13 @@ if __name__ == "__main__":
     patch_quickmenu_order()
     patch_ui_font_and_hud()
     patch_hud_basic_fps_only()
+    patch_controls_keys_minus()
+    patch_controls_controller_view()
+    patch_ui_font_present()
+    patch_perf_trace_stutter()
+    patch_perf_trace_prepend()
+    patch_perf_trace_game_probes()
+    patch_log_level()
+    patch_quickmenu_scaling_filter()
     write_switch2_cross_files()
     print("[done] mkxp-z Switch 2 patches applied cleanly")

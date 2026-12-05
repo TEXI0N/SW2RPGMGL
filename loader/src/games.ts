@@ -18,7 +18,7 @@
  */
 import type { DisplayMode, FilterMode } from './browser-host';
 import { ensureDir, log, type SwitchApi } from './log';
-import { parseButtonMap, type ButtonMap } from './button-map';
+import { parseButtonMap, parseKeyMap, type ButtonMap, type KeyMap } from './button-map';
 
 export type GameEngine = 'mv' | 'mz' | 'vxace' | 'vx' | 'xp' | 'wolf';
 
@@ -36,6 +36,12 @@ export interface GameConfig {
   live2dUpdateRate?: 'auto' | 'half' | 'full';
   /** Switch button map, set in the launcher's game settings (see button-map.ts). */
   buttons?: ButtonMap;
+  /** Keyboard keys pressed by buttons, set in the game's Controls (see button-map.ts). */
+  keys?: KeyMap;
+  /** Log detail for this game: 'advanced' writes everything (see log.ts); the default is basic. */
+  log?: 'basic' | 'advanced';
+  /** Window text drawn at 2x so it stays sharp when the game is scaled up (default true; see hires-text.ts). */
+  sharpText?: boolean;
 }
 
 export interface GameEntry {
@@ -259,6 +265,10 @@ function parseGameConfig(
     }
     const buttons = parseButtonMap(parsed.buttons);
     if (buttons) cfg.buttons = buttons;
+    const keys = parseKeyMap(parsed.keys);
+    if (keys) cfg.keys = keys;
+    if (parsed.log === 'advanced' || parsed.log === 'basic') cfg.log = parsed.log;
+    if (typeof parsed.sharpText === 'boolean') cfg.sharpText = parsed.sharpText;
     return cfg;
   } catch (err) {
     log(`[games] failed to parse ${gameDir}/${cfgName}: ${String(err)}`);

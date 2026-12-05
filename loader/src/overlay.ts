@@ -1,13 +1,13 @@
 /**
  * Switch 2 in-game Quick Overlay Menu (Minus button) + optional FPS/Memory HUD.
  */
-import type { BrowserHost, DisplayMode, FilterMode } from './browser-host';
+import { FILTER_LABELS, type BrowserHost, type DisplayMode, type FilterMode } from './browser-host';
 import type { GameEntry } from './games';
 import type { InputBridge } from './input';
 import { getSwitch, log } from './log';
-import { outputLabel, toggleOutputSize, uiScale } from './output-size';
+import { uiScale } from './output-size';
 import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode, type PerfHudSnapshot } from './perf-hud';
-import { createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys } from './quick-menu-ui';
+import { edgeKeys, createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys } from './quick-menu-ui';
 
 export interface OverlayController {
   isOpen(): boolean;
@@ -16,13 +16,6 @@ export interface OverlayController {
 
 const DISPLAY_MODES: DisplayMode[] = ['fit', 'pixel', 'stretch'];
 const FILTER_MODES: FilterMode[] = ['auto', 'nearest', 'bilinear', 'trilinear', 'bicubic'];
-const FILTER_LABELS: Record<FilterMode, string> = {
-  auto: 'AUTO (Smart)',
-  nearest: 'NEAREST (Sharp)',
-  bilinear: 'BILINEAR (Linear)',
-  trilinear: 'TRILINEAR (Mipmap)',
-  bicubic: 'BICUBIC (Mitchell)',
-};
 
 function relaunchLoader(returnNroPath?: string | null): void {
   const sw = getSwitch();
@@ -185,18 +178,11 @@ export function createOverlay(
         },
       },
       {
-        label: `Texture Filter: ${FILTER_LABELS[host.getFilterMode()]}`,
+        label: `Scaling Filter: ${FILTER_LABELS[host.getFilterMode()]}`,
         run: () => {
           const idx = (FILTER_MODES.indexOf(host.getFilterMode()) + 1) % FILTER_MODES.length;
           host.setFilterMode(FILTER_MODES[idx]);
           log(`[overlay] filterMode -> ${FILTER_MODES[idx]}`);
-        },
-      },
-      {
-        label: outputLabel(),
-        run: () => {
-          toggleOutputSize();
-          lastGlKey = '';
         },
       },
       {
@@ -316,15 +302,7 @@ export function createOverlay(
 
       if (open) {
         const held = readMenuKeys(input.pollGamepadRaw());
-        const k = {
-          up: held.up && !prevKeys.up,
-          down: held.down && !prevKeys.down,
-          left: held.left && !prevKeys.left,
-          right: held.right && !prevKeys.right,
-          a: held.a && !prevKeys.a,
-          b: held.b && !prevKeys.b,
-          x: held.x && !prevKeys.x,
-        };
+        const k = edgeKeys(held, prevKeys);
         prevKeys = held;
         if (page === 'controls') {
           if (controls.handle(k) === 'back') page = 'main';

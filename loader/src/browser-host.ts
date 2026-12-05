@@ -9,6 +9,16 @@ import { log } from './log';
 
 export type DisplayMode = 'fit' | 'stretch' | 'pixel';
 export type FilterMode = 'auto' | 'nearest' | 'bilinear' | 'trilinear' | 'bicubic';
+/** Quick Menu names, the same in every engine ("Scaling Filter: ..."). */
+export const FILTER_LABELS: Record<FilterMode, string> = {
+  auto: 'Auto',
+  nearest: 'Crisp (Nearest)',
+  bilinear: 'Smooth (Bilinear)',
+  trilinear: 'Trilinear',
+  bicubic: 'Bicubic',
+};
+/** WebGL games (MZ) can only use these. */
+export const MZ_FILTER_MODES: FilterMode[] = ['auto', 'nearest', 'bilinear'];
 
 export interface ViewportRect {
   x: number;
@@ -285,6 +295,8 @@ export function createBrowserHost(
   let webglFullScreenOverlay = false;
   let displayMode: DisplayMode = options?.displayMode ?? 'fit';
   let filterMode: FilterMode = options?.filterMode ?? 'auto';
+  /** WebGL (MZ): re-applies the scaling filter to the game's textures (set up with the WebGL context). */
+  let webglFilterRefresh: (() => void) | null = null;
   let gameCanvas: CanvasNode | undefined;
   let lastViewport: ViewportRect = computeViewport(816, 624, screenSurface.width, screenSurface.height, displayMode);
 
@@ -450,6 +462,50 @@ export function createBrowserHost(
           if (target === TEXTURE_2D) boundTex2D[activeTexSlot] = next;
           else if (target === TEXTURE_CUBE_MAP) boundTexCube[activeTexSlot] = next;
           return origBindTexture(target, tex);
+        };
+      }
+      // Scaling filter for WebGL games: the game's own texture filters are kept for "auto"; nearest /
+      // bilinear replace them on every texture (also on the ones already made when the setting changes).
+      const origTexParameteri = typeof gl.texParameteri === 'function' ? gl.texParameteri.bind(gl) : null;
+      const origDeleteTexture = typeof gl.deleteTexture === 'function' ? gl.deleteTexture.bind(gl) : null;
+      if (origTexParameteri && origBindTexture) {
+        const TEXTURE_2D = gl.TEXTURE_2D ?? 0x0de1;
+        const MAG = gl.TEXTURE_MAG_FILTER ?? 0x2800;
+        const MIN = gl.TEXTURE_MIN_FILTER ?? 0x2801;
+        const NEAREST = gl.NEAREST ?? 0x2600;
+        const LINEAR = gl.LINEAR ?? 0x2601;
+        const gameFilters = new Map<any, [number, number]>(); // texture -> the game's [min, mag]
+        const forced = (value: number) => {
+          if (filterMode === 'nearest') return NEAREST;
+          if (filterMode === 'bilinear' || filterMode === 'trilinear' || filterMode === 'bicubic') return LINEAR;
+          return value;
+        };
+        gl.texParameteri = function (target: number, pname: number, value: number) {
+          if (target === TEXTURE_2D && (pname === MAG || pname === MIN)) {
+            const tex = boundTex2D[activeTexSlot];
+            if (tex) {
+              const cur = gameFilters.get(tex) ?? [LINEAR, LINEAR];
+              if (pname === MIN) cur[0] = value; else cur[1] = value;
+              gameFilters.set(tex, cur);
+            }
+            return origTexParameteri(target, pname, forced(value));
+          }
+          return origTexParameteri(target, pname, value);
+        };
+        if (origDeleteTexture) {
+          gl.deleteTexture = function (tex: any) {
+            gameFilters.delete(tex);
+            return origDeleteTexture(tex);
+          };
+        }
+        webglFilterRefresh = () => {
+          const keep = boundTex2D[activeTexSlot] ?? null;
+          for (const [tex, [min, mag]] of gameFilters) {
+            origBindTexture(TEXTURE_2D, tex);
+            origTexParameteri(TEXTURE_2D, MIN, forced(min));
+            origTexParameteri(TEXTURE_2D, MAG, forced(mag));
+          }
+          origBindTexture(TEXTURE_2D, keep);
         };
       }
       if (origBindRenderbuffer) {
@@ -3064,6 +3120,7 @@ export function createBrowserHost(
     getDisplayMode() { return displayMode; },
     setFilterMode(mode: FilterMode) {
       filterMode = mode;
+      webglFilterRefresh?.();
     },
     getFilterMode() { return filterMode; },
     getViewport() { return refreshViewport(); },

@@ -4,7 +4,7 @@
 
 <h1 align="center">SW2RPGMGL</h1>
 <p align="center">
-  <strong>Switch 2 RPG Maker Game Launcher &bull; v0.3.6</strong><br />
+  <strong>Switch 2 RPG Maker Game Launcher</strong><br />
   Play your PC <strong>RPG Maker MV</strong>, <strong>MZ</strong>, <strong>VX Ace / VX / XP</strong> and <strong>WOLF RPG Editor</strong> games on the Nintendo Switch 2 (<strong>kaiHEN</strong> homebrew).
 </p>
 
@@ -51,7 +51,18 @@ sdmc:/switch/SW2RPGMGL/
 
 ## Controls
 
+### In the launcher
 
+| Button | What it does |
+|---|---|
+| **D-Pad / Stick / Touch** | Browse |
+| **A** / tap | Start the game |
+| **Y** | Sort: name, last played, recently added or engine |
+| **− (Minus)** | Hide or unhide the game |
+| **ZL** | Show the hidden games |
+| **ZR** | Game settings: name, controls, display, output and log |
+| **X** | Rescan the SD card |
+| **+ (Plus)** | Back to the homebrew menu |
 
 ### In games
 
@@ -60,8 +71,8 @@ In most games **A** confirms, **B** cancels, **X** opens the menu, **Y** dashes 
 **Hold − (Minus)** to open the **Quick Menu**. A short tap of − still goes to the game.
 
 The Quick Menu has:
-- **Display** options (screen mode, filter, 720p / 1080p)
-- **Controls:** change what each button does in this game
+- **Display** options: screen mode and **Scaling Filter** (Crisp, Smooth, ...). VX Ace / VX / XP and WOLF default to **Sharp**, which keeps pixels crisp without uneven sizes; VX Ace / VX / XP also offer Bicubic, Lanczos3 and xBRZ
+- **Controls:** change what each button does in this game (**Controller** view), or which keyboard key it presses (**Keyboard** view; L / R switches views). **X** sets a button back to default. The short tap of − can be mapped too
 - **Performance HUD:** Off, Basic (FPS) or Pro (FPS, frame times, details)
 - **Soft Reset**, **Return to Game Select** and **Exit**
 
@@ -71,25 +82,38 @@ WOLF games can also switch between keyboard and gamepad input in the Quick Menu.
 
 ## Per-game settings
 
-Press **ZR** in the launcher to change a game's name, its controls and (for MV / MZ) its display options. They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit on a PC:
+Press **ZR** in the launcher to change a game's settings. They apply from the next start of the game:
+
+- **Name** and **Controls**
+- **Scaling Filter** and other display options
+- **Output** (MV / MZ): 1080p (default) or 720p for slow games
+- **Sharp Text** (MV / MZ, on by default): window text is drawn at twice the resolution, so it stays sharp on the big screen
+- **Log**: Basic (default) or Advanced
+
+They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit on a PC:
 
 ```json
 {
   "title": "My Game",
-  "buttons": { "A": "B", "B": "A" },
+  "buttons": { "A": "B", "B": "A", "Minus": "X" },
+  "keys": { "L": "Q" },
   "output": "720p",
+  "filterMode": "sharp",
+  "sharpText": false,
+  "log": "advanced",
   "skipPlugins": ["SomeBrokenPCPlugin.js"]
 }
 ```
 
-`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game.
+`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` (the default) or `advanced`.
 
 ---
 
 ## Problems?
 
-- **Something goes wrong in a game:** send the log from `switch/SW2RPGMGL/log/` (`mv.log`, `mz.log`, `mkxpz.log` or `wolf.log`).
-- **A game is slow:** try 720p in the Quick Menu (from the next start) and compare with the HUD.
+- **Something goes wrong in a game:** send the log from `switch/SW2RPGMGL/log/` (`mv.log`, `mz.log`, `mkxpz.log` or `wolf.log`). By default it only has the summary, problems and key events. For a full log, set **Log** to **Advanced** in the game's settings (**ZR**) and start the game again.
+- **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR**) and compare with the HUD.
+- **A VX Ace / VX / XP game stutters:** with **Log: Advanced**, `mkxpz.log` also lists every slow frame and what it spent its time on. Set it back to Basic afterwards, as it slows the game down a little.
 - **A WOLF game closes right away:** it probably uses newer WOLF 3.x encryption. Unpacking the game on PC often helps.
 - **`hello-v8-mman.log` on the SD card:** a harmless debug file, safe to delete.
 

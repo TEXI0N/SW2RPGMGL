@@ -6,12 +6,18 @@
 import {
   BUTTON_LABELS,
   BUTTON_NAMES,
+  KEY_NAMES,
+  SOURCE_NAMES,
   getButtonMap,
+  getKeyMap,
   parseButtonMap,
+  parseKeyMap,
   saveButtonMap,
   setButtonMap,
   type ButtonMap,
   type ButtonName,
+  type KeyMap,
+  type SourceName,
 } from './button-map';
 import type { ViewportRect } from './browser-host';
 
@@ -144,9 +150,11 @@ export interface MenuKeys {
   a: boolean;
   b: boolean;
   x: boolean;
+  l: boolean;
+  r: boolean;
 }
 
-/** Edge-triggered keys from the real pad (D-pad / left stick, A, B, X). */
+/** Edge-triggered keys from the real pad (D-pad / left stick, A, B, X, L, R). */
 export function readMenuKeys(pad: any): MenuKeys {
   const ax = pad?.axes ?? [];
   const btn = (i: number) => Boolean(pad?.buttons?.[i]?.pressed);
@@ -158,51 +166,91 @@ export function readMenuKeys(pad: any): MenuKeys {
     a: btn(1),
     b: btn(0),
     x: btn(3),
+    l: btn(4),
+    r: btn(5),
   };
 }
 
-/** Controls page: what each button does in this game, saved in the game's sw2rpgmgl.json. */
+/** Keys pressed now that were not held before (a missing previous state counts as held). */
+export function edgeKeys(held: MenuKeys, prev: Partial<MenuKeys>): MenuKeys {
+  const out = { ...held };
+  for (const k of Object.keys(out) as (keyof MenuKeys)[]) out[k] = held[k] && prev[k] === false;
+  return out;
+}
+
+/**
+ * Controls page: two views, switched with L / R or the first row.
+ * - Controller: what each button does (another button or nothing); "- (tap)" is the short tap of Minus.
+ * - Keyboard: a key the button presses instead.
+ * Saved in the game's sw2rpgmgl.json.
+ */
 export function createControlsPage(gameDir: string, log?: (msg: string) => void) {
   let selected = 0;
-  const OPTIONS: (ButtonName | 'None')[] = [...BUTTON_NAMES, 'None'];
-  const resetRow = BUTTON_NAMES.length;
+  let view: 'buttons' | 'keys' = 'buttons';
+  const firstSource = 1;
+  const resetRow = firstSource + SOURCE_NAMES.length;
   const backRow = resetRow + 1;
 
-  const valueOf = (name: ButtonName): string => {
+  const buttonValue = (name: SourceName): string => {
+    const key = getKeyMap()?.[name];
+    if (key) return `Key ${key}`;
     const t = getButtonMap()?.[name];
-    if (!t || t === name) return 'Default';
+    if (!t || t === name) return name === 'Minus' ? 'Default (game)' : 'Default';
     return t === 'None' ? 'Nothing' : BUTTON_LABELS[t];
   };
+  const keyValue = (name: SourceName): string => getKeyMap()?.[name] ?? 'Default (button)';
 
-  const apply = (next: ButtonMap) => {
-    const clean = parseButtonMap(next);
-    setButtonMap(clean);
-    saveButtonMap(gameDir, clean, log);
+  const apply = (nextMap: ButtonMap, nextKeys: KeyMap) => {
+    const map = parseButtonMap(nextMap);
+    const keys = parseKeyMap(nextKeys);
+    setButtonMap(map, keys);
+    saveButtonMap(gameDir, map, log, keys);
   };
 
   const change = (dir: number) => {
-    if (selected >= BUTTON_NAMES.length) return;
-    const name = BUTTON_NAMES[selected];
+    const name = SOURCE_NAMES[selected - firstSource];
+    if (!name) return;
     const map: ButtonMap = { ...(getButtonMap() ?? {}) };
-    const cur = map[name] ?? name;
-    const idx = (OPTIONS.indexOf(cur) + dir + OPTIONS.length) % OPTIONS.length;
-    map[name] = OPTIONS[idx];
-    apply(map);
+    const keys: KeyMap = { ...(getKeyMap() ?? {}) };
+    if (view === 'buttons') {
+      // the button itself (= default), the others, then nothing; the tap of Minus starts with its default
+      const opts: (ButtonName | 'None' | undefined)[] =
+        name === 'Minus' ? [undefined, ...BUTTON_NAMES, 'None'] : [...BUTTON_NAMES, 'None'];
+      const cur = map[name] ?? (name === 'Minus' ? undefined : (name as ButtonName));
+      const next = opts[(Math.max(0, opts.indexOf(cur)) + dir + opts.length) % opts.length];
+      if (next === undefined || next === name) delete map[name];
+      else map[name] = next;
+      delete keys[name];  // choosing a button takes the key away
+    } else {
+      const opts: (string | undefined)[] = [undefined, ...KEY_NAMES];
+      const next = opts[(Math.max(0, opts.indexOf(keys[name])) + dir + opts.length) % opts.length];
+      if (next === undefined) delete keys[name];
+      else keys[name] = next;
+    }
+    apply(map, keys);
+  };
+
+  const toggleView = () => {
+    view = view === 'buttons' ? 'keys' : 'buttons';
   };
 
   return {
     reset() {
       selected = 0;
+      view = 'buttons';
     },
     panel(accent: string, highlight: string): QuickMenuPanel {
-      const rows = BUTTON_NAMES.map((n, i) => {
-        const v = valueOf(n);
-        return `${BUTTON_LABELS[n]}:  ${i === selected ? `<  ${v}  >` : v}`;
+      const rows = [`View:  ${selected === 0 ? '<  ' : ''}${view === 'buttons' ? 'Controller' : 'Keyboard'}${selected === 0 ? '  >' : ''}`];
+      SOURCE_NAMES.forEach((n, i) => {
+        const v = view === 'buttons' ? buttonValue(n) : keyValue(n);
+        rows.push(`${BUTTON_LABELS[n]}:  ${selected === i + firstSource ? `<  ${v}  >` : v}`);
       });
-      rows.push('Reset Controls to Default', 'Back');
+      rows.push(view === 'buttons' ? 'Reset All to Default' : 'Reset Keys to Default', 'Back');
       return {
-        title: 'Controls',
-        hint: 'Each button does what you pick. (-) always opens this menu.  X: Default  B: Back',
+        title: view === 'buttons' ? 'Controls - Controller' : 'Controls - Keyboard',
+        hint: view === 'buttons'
+          ? 'What each button does. Hold (-): this menu.  L/R: Keyboard  X: Default  B: Back'
+          : 'A key a button presses instead.  L/R: Controller  X: Default  B: Back',
         rows,
         selected,
         accent,
@@ -212,24 +260,32 @@ export function createControlsPage(gameDir: string, log?: (msg: string) => void)
     /** Returns 'back' when the page should close. */
     handle(k: MenuKeys): 'back' | undefined {
       const n = backRow + 1;
-      if (k.up) selected = (selected + n - 1) % n;
+      if (k.l || k.r) toggleView();
+      else if (k.up) selected = (selected + n - 1) % n;
       else if (k.down) selected = (selected + 1) % n;
       else if (k.b) return 'back';
+      else if (selected === 0 && (k.left || k.right || k.a)) toggleView();
       else if (k.left) change(-1);
       else if (k.right) change(1);
-      else if (k.x && selected < BUTTON_NAMES.length) {
+      else if (k.x && selected >= firstSource && selected < resetRow) {
+        const name = SOURCE_NAMES[selected - firstSource];
         const map: ButtonMap = { ...(getButtonMap() ?? {}) };
-        delete map[BUTTON_NAMES[selected]];
-        apply(map);
+        const keys: KeyMap = { ...(getKeyMap() ?? {}) };
+        // Controller view: back to plain default (no other button, no key); Keyboard view: no key
+        if (view === 'buttons') delete map[name];
+        delete keys[name];
+        apply(map, keys);
       } else if (k.a) {
         if (selected === backRow) return 'back';
-        if (selected === resetRow) apply({});
-        else change(1);
+        if (selected === resetRow) {
+          if (view === 'buttons') apply({}, {});
+          else apply({ ...(getButtonMap() ?? {}) }, {});
+        } else change(1);
       }
       return undefined;
     },
     key(): string {
-      return `ctl|${selected}|${JSON.stringify(getButtonMap() ?? {})}`;
+      return `ctl|${view}|${selected}|${JSON.stringify(getButtonMap() ?? {})}|${JSON.stringify(getKeyMap() ?? {})}`;
     },
   };
 }

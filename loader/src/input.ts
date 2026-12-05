@@ -3,7 +3,7 @@
  * for Universal RPG Maker MV games (including Mano_InputConfig, Backlog, MessageSkip, etc.).
  */
 import type { ViewportRect } from './browser-host';
-import { getRawGamepads } from './button-map';
+import { getRawGamepads, hasMinusMapping, pulseMinus } from './button-map';
 
 /**
  * Standard nx.js / Web Gamepad button mapping for Nintendo Switch controllers
@@ -186,7 +186,11 @@ export function createInputBridge(): InputBridge {
     }
     if (!down && prevMinus) {
       // Released before the hold time: a tap for the game (button 8) for a few frames.
-      if (minusDownAt >= 0 && !minusHoldFired) minusTapFrames = 3;
+      // (or its mapped button / key, set in the game's Controls)
+      if (minusDownAt >= 0 && !minusHoldFired) {
+        if (hasMinusMapping()) pulseMinus();
+        else minusTapFrames = 3;
+      }
       minusDownAt = -1;
     }
     minusHoldProgress = 0;
