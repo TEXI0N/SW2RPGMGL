@@ -12,12 +12,14 @@
  *  - Direct GPU screen rendering & MV performance fast-paths (`WindowLayer`, `ScreenSprite`,
  *    `Tilemap` toroidal cache, fast zero-alloc `rotateHue`, `Sprite_Character` revision caching)
  */
+import { installNativeApng } from './apng-native';
 import { textStatsSinceLast } from './text-stats';
 import { wrapAsmFactory } from './asm-native';
+import { openSwitchKeyboard } from './name-keyboard';
 import { installCanvasGradientWipe } from './gradient-wipe';
 import { installFastPicText } from './pic-text';
 import type { AssetReader } from './assets';
-import { declareFontFamily, syncCanvas2DPluginPrototypes, type BrowserHost, type ScriptFilter } from './browser-host';
+import { declareFontFamily, replaceHtmlDialogs, syncCanvas2DPluginPrototypes, type BrowserHost, type ScriptFilter } from './browser-host';
 import { errorText, getSwitch, log } from './log';
 
 /** Default plugins that are PC/editor-only or replaced by native Switch 2 C++ subsystems. */
@@ -590,7 +592,7 @@ export function stripTopLevelUseStrict(source: string): string {
     const trimmed = rest.trim();
     if (!trimmed) continue;
     if (/^(['"])use strict\1;?$/.test(trimmed)) {
-      lines.splice(i, 1);
+      lines[i] = ''; // blank, so line numbers in error messages still match the game's file
       return lines.join('\n');
     }
     return source;
@@ -1215,6 +1217,13 @@ export function createScriptPreparer(extraSkipPlugins?: string[]): ScriptFilter 
     // Constant-fold javascript-obfuscator string tables (e.g. enc_lv2d.js Live2D Cubism 4 -> >10x faster in jitless V8)
     stripped = foldObfuscatedStringTable(stripped, path);
     stripped = wrapAsmFactory(stripped); // Live2D Cubism Core -> native
+    // KMS_Minimap keeps Sprite_Minimap inside its closure: hand its prototype to installBatchedMinimap
+    if (stripped.includes('Sprite_Minimap.prototype.drawMapForeground = function')) {
+      stripped = stripped.replace(
+        'Sprite_Minimap.prototype.drawMapForeground = function',
+        ';(globalThis.__drMinimapProto = Sprite_Minimap.prototype), Sprite_Minimap.prototype.drawMapForeground = function',
+      );
+    }
     // Deduplicate & lazily load Yanfly.PreloadedMaps[mapId] in YEP_EventCopier / Morpher / Spawner
     // (stock Yanfly sets `Yanfly.PreloadedMaps[mapId] = null` before async XHR/fs.readFile, queuing
     // 250+ duplicate multi-MB map reads, and in OMORI eagerly decrypting 18 Map*.KEL files on boot).
@@ -1690,6 +1699,70 @@ export function detectAudioSupport(
  * Apply post-script runtime patches once RPG Maker MV core + plugins are evaluated
  * (before `SceneManager.run(Scene_Boot)`).
  */
+/**
+ * "Made with MV" splash plugins (Liquidize's MadeWithMv and its copies) call Scene_Splash#gotoTitleOrTest on
+ * every frame while the splash fades out; each call runs DataManager.setupNewGame and SceneManager.goto, and
+ * the scene only changes once the fade has ended. On PC a call costs a few ms; on the Switch setupNewGame can
+ * take hundreds (CGMV's achievement and encyclopedia data: ~300 ms), so the splash crawled at 1-2 fps for
+ * seconds. The repeats do the same thing again, so only the first call per splash scene runs.
+ * Returns true when installed.
+ */
+export function installSplashOnce(runtime: Record<string, any>): boolean {
+  const proto = runtime.Scene_Splash?.prototype;
+  if (!proto || typeof proto.gotoTitleOrTest !== 'function' || proto.__drSplashOnce) return false;
+  proto.__drSplashOnce = true;
+  const orig = proto.gotoTitleOrTest;
+  proto.gotoTitleOrTest = function (this: any, ...args: any[]) {
+    if (this.__drWentOn && runtime.SceneManager?.isSceneChanging?.()) return undefined;
+    this.__drWentOn = true;
+    return orig.apply(this, args);
+  };
+  return true;
+}
+
+/**
+ * KMS_Minimap redraws its walkable area on every player step: one Bitmap.fillRect per tile (~1000 calls, each
+ * with save/fillStyle/restore, ~17 ms on the Switch). The rects of one redraw do not overlap, so they are
+ * collected and filled as one path per colour. Returns true when installed.
+ */
+export function installBatchedMinimap(runtime: Record<string, any>): boolean {
+  const proto = runtime.Sprite_Minimap?.prototype ?? runtime.__drMinimapProto;
+  if (!proto || typeof proto.drawMapForeground !== 'function' || proto.__drBatchedMinimap) return false;
+  proto.__drBatchedMinimap = true;
+  const orig = proto.drawMapForeground;
+  proto.drawMapForeground = function (this: any, bitmap: any) {
+    const ctx = bitmap?._context;
+    if (!ctx || typeof ctx.rect !== 'function' || typeof ctx.fill !== 'function'
+      || Object.prototype.hasOwnProperty.call(bitmap, 'fillRect')) {
+      return orig.call(this, bitmap);
+    }
+    const rects: any[] = [];
+    bitmap.fillRect = (x: number, y: number, w: number, h: number, color: string) => { rects.push(x, y, w, h, color); };
+    let res;
+    try {
+      res = orig.call(this, bitmap);
+    } finally {
+      delete bitmap.fillRect;
+    }
+    if (rects.length === 0) return res;
+    const colors = new Set<string>();
+    for (let i = 4; i < rects.length; i += 5) colors.add(rects[i]);
+    ctx.save();
+    for (const color of colors) {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      for (let i = 0; i < rects.length; i += 5) {
+        if (rects[i + 4] === color && rects[i + 2] > 0 && rects[i + 3] > 0) ctx.rect(rects[i], rects[i + 1], rects[i + 2], rects[i + 3]);
+      }
+      ctx.fill();
+    }
+    ctx.restore();
+    if (typeof bitmap._setDirty === 'function') bitmap._setDirty();
+    return res;
+  };
+  return true;
+}
+
 export function installMvCompat(
   runtime: Record<string, any>,
   host: BrowserHost,
@@ -2354,6 +2427,12 @@ export function installMvCompat(
 
   // 4. Hook `111_InputForm` plugin command to Switch 2's native Software Keyboard (swkbd)
   if (Game_Interpreter?.prototype?.pluginCommand) {
+    const origWait = Game_Interpreter.prototype.updateWait;
+    if (typeof origWait === 'function') {
+      Game_Interpreter.prototype.updateWait = function (this: any) {
+        return this._drKeyboardWait ? true : origWait.call(this);
+      };
+    }
     const origCmd = Game_Interpreter.prototype.pluginCommand;
     Game_Interpreter.prototype.pluginCommand = function (command: string, args: string[]) {
       if (command === 'InputForm') {
@@ -2365,12 +2444,15 @@ export function installMvCompat(
           const initial = phMatch
             ? (phMatch[1] === '$' ? String(runtime.$gameVariables?.value(varId) ?? '') : phMatch[1])
             : '';
-          const promptFn = (globalThis as any).prompt;
-          const entered = typeof promptFn === 'function' ? promptFn('Enter text', initial) : initial;
-          if (varId > 0 && runtime.$gameVariables) {
-            runtime.$gameVariables.setValue(varId, entered ?? initial);
-          }
-          log(`[inputform] swkbd -> var[${varId}] = "${entered ?? initial}"`);
+          // the event waits until the Switch keyboard answers (nx.js: inline keyboard, no prompt())
+          const interp = this as any;
+          interp._drKeyboardWait = true;
+          const store = (entered: string | null) => {
+            interp._drKeyboardWait = false;
+            if (varId > 0 && runtime.$gameVariables) runtime.$gameVariables.setValue(varId, entered ?? initial);
+            log(`[inputform] swkbd -> var[${varId}] = "${entered ?? initial}"`);
+          };
+          if (!openSwitchKeyboard(initial, 0, store)) store(null);
           return;
         } catch (err) {
           log(`[inputform] error: ${String(err)}`);
@@ -8111,6 +8193,14 @@ export function installMvCompat(
       this.requestUpdate();
     };
   }
+
+  installSplashOnce(runtime);
+  if (installNativeApng(runtime, log)) log('[compat] animated PNGs (PixiApngAndGif) decoded natively');
+  {
+    const dialogs = replaceHtmlDialogs(runtime);
+    if (dialogs.length) log(`[compat] HTML pop-ups (${dialogs.join(', ')}) go to the log; the game keeps running`);
+  }
+  if (installBatchedMinimap(runtime)) log('[compat] KMS_Minimap: walkable area drawn in one pass');
 
   log('[compat] Universal Switch 2 RPG Maker MV compatibility & GPU acceleration layer installed');
 }

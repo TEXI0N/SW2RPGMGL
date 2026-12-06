@@ -19,13 +19,17 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <atomic>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <dirent.h>
 #include <fstream>
 #include <memory>
@@ -37,7 +41,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.7"
+#define SW2RPGMGL_VERSION "0.3.8"
 #endif
 
 namespace {
@@ -56,8 +60,11 @@ double nowMs() {
     return static_cast<double>(armTicksToNs(dt)) / 1e6;
 }
 
+std::mutex g_logMutex;  // the game scan also logs, from its own thread
+
 void logMsg(const char* fmt, ...) {
     if (!g_logFile) return;
+    std::lock_guard<std::mutex> lock(g_logMutex);
     fprintf(g_logFile, "[%6.0fms] ", nowMs());
     va_list ap;
     va_start(ap, fmt);
@@ -1585,6 +1592,79 @@ std::vector<GameEntry> discoverGames(const std::string& launcherDir) {
     return games;
 }
 
+// ---- the last scan, so the list shows at once; a scan on its own thread then updates it (launcher.json) ----
+// Reading ~70 game folders on the SD card took ~0.85 s of black screen at every start.
+constexpr const char* kGameCacheHeader = "SW2RPGMGL game cache 1";
+
+std::string cacheUnescape(const std::string& v) {
+    std::string o;
+    for (size_t i = 0; i < v.size(); i++) {
+        if (v[i] == '\\' && i + 1 < v.size()) {
+            const char n = v[++i];
+            o += n == 't' ? '\t' : n == 'n' ? '\n' : n == 'r' ? '\r' : n;
+        } else {
+            o += v[i];
+        }
+    }
+    return o;
+}
+
+bool legacyLoadGameCache(const std::string& launcherDir, std::vector<GameEntry>& games) {
+    const std::string text = readTextFile(launcherDir + "/game-cache.txt", 4 * 1024 * 1024);
+    std::istringstream in(text);
+    std::string line;
+    if (!std::getline(in, line) || trim(line) != kGameCacheHeader) return false;
+    std::vector<GameEntry> out;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        std::vector<std::string> f;
+        size_t at = 0;
+        for (;;) {
+            const size_t tab = line.find('\t', at);
+            f.push_back(cacheUnescape(line.substr(at, tab == std::string::npos ? std::string::npos : tab - at)));
+            if (tab == std::string::npos) break;
+            at = tab + 1;
+        }
+        if (f.size() != 12) return false;
+        GameEntry g;
+        g.id = f[0];
+        g.folderName = f[1];
+        g.engine = static_cast<GameEngine>(atoi(f[2].c_str()));
+        g.title = f[3];
+        g.baseTitle = f[4];
+        g.gameDir = f[5];
+        g.wwwRoot = f[6];
+        g.saveDir = f[7];
+        g.iconPath = f[8];
+        g.pluginCount = atoi(f[9].c_str());
+        g.saveCount = atoi(f[10].c_str());
+        g.encrypted = f[11] == "1";
+        out.push_back(std::move(g));
+    }
+    if (out.empty()) return false;
+    games = std::move(out);
+    return true;
+}
+
+// Same games with the same details (the order does not matter).
+bool sameGames(const std::vector<GameEntry>& a, const std::vector<GameEntry>& b) {
+    if (a.size() != b.size()) return false;
+    std::map<std::string, const GameEntry*> byId;
+    for (const auto& g : a) byId[g.id] = &g;
+    for (const auto& g : b) {
+        auto it = byId.find(g.id);
+        if (it == byId.end()) return false;
+        const GameEntry& o = *it->second;
+        if (o.title != g.title || o.baseTitle != g.baseTitle || o.engine != g.engine || o.gameDir != g.gameDir ||
+            o.wwwRoot != g.wwwRoot || o.saveDir != g.saveDir || o.iconPath != g.iconPath ||
+            o.pluginCount != g.pluginCount || o.saveCount != g.saveCount || o.encrypted != g.encrypted ||
+            o.folderName != g.folderName)
+            return false;
+    }
+    return true;
+}
+
 std::string findMvEngineNro(const std::string& launcherDir) {
     std::vector<std::string> cands = {
         launcherDir + "/engines/mv-engine-switch2.nro",
@@ -1661,7 +1741,7 @@ struct LauncherState {
     SortMode sort = SortMode::Name;
 };
 
-LauncherState loadLauncherState(const std::string& launcherDir) {
+LauncherState legacyLoadLauncherState(const std::string& launcherDir) {
     LauncherState st;
     std::string text = readTextFile(launcherDir + "/loader-state.json", 4096);
     if (text.empty()) return st;
@@ -1673,24 +1753,6 @@ LauncherState loadLauncherState(const std::string& launcherDir) {
     return st;
 }
 
-void writeJsonString(FILE* f, const std::string& v) {
-    fputc('"', f);
-    for (char c : v) {
-        if (c == '"' || c == '\\') fputc('\\', f);
-        fputc(c, f);
-    }
-    fputc('"', f);
-}
-
-void saveLauncherState(const std::string& launcherDir, const LauncherState& st) {
-    FILE* f = fopen((launcherDir + "/loader-state.json").c_str(), "wb");
-    if (!f) return;
-    fprintf(f, "{\n  \"lastGameId\": ");
-    writeJsonString(f, st.lastGameId);
-    fprintf(f, ",\n  \"sortMode\": \"%s\"\n}\n", sortModeKey(st.sort));
-    fclose(f);
-}
-
 // game-history.txt: one line per game, "<id>\t<first seen>\t<last played>\t<hidden>" (Unix time, 0 = never)
 struct GameHistory {
     long long firstSeen = 0;
@@ -1698,7 +1760,7 @@ struct GameHistory {
     bool hidden = false;
 };
 
-std::map<std::string, GameHistory> loadGameHistory(const std::string& launcherDir) {
+std::map<std::string, GameHistory> legacyLoadGameHistory(const std::string& launcherDir) {
     std::map<std::string, GameHistory> out;
     std::string text = readTextFile(launcherDir + "/game-history.txt", 1024 * 1024);
     std::istringstream in(text);
@@ -1720,17 +1782,203 @@ std::map<std::string, GameHistory> loadGameHistory(const std::string& launcherDi
     return out;
 }
 
-void saveGameHistory(const std::string& launcherDir, const std::map<std::string, GameHistory>& hist) {
-    const std::string path = launcherDir + "/game-history.txt";
+// ---- launcher.json: everything the launcher keeps (it replaces loader-state.json, game-history.txt and
+// game-cache.txt, which are moved into it once). Per game: its history and the last scan's details.
+// {
+//   "lastGameId": "games/X", "sortMode": "name",
+//   "games": { "games/X": { "firstSeen": 1733000000, "lastPlayed": 0, "hidden": false,
+//                           "scan": { "title": "...", "engine": 0, "dir": "sdmc:/...", ... } } }
+// }
+struct LauncherStore {
+    bool loaded = false;
+    LauncherState st;
+    std::map<std::string, GameHistory> hist;
+    std::vector<GameEntry> cache;  // scan details only (no icons)
+    bool hasCache = false;
+};
+LauncherStore g_store;
+
+JVal jStr(const std::string& v) { JVal j; j.type = JVal::Str; j.s = v; return j; }
+JVal jNum(long long v) { JVal j; j.type = JVal::Num; j.s = std::to_string(v); return j; }
+JVal jBool(bool v) { JVal j; j.type = JVal::Bool; j.b = v; return j; }
+std::string jGetStr(const JVal& o, const char* k) { const JVal* v = jsonGet(o, k); return v && v->type == JVal::Str ? v->s : ""; }
+long long jGetNum(const JVal& o, const char* k) { const JVal* v = jsonGet(o, k); return v && v->type == JVal::Num ? atoll(v->s.c_str()) : 0; }
+bool jGetBool(const JVal& o, const char* k) { const JVal* v = jsonGet(o, k); return v && v->type == JVal::Bool && v->b; }
+
+GameEntry scanDetailsOnly(const GameEntry& g) {
+    GameEntry c;
+    c.id = g.id; c.folderName = g.folderName; c.engine = g.engine; c.title = g.title; c.baseTitle = g.baseTitle;
+    c.gameDir = g.gameDir; c.wwwRoot = g.wwwRoot; c.saveDir = g.saveDir; c.iconPath = g.iconPath;
+    c.pluginCount = g.pluginCount; c.saveCount = g.saveCount; c.encrypted = g.encrypted;
+    return c;
+}
+
+void writeLauncherStore(const std::string& launcherDir) {
+    JVal root;
+    root.type = JVal::Obj;
+    jsonSet(root, "lastGameId", jStr(g_store.st.lastGameId));
+    jsonSet(root, "sortMode", jStr(sortModeKey(g_store.st.sort)));
+    JVal games;
+    games.type = JVal::Obj;
+    std::map<std::string, const GameEntry*> scanned;
+    for (const auto& g : g_store.cache) scanned[g.id] = &g;
+    std::set<std::string> ids;
+    for (const auto& [id, h] : g_store.hist) ids.insert(id);
+    for (const auto& [id, g] : scanned) ids.insert(id);
+    for (const auto& id : ids) {
+        JVal e;
+        e.type = JVal::Obj;
+        auto h = g_store.hist.find(id);
+        if (h != g_store.hist.end()) {
+            jsonSet(e, "firstSeen", jNum(h->second.firstSeen));
+            jsonSet(e, "lastPlayed", jNum(h->second.lastPlayed));
+            jsonSet(e, "hidden", jBool(h->second.hidden));
+        }
+        auto sc = scanned.find(id);
+        if (sc != scanned.end()) {
+            const GameEntry& g = *sc->second;
+            JVal d;
+            d.type = JVal::Obj;
+            jsonSet(d, "title", jStr(g.title));
+            jsonSet(d, "baseTitle", jStr(g.baseTitle));
+            jsonSet(d, "folder", jStr(g.folderName));
+            jsonSet(d, "engine", jNum(static_cast<int>(g.engine)));
+            jsonSet(d, "dir", jStr(g.gameDir));
+            jsonSet(d, "www", jStr(g.wwwRoot));
+            jsonSet(d, "saveDir", jStr(g.saveDir));
+            jsonSet(d, "icon", jStr(g.iconPath));
+            jsonSet(d, "plugins", jNum(g.pluginCount));
+            jsonSet(d, "saves", jNum(g.saveCount));
+            jsonSet(d, "encrypted", jBool(g.encrypted));
+            jsonSet(e, "scan", std::move(d));
+        }
+        jsonSet(games, id, std::move(e));
+    }
+    jsonSet(root, "games", std::move(games));
+    std::string out;
+    jsonWrite(out, root, 0);
+    out += '\n';
+    const std::string path = launcherDir + "/launcher.json";
     const std::string tmp = path + ".tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
     if (!f) return;
-    for (const auto& [id, h] : hist) {
-        fprintf(f, "%s\t%lld\t%lld\t%d\n", id.c_str(), h.firstSeen, h.lastPlayed, h.hidden ? 1 : 0);
-    }
-    if (fclose(f) != 0) { remove(tmp.c_str()); return; }
+    const bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
+    if (fclose(f) != 0 || !ok) { remove(tmp.c_str()); return; }
     remove(path.c_str());
     rename(tmp.c_str(), path.c_str());
+}
+
+// The files launcher.json replaced: removed once it is there (also when an earlier start could not).
+void removeOldLauncherFiles(const std::string& launcherDir) {
+    for (const char* name : {"/loader-state.json", "/game-history.txt", "/game-cache.txt"}) {
+        const std::string p = launcherDir + name;
+        if (!isRegularFile(p)) continue;
+        if (remove(p.c_str()) == 0) logMsg("[state] removed %s (now in launcher.json)", name + 1);
+        else logMsg("[state] could not remove %s (errno %d)", name + 1, errno);
+    }
+    // written by V8 in runtimes before 0.3.8 (now refused there, see __wrap_fopen in crash-switch.cc)
+    const char* v8Log = "sdmc:/hello-v8-mman.log";
+    if (isRegularFile(v8Log) && remove(v8Log) == 0) logMsg("[state] removed hello-v8-mman.log");
+}
+
+void loadLauncherStore(const std::string& launcherDir) {
+    if (g_store.loaded) return;
+    g_store.loaded = true;
+    JVal root;
+    if (parseJson(readTextFile(launcherDir + "/launcher.json", 8 * 1024 * 1024), root) && root.type == JVal::Obj) {
+        g_store.st.lastGameId = jGetStr(root, "lastGameId");
+        const std::string sm = jGetStr(root, "sortMode");
+        for (int i = 0; i < kSortModeCount; i++) {
+            if (sm == sortModeKey(static_cast<SortMode>(i))) g_store.st.sort = static_cast<SortMode>(i);
+        }
+        const JVal* games = jsonGet(root, "games");
+        if (games && games->type == JVal::Obj) {
+            for (const auto& [id, e] : games->obj) {
+                if (e.type != JVal::Obj) continue;
+                if (jsonGet(e, "firstSeen")) {
+                    GameHistory h;
+                    h.firstSeen = jGetNum(e, "firstSeen");
+                    h.lastPlayed = jGetNum(e, "lastPlayed");
+                    h.hidden = jGetBool(e, "hidden");
+                    g_store.hist[id] = h;
+                }
+                const JVal* d = jsonGet(e, "scan");
+                if (d && d->type == JVal::Obj) {
+                    GameEntry g;
+                    g.id = id;
+                    g.title = jGetStr(*d, "title");
+                    g.baseTitle = jGetStr(*d, "baseTitle");
+                    g.folderName = jGetStr(*d, "folder");
+                    g.engine = static_cast<GameEngine>(jGetNum(*d, "engine"));
+                    g.gameDir = jGetStr(*d, "dir");
+                    g.wwwRoot = jGetStr(*d, "www");
+                    g.saveDir = jGetStr(*d, "saveDir");
+                    g.iconPath = jGetStr(*d, "icon");
+                    g.pluginCount = static_cast<int>(jGetNum(*d, "plugins"));
+                    g.saveCount = static_cast<int>(jGetNum(*d, "saves"));
+                    g.encrypted = jGetBool(*d, "encrypted");
+                    g_store.cache.push_back(std::move(g));
+                }
+            }
+        }
+        g_store.hasCache = !g_store.cache.empty();
+        removeOldLauncherFiles(launcherDir);
+        return;
+    }
+    // first start with launcher.json: take the older files over, once
+    const bool hadOld = isRegularFile(launcherDir + "/loader-state.json") ||
+                        isRegularFile(launcherDir + "/game-history.txt") ||
+                        isRegularFile(launcherDir + "/game-cache.txt");
+    g_store.st = legacyLoadLauncherState(launcherDir);
+    g_store.hist = legacyLoadGameHistory(launcherDir);
+    g_store.hasCache = legacyLoadGameCache(launcherDir, g_store.cache);
+    if (hadOld) {
+        writeLauncherStore(launcherDir);
+        if (isRegularFile(launcherDir + "/launcher.json")) {
+            logMsg("[state] loader-state.json, game-history.txt and game-cache.txt moved into launcher.json");
+            removeOldLauncherFiles(launcherDir);
+        } else {
+            logMsg("[state] could not write launcher.json (errno %d); the old files stay", errno);
+        }
+    }
+}
+
+LauncherState loadLauncherState(const std::string& launcherDir) {
+    loadLauncherStore(launcherDir);
+    return g_store.st;
+}
+
+void saveLauncherState(const std::string& launcherDir, const LauncherState& st) {
+    loadLauncherStore(launcherDir);
+    g_store.st = st;
+    writeLauncherStore(launcherDir);
+}
+
+std::map<std::string, GameHistory> loadGameHistory(const std::string& launcherDir) {
+    loadLauncherStore(launcherDir);
+    return g_store.hist;
+}
+
+void saveGameHistory(const std::string& launcherDir, const std::map<std::string, GameHistory>& hist) {
+    loadLauncherStore(launcherDir);
+    g_store.hist = hist;
+    writeLauncherStore(launcherDir);
+}
+
+bool loadGameCache(const std::string& launcherDir, std::vector<GameEntry>& games) {
+    loadLauncherStore(launcherDir);
+    if (!g_store.hasCache) return false;
+    games = g_store.cache;
+    logMsg("[games] %zu game(s) from launcher.json; scanning the SD card in the background", games.size());
+    return true;
+}
+
+void saveGameCache(const std::string& launcherDir, const std::vector<GameEntry>& games) {
+    loadLauncherStore(launcherDir);
+    g_store.cache.clear();
+    for (const auto& g : games) g_store.cache.push_back(scanDetailsOnly(g));
+    g_store.hasCache = !g_store.cache.empty();
+    writeLauncherStore(launcherDir);
 }
 
 // Fills firstSeen/lastPlayed; a game seen for the first time gets its folder's date (when it was copied).
@@ -1910,17 +2158,17 @@ std::vector<SettingDef> settingDefsFor(GameEngine e) {
                          {{nullptr, "Default (Auto)", false}, {"auto", "Auto", false}, {"nearest", "Crisp", false},
                           {"bilinear", "Smooth", false}}});
         }
-        d.push_back({SettingDef::Choice, "Audio", "audioFormat",
-                     {{nullptr, "Default", false}, {"auto", "Auto", false}, {"ogg", "OGG", false}, {"m4a", "M4A", false}}});
+        // Not shown any more (the defaults fit every game so far), still read from sw2rpgmgl.json:
+        // "audioFormat" (auto / ogg / m4a), MV "fastMenu" (true / false), MV "live2dUpdateRate" (auto / half / full)
         // Window text drawn at 2x (loader/src/hires-text.ts)
         d.push_back({SettingDef::Choice, "Sharp Text", "sharpText",
                      {{nullptr, "Default (On)", false}, {"true", "On", true}, {"false", "Off", true}}});
-    }
-    if (e == GameEngine::MV) {
-        d.push_back({SettingDef::Choice, "Fast Menu", "fastMenu",
-                     {{nullptr, "Default (On)", false}, {"true", "On", true}, {"false", "Off", true}}});
-        d.push_back({SettingDef::Choice, "Live2D Rate", "live2dUpdateRate",
-                     {{nullptr, "Default", false}, {"auto", "Auto", false}, {"half", "Half", false}, {"full", "Full", false}}});
+        // A stick as a mouse pointer (loader/src/stick-mouse.ts; also in the Quick Menu)
+        d.push_back({SettingDef::Choice, "Input", "input",
+                     {{nullptr, "Default (Gamepad)", false}, {"gamepad", "Gamepad", false},
+                      {"mouse", "Mouse (Right Stick)", false}, {"mouse-left", "Mouse (Left Stick)", false}}});
+        d.push_back({SettingDef::Choice, "Mouse Pointer", "pointer",
+                     {{nullptr, "Default (Shown)", false}, {"shown", "Shown", false}, {"hidden", "Hidden", false}}});
     }
     if (e == GameEngine::VXAce || e == GameEngine::VX || e == GameEngine::XP) {
         // Scaling filter (also in the Quick Menu): scripts/patch-mkxpz-switch2.py, patch_quickmenu_scaling_filter
@@ -1928,6 +2176,16 @@ std::vector<SettingDef> settingDefsFor(GameEngine e) {
                      {{nullptr, "Default (Sharp)", false}, {"sharp", "Sharp", false}, {"bilinear", "Smooth", false},
                       {"nearest", "Crisp", false}, {"bicubic", "Bicubic", false}, {"lanczos", "Lanczos3", false},
                       {"xbrz", "xBRZ", false}}});
+    }
+    if (e == GameEngine::Wolf) {
+        // What the game sees: a keyboard (default) or a gamepad (also in the Quick Menu): wolf-engine loadInputMode
+        d.push_back({SettingDef::Choice, "Input", "input",
+                     {{nullptr, "Default (Keyboard)", false}, {"keyboard", "Keyboard", false},
+                      {"gamepad", "Gamepad", false}, {"mouse", "Mouse (Right Stick)", false},
+                      {"mouse-left", "Mouse (Left Stick)", false}}});
+        // Mouse modes: draw the pointer, or not for games with their own (R3 / L3 toggles it in the game)
+        d.push_back({SettingDef::Choice, "Mouse Pointer", "pointer",
+                     {{nullptr, "Default (Shown)", false}, {"shown", "Shown", false}, {"hidden", "Hidden", false}}});
     }
     // Log detail for this game's engine log (from the next start): Basic or Advanced
     d.push_back({SettingDef::Choice, "Log", "log",
@@ -2046,7 +2304,22 @@ int main(int argc, char* argv[]) {
     // Discover games & engines
     LauncherState state = loadLauncherState(launcherDir);
     std::map<std::string, GameHistory> history = loadGameHistory(launcherDir);
-    std::vector<GameEntry> allGames = discoverGames(launcherDir);  // every game found
+    std::vector<GameEntry> allGames;  // every game found
+    // The last scan right away; the SD card is scanned again on its own thread (applied in the main loop).
+    const bool fromCache = loadGameCache(launcherDir, allGames);
+    if (!fromCache) {
+        allGames = discoverGames(launcherDir);
+        saveGameCache(launcherDir, allGames);
+    }
+    std::vector<GameEntry> scannedGames;
+    std::atomic<bool> scanDone{false};
+    std::thread scanThread;
+    if (fromCache) {
+        scanThread = std::thread([&launcherDir, &scannedGames, &scanDone]() {
+            scannedGames = discoverGames(launcherDir);
+            scanDone = true;
+        });
+    }
     applyGameHistory(launcherDir, history, allGames);
     sortGames(allGames, state.sort);
     std::vector<GameEntry> games;  // the list on screen: allGames without hidden ones, unless they are shown
@@ -2183,9 +2456,12 @@ int main(int argc, char* argv[]) {
     };
 
     auto rescan = [&]() {
+        if (scanThread.joinable()) scanThread.join();  // a background scan still running: it is redone here
+        scanDone = false;
         std::string prevId = selectedId();
         games.clear();
         allGames = discoverGames(launcherDir);
+        saveGameCache(launcherDir, allGames);
         applyGameHistory(launcherDir, history, allGames);
         sortGames(allGames, state.sort);
         mvEnginePath = findMvEngineNro(launcherDir);
@@ -2495,6 +2771,20 @@ int main(int argc, char* argv[]) {
     constexpr int trackW = 6;
 
     while (appletMainLoop()) {
+        // the background scan finished: take it when it found something different
+        if (scanThread.joinable() && scanDone) {
+            scanThread.join();
+            scanDone = false;
+            if (!sameGames(allGames, scannedGames)) {
+                std::string prevId = selectedId();
+                allGames = std::move(scannedGames);
+                applyGameHistory(launcherDir, history, allGames);
+                sortGames(allGames, state.sort);
+                rebuildView(prevId);
+                logMsg("[games] list updated from the SD card scan");
+            }
+            saveGameCache(launcherDir, allGames);
+        }
         padUpdate(&pad);
         u64 kDown = padGetButtonsDown(&pad);
         u64 kHeld = padGetButtons(&pad);
@@ -3116,6 +3406,8 @@ int main(int argc, char* argv[]) {
 
         framebufferEnd(&fb);
     }
+
+    if (scanThread.joinable()) scanThread.join();
 
     // Clean Switch 2 teardown before exiting or chain-loading engine NRO
     framebufferClose(&fb);

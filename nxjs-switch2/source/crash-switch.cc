@@ -171,3 +171,17 @@ extern "C" void __attribute__((noreturn)) abort(void) {
 	for (;;) {
 	}
 }
+
+// V8's memory shim (mman-horizon in libv8_monolith.a) writes start-up notes to sdmc:/hello-v8-mman.log on every
+// launch. The runtime links with -Wl,--wrap=fopen (Makefile.switch2), so that one file is refused here: the shim
+// then skips the note. Every other fopen goes through unchanged.
+extern "C" {
+FILE *__real_fopen(const char *path, const char *mode);
+FILE *__wrap_fopen(const char *path, const char *mode) {
+	if (path && strstr(path, "hello-v8-mman.log")) {
+		errno = EACCES;
+		return NULL;
+	}
+	return __real_fopen(path, mode);
+}
+}

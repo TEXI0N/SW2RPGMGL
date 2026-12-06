@@ -60,7 +60,8 @@ CXXFLAGS	:=	$(CFLAGS) $(SKIA_CFLAGS) -fno-rtti -fno-exceptions -std=c++20 \
 			-Wno-comment -Wno-attributes -Wno-strict-aliasing
 
 ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+# --wrap=fopen: see __wrap_fopen in source/crash-switch.cc (drops V8's hello-v8-mman.log)
+LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=fopen
 
 # Link our Switch 2 PAC-stripped v8_snapshot_nopac.o BEFORE -lv8_monolith so
 # Cortex-A78C does not PAC-tag LR inside V8 embedded builtins.

@@ -14,7 +14,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE   := SW2RPGMGL WOLF Engine
 APP_AUTHOR  := Texion
-APP_VERSION := 0.3.7
+APP_VERSION := 0.3.8
 APP_ICON    := ../loader/icon.jpg
 
 TARGET      := wolf-engine-switch2
@@ -41,8 +41,11 @@ CFLAGS_HOST := -O2 -Wall -ffunction-sections -fdata-sections $(ARCH) $(COMMON_DE
 CXXFLAGS    := -O2 -Wall -Wextra -Wno-unused-parameter -std=c++20 -pthread \
                -ffunction-sections -fdata-sections $(ARCH) $(COMMON_DEFS) $(COMMON_INC)
 
-# Generated wasm2c shards (~15 MB C each): -O1 compiles ~5x faster than -O2 with full ARM64 speed
-CFLAGS_W2C  := -std=gnu11 -O1 -w -fno-var-tracking -ffunction-sections -fdata-sections \
+# Generated wasm2c shards (~15 MB C each): -O2 for scheduling, LDP/STP pairs and loop-invariant motion.
+# Var-tracking and identical-function folding are off: they cost much of the extra compile time and memory.
+# The shards only recompile when the wasm2c output changes: delete $(BUILD)/woditor_wasm_*.o after a flag change.
+CFLAGS_W2C  := -std=gnu11 -O2 -w -fno-var-tracking -fno-var-tracking-assignments -fno-ipa-icf \
+               -ffunction-sections -fdata-sections \
                $(ARCH) $(COMMON_DEFS) $(COMMON_INC)
 
 LDFLAGS     := -specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -pthread \

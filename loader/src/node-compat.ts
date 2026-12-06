@@ -3,6 +3,7 @@
  *   - path, fs, nw.gui, child_process, process, Buffer
  *   - Confines all plugin file writes safely inside the active game's directory & save folder.
  */
+import { nativeDeflate, nativeInflate } from './native-zlib';
 import { ensureDir, log, type SwitchApi } from './log';
 
 const S_IFDIR = 0o040000;
@@ -1814,21 +1815,40 @@ export function installNodeCompat(
     },
   };
 
+  // native zlib first (__drNative), the TypeScript inflater when it is missing or refuses the data
+  const viaNative = (u: Uint8Array, mode: 'zlib' | 'raw' | 'gzip' | 'auto'): MiniBuffer | null => {
+    const out = nativeInflate(u, mode);
+    return out ? new MiniBuffer(out) : null;
+  };
+  const deflated = (buf: any, opts: any, mode: 'zlib' | 'raw' | 'gzip'): MiniBuffer => {
+    const level = typeof opts?.level === 'number' ? opts.level : 6;
+    const out = nativeDeflate(toBytes(buf), level, mode);
+    if (!out) throw new Error('zlib: compression is not available');
+    return new MiniBuffer(out);
+  };
   const zlibMod = {
     inflateRawSync(buf: any): MiniBuffer {
-      return inflateRawBytes(toBytes(buf));
+      const u = toBytes(buf);
+      return viaNative(u, 'raw') ?? inflateRawBytes(u);
     },
     inflateSync(buf: any): MiniBuffer {
-      return inflateZlibBytes(toBytes(buf));
+      const u = toBytes(buf);
+      return viaNative(u, 'zlib') ?? inflateZlibBytes(u);
     },
     gunzipSync(buf: any): MiniBuffer {
-      return gunzipBytes(toBytes(buf));
+      const u = toBytes(buf);
+      return viaNative(u, 'gzip') ?? gunzipBytes(u);
     },
     unzipSync(buf: any): MiniBuffer {
       const u = toBytes(buf);
+      const n = viaNative(u, 'auto');
+      if (n) return n;
       if (u.length >= 2 && u[0] === 0x1f && u[1] === 0x8b) return gunzipBytes(u);
       return inflateZlibBytes(u);
     },
+    deflateSync(buf: any, opts?: any): MiniBuffer { return deflated(buf, opts, 'zlib'); },
+    deflateRawSync(buf: any, opts?: any): MiniBuffer { return deflated(buf, opts, 'raw'); },
+    gzipSync(buf: any, opts?: any): MiniBuffer { return deflated(buf, opts, 'gzip'); },
   };
 
   const bootTimeMs = typeof performance !== 'undefined' && typeof performance.now === 'function'

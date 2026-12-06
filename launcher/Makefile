@@ -14,7 +14,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE   := SW2RPGMGL
 APP_AUTHOR  := Texion
-APP_VERSION := 0.3.7
+APP_VERSION := 0.3.8
 APP_ICON    := ../loader/icon.jpg
 
 TARGET      := SW2RPGMGL

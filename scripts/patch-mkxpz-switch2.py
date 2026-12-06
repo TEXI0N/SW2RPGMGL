@@ -4744,6 +4744,278 @@ def patch_hud_basic_fps_only() -> None:
     )
 
 
+def patch_hud_frame_rate() -> None:
+    # Pro HUD fixes:
+    # - colours and the graph follow the game's frame rate (XP runs at 40: 40 FPS / 25 ms was shown as too slow)
+    # - Bitmap#fill_rect replaces pixels instead of blending, so the see-through graph background, divider and
+    #   target line cut holes into the box (the game showed through); their colours are mixed into the box colour
+    # - the ms text follows the FPS text instead of a fixed position
+    rel = "switch/romfs-root/preload/switch_controls.rb"
+    patch_between(rel, "# [switch2-hud-rate]",
+                  "\tdef self.hud_fps_color(fps)\n", "0xff6b6b))\n\tend\n", _tabs("""    # [switch2-hud-rate] the game's frame rate: 40 in XP, 60 in VX / VX Ace (Graphics.frame_rate= changes it)
+    def self.hud_target_fps
+        r = (Graphics.frame_rate rescue 60).to_f
+        r > 0 ? r : 60.0
+    end
+
+    def self.hud_fps_color(fps)
+        t = hud_target_fps
+        hud_color(fps >= t * 0.92 ? 0x5ef29d : (fps >= t * 0.67 ? 0xffd166 : 0xff6b6b))
+    end
+
+    # fill_rect does not blend: a see-through colour over the box, mixed by hand (keeps the box's alpha)
+    def self.hud_mix(base, base_a, hex, a)
+        f = a / 255.0
+        ch = lambda { |s| (((base >> s) & 255) * (1 - f) + ((hex >> s) & 255) * f).round }
+        Color.new(ch.call(16), ch.call(8), ch.call(0), base_a)
+    end
+"""))
+    patch_between(rel, "# [switch2-hud-pro-v3]",
+                  "\tdef self.draw_hud_pro(b, sw, sh)\n", "\"16.7ms\")\n\tend\n", _tabs("""    def self.draw_hud_pro(b, sw, sh) # [switch2-hud-pro-v3]
+        accent = hud_color(0xb06cff)
+        bg = 0x0a0e18
+        bg_a = 209
+        bw = 412
+        bh = 10 + 26 + 17 + 32 + 8
+        hud_box(b, 10, 10, bw, bh, hud_color(bg, bg_a), accent, 1.5)
+        b.fill_rect(ui_px(10), ui_px(10), ui_px(4), ui_px(bh), accent)
+        fps_text = format("%.1f FPS", @hud_fps)
+        hud_text(b, 22, 28, 160, 18, hud_fps_color(@hud_fps), fps_text)
+        fps_w = b.text_size(fps_text).width / (@ui_s || ui_scale)
+        ms = @hud_fps > 0 ? 1000.0 / @hud_fps : 16.7
+        hud_text(b, 22 + fps_w + 10, 28, 300, 13, hud_color(0xe6eeff),
+                 format("(%.1fms)  \\u2022  %s OpenGL", ms, ENGINE_LABEL))
+        b.fill_rect(ui_px(22), ui_px(40), ui_px(bw - 24), [ui_px(1), 1].max, hud_mix(bg, bg_a, 0xffffff, 31))
+        vw = (Graphics.width * sh / Graphics.height.to_f).round
+        hud_text(b, 22, 50, bw - 24, 12, hud_color(0xb7c6e6),
+                 "#{hud_scene_name}  \\u2022  #{Graphics.width}x#{Graphics.height} \\u2192 #{vw}x#{sh}")
+        gx = 22
+        gy = 63
+        gw = bw - 24
+        gh = 32
+        graph_bg = 0x181c25 # 0xffffff at 15 over the box colour
+        b.fill_rect(ui_px(gx), ui_px(gy), ui_px(gw), ui_px(gh), hud_mix(bg, bg_a, 0xffffff, 15))
+        target_ms = 1000.0 / hud_target_fps
+        max_ms = target_ms * 2.4
+        b.fill_rect(ui_px(gx), ui_px(gy + gh - 1 - target_ms / max_ms * (gh - 2)), ui_px(gw), [ui_px(1), 1].max,
+                    hud_mix(graph_bg, bg_a, 0x5ef29d, 89))
+        step = (gw - 2) / 48.0
+        48.times do |i|
+            v = @hud_hist[(@hud_head + i) % 48]
+            next if v <= 0
+            bar_h = [[v / max_ms * (gh - 2), 1].max, gh - 2].min
+            col = v <= target_ms * 1.11 ? 0x5ef29d : (v <= target_ms * 1.68 ? 0xffd166 : 0xff6b6b)
+            b.fill_rect(ui_px(gx + 1 + i * step), ui_px(gy + gh - 1 - bar_h), [ui_px(step) - 1, 1].max,
+                        [ui_px(bar_h), 1].max, hud_color(col))
+        end
+        hud_text(b, gx + gw - 44, gy + 8, 44, 10, hud_color(0xc8d7f5, 184), format("%.1fms", target_ms))
+    end
+"""))
+
+
+def patch_path_cache_timing() -> None:
+    # The loading screen comes from the Ruby preload, after the game folder scan: log how long the scan takes
+    # and when it ends (from engine start), to see where the black screen before the loading screen goes.
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-path-cache-timing]",
+        [
+            (
+                "void FileSystem::createPathCache() {\n"
+                "  Debug() << \"Loading path cache...\";\n",
+                "// [switch2-path-cache-timing] engine start = static initialisation, just before main()\n"
+                "#include <chrono>\n"
+                "static const std::chrono::steady_clock::time_point sw2ProcStart = std::chrono::steady_clock::now();\n"
+                "static long sw2MsSince(std::chrono::steady_clock::time_point t) {\n"
+                "  return (long)std::chrono::duration_cast<std::chrono::milliseconds>(\n"
+                "      std::chrono::steady_clock::now() - t).count();\n"
+                "}\n"
+                "\n"
+                "void FileSystem::createPathCache() {\n"
+                "  Debug() << \"Loading path cache...\";\n"
+                "  const auto sw2ScanStart = std::chrono::steady_clock::now();\n",
+            ),
+            (
+                "  p->havePathCache = true;\n"
+                "\n"
+                "  Debug() << \"Path cache completed.\";\n",
+                "  p->havePathCache = true;\n"
+                "\n"
+                "  Debug() << \"Path cache completed.\";\n"
+                "  fprintf(stderr, \"[boot] game folder scanned in %ld ms (%zu files), %ld ms after engine start\\n\",\n"
+                "          sw2MsSince(sw2ScanStart), (size_t)std::distance(p->pathCache.cbegin(), p->pathCache.cend()),\n"
+                "          sw2MsSince(sw2ProcStart));\n",
+            ),
+        ],
+    )
+
+
+def patch_path_cache_deferred() -> None:
+    # The game folder scan (path cache) ran before anything was on screen: a black screen for seconds in
+    # games with many files (~9 s for ~30000). Now:
+    # - it runs after the loading screen's first frame (loading_screen.rb calls Graphics.sw2_scan_game_files;
+    #   the script loader makes sure it ran before the game's own scripts). Until then files are found
+    #   through PhysFS directly, as with "pathCache": false (only Scripts.rxdata and the preloads).
+    # - the game folder is walked once when nothing else is mounted (no archive / patches / RTP): the file
+    #   list comes from the readdir walk, which also gives each entry's type. PhysFS walked it a second
+    #   time. Its callback order is the readdir order as well, so the lists keep their order.
+    # - the scan can mount the VX Ace RTP: the font sets are read again then, for its fonts (VL Gothic).
+    patch_file(
+        "src/sharedstate.cpp",
+        "// [switch2-path-cache-deferred]",
+        [
+            (
+                "\t\tif (config.pathCache)\n"
+                "\t\t\tfileSystem.createPathCache();\n",
+                "\t\t// [switch2-path-cache-deferred] after the loading screen's first frame (sw2EnsurePathCache)\n"
+                "\t\t// when only the game folder is mounted; games with an archive keep it here (archive names are\n"
+                "\t\t// case-sensitive without the cache, and their folder scan is short anyway)\n"
+                "#ifdef __SWITCH__\n"
+                "\t\textern bool sw2PathCacheWanted;\n"
+                "\t\tint sw2Mounts = 0;\n"
+                "\t\t{\n"
+                "\t\t\tchar **sp = PHYSFS_getSearchPath();\n"
+                "\t\t\tfor (char **i = sp; i && *i; ++i)\n"
+                "\t\t\t\t++sw2Mounts;\n"
+                "\t\t\tPHYSFS_freeList(sp);\n"
+                "\t\t}\n"
+                "\t\tif (config.pathCache && sw2Mounts == 1)\n"
+                "\t\t\tsw2PathCacheWanted = true;\n"
+                "\t\telse if (config.pathCache)\n"
+                "\t\t\tfileSystem.createPathCache();\n"
+                "#else\n"
+                "\t\tif (config.pathCache)\n"
+                "\t\t\tfileSystem.createPathCache();\n"
+                "#endif\n",
+            ),
+            (
+                "#include \"sharedstate.h\"\n",
+                "#include \"sharedstate.h\"\n"
+                "#include <physfs.h>\n",
+            ),
+        ],
+    )
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-path-cache-deferred]",
+        [
+            (
+                "#ifdef __SWITCH__\n"
+                "  /* The game folder is the working directory, mounted at the root */\n"
+                "  data.scanRealDir(\"\");\n"
+                "#endif\n"
+                "  data.fileLists.push(&p->fileLists[\"\"]);\n"
+                "  PHYSFS_enumerate(\"\", cacheEnumCB, &data);\n",
+                "  bool sw2WalkedOnce = false;\n"
+                "#ifdef __SWITCH__\n"
+                "  {\n"
+                "    // [switch2-path-cache-deferred] only the game folder mounted: one walk builds the file list\n"
+                "    char **sp = PHYSFS_getSearchPath();\n"
+                "    int mounts = 0;\n"
+                "    for (char **i = sp; i && *i; ++i)\n"
+                "      ++mounts;\n"
+                "    PHYSFS_freeList(sp);\n"
+                "    if (mounts == 1) {\n"
+                "      data.scanRealDirMounted(\".\", \"\");\n"
+                "      sw2WalkedOnce = true;\n"
+                "    } else {\n"
+                "      /* The game folder is the working directory, mounted at the root */\n"
+                "      data.scanRealDir(\"\");\n"
+                "    }\n"
+                "  }\n"
+                "#endif\n"
+                "  if (!sw2WalkedOnce) {\n"
+                "    data.fileLists.push(&p->fileLists[\"\"]);\n"
+                "    PHYSFS_enumerate(\"\", cacheEnumCB, &data);\n"
+                "  }\n",
+            ),
+            (
+                "void FileSystem::reloadPathCache() {\n",
+                "#ifdef __SWITCH__\n"
+                "// Set by SharedState::init; the scan runs on the first call (Graphics.sw2_scan_game_files or the\n"
+                "// script loader). It can mount the VX Ace RTP: the font sets are read again then, for its fonts.\n"
+                "bool sw2PathCacheWanted = false;\n"
+                "\n"
+                "void sw2EnsurePathCache() {\n"
+                "  if (!sw2PathCacheWanted || !shState)\n"
+                "    return;\n"
+                "  sw2PathCacheWanted = false;\n"
+                "  auto countMounts = []() {\n"
+                "    char **sp = PHYSFS_getSearchPath();\n"
+                "    int n = 0;\n"
+                "    for (char **i = sp; i && *i; ++i)\n"
+                "      ++n;\n"
+                "    PHYSFS_freeList(sp);\n"
+                "    return n;\n"
+                "  };\n"
+                "  const int before = countMounts();\n"
+                "  shState->fileSystem().createPathCache();\n"
+                "  if (countMounts() > before)\n"
+                "    shState->fileSystem().initFontSets(shState->fontState());\n"
+                "}\n"
+                "#endif\n"
+                "\n"
+                "void FileSystem::reloadPathCache() {\n",
+            ),
+        ],
+    )
+    patch_file(
+        "binding/graphics-binding.cpp",
+        "// [switch2-path-cache-deferred]",
+        [
+            (
+                "RB_METHOD(graphicsSw2SetHud) {\n",
+                "// [switch2-path-cache-deferred] Graphics.sw2_scan_game_files: the game folder scan, once\n"
+                "void sw2EnsurePathCache();\n"
+                "\n"
+                "RB_METHOD(graphicsSw2ScanGameFiles) {\n"
+                "    RB_UNUSED_PARAM;\n"
+                "    try {\n"
+                "        sw2EnsurePathCache();\n"
+                "    } catch (Exception &e) {\n"
+                "        raiseRbExc(&e);\n"
+                "    }\n"
+                "    return Qnil;\n"
+                "}\n"
+                "\n"
+                "RB_METHOD(graphicsSw2SetHud) {\n",
+            ),
+            (
+                '    _rb_define_module_function(module, "sw2_hud=", graphicsSw2SetHud);\n',
+                '    _rb_define_module_function(module, "sw2_hud=", graphicsSw2SetHud);\n'
+                '    _rb_define_module_function(module, "sw2_scan_game_files", graphicsSw2ScanGameFiles);\n',
+            ),
+        ],
+    )
+    patch_file(
+        "binding/binding-mri.cpp",
+        "// [switch2-path-cache-deferred]",
+        [
+            (
+                "    VALUE exc = rb_gv_get(\"$!\");\n"
+                "    if (exc != Qnil)\n"
+                "        return;\n",
+                "    // [switch2-path-cache-deferred] the game folder scan, if the loading screen did not start it\n"
+                "    try {\n"
+                "        sw2EnsurePathCache();\n"
+                "    } catch (const Exception &e) {\n"
+                "        return; // the game is closing\n"
+                "    }\n"
+                "    \n"
+                "    VALUE exc = rb_gv_get(\"$!\");\n"
+                "    if (exc != Qnil)\n"
+                "        return;\n",
+            ),
+            (
+                "static void runRMXPScripts(BacktraceData &btData) {\n",
+                "void sw2EnsurePathCache();\n"
+                "\n"
+                "static void runRMXPScripts(BacktraceData &btData) {\n",
+            ),
+        ],
+    )
+
+
 def patch_all(rel: str, marker: str, old: str, new: str) -> None:
     """Replaces every occurrence of `old` (there must be one at least)."""
     p = ROOT / rel
@@ -5866,6 +6138,9 @@ if __name__ == "__main__":
     patch_quickmenu_order()
     patch_ui_font_and_hud()
     patch_hud_basic_fps_only()
+    patch_hud_frame_rate()
+    patch_path_cache_timing()
+    patch_path_cache_deferred()
     patch_controls_keys_minus()
     patch_controls_controller_view()
     patch_ui_font_present()

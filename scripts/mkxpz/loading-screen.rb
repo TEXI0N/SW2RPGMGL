@@ -147,4 +147,11 @@ module SW2Loading
 	end
 end
 
-SW2Loading.draw(0.02, "Loading game scripts…")
+# The game folder scan runs after this first frame (it took seconds of black screen in big games before)
+if Graphics.respond_to?(:sw2_scan_game_files)
+	SW2Loading.draw(0.02, "Scanning game files…")
+	Graphics.sw2_scan_game_files
+	SW2Loading.draw(0.04, "Loading game scripts…")
+else
+	SW2Loading.draw(0.02, "Loading game scripts…")
+end

@@ -3,11 +3,18 @@
  * on nx.js for Nintendo Switch 2 (Skia Ganesh GL over OunceVK + FFmpeg Video).
  */
 import type { AssetReader } from './assets';
+import { installGlyphFallback } from './glyph-fallback';
 import { decodeUtf8Safe, encodeUtf8Safe } from './node-compat';
 import { RepeatedPattern } from './repeated-pattern';
 import { log } from './log';
 
 export type DisplayMode = 'fit' | 'stretch' | 'pixel';
+/**
+ * nx.js's native video player, kept at engine start: RPG Maker MZ defines its own global `Video` (a static
+ * class that throws when constructed), which replaces it once the game's scripts run.
+ */
+const NATIVE_VIDEO: any = (globalThis as any).Video;
+
 export type FilterMode = 'auto' | 'nearest' | 'bilinear' | 'trilinear' | 'bicubic';
 /** Quick Menu names, the same in every engine ("Scaling Filter: ..."). */
 export const FILTER_LABELS: Record<FilterMode, string> = {
@@ -136,6 +143,30 @@ export function declareCssFontFaces(css: unknown): void {
  * Drop undeclared families from a CSS font string ("28px hoso" -> "28px sans-serif"), so the text uses
  * the default font as it does on PC.
  */
+/**
+ * Plugins that turn alert/confirm/prompt into HTML pop-ups (rpg_custom_Dialog_MZ) stop the scene until the
+ * pop-up is closed. The engine cannot show HTML, so the game froze for good (with the Quick Menu, which runs
+ * in the same loop). Their messages go to the log instead and the answer comes at once: OK / the default.
+ * The plugin's versions answer with Promises, so these do too. Returns the names replaced.
+ */
+export function replaceHtmlDialogs(g: Record<string, any>, logFn: (m: string) => void = log): string[] {
+  const replaced: string[] = [];
+  for (const kind of ['alert', 'confirm', 'prompt']) {
+    const f = g[kind];
+    if (typeof f !== 'function' || f.__drEngine) continue;
+    const src = Function.prototype.toString.call(f);
+    if (/\[native code\]/.test(src) || !/createElement|createDialog|enqueue|innerHTML|appendChild/.test(src)) continue;
+    const answer = (msg: any, def?: any) => {
+      logFn(`[${kind}] ${String(msg ?? '').replace(/\s+/g, ' ').slice(0, 300)}`);
+      return Promise.resolve(kind === 'confirm' ? true : kind === 'prompt' ? (def ?? '') : undefined);
+    };
+    (answer as any).__drEngine = true;
+    g[kind] = answer;
+    replaced.push(kind);
+  }
+  return replaced;
+}
+
 export function stripUndeclaredFontFamilies(font: string): string {
   const set = undeclaredFontFamilies();
   if (!set) return font;
@@ -156,6 +187,8 @@ export function stripUndeclaredFontFamilies(font: string): string {
  *    like `OpenTypePixelFont.js` (`getFont(this.font)`) always see the exact family, size, and italic
  *    flags (even for virtual font families such as `rmmz-tinyfont` or `Tiny Pixel`).
  */
+const badFontsLogged = new Set<string>();
+
 export function installFontLeakGuard(ctx: any): void {
   if (!ctx) return;
   try {
@@ -197,6 +230,15 @@ export function installFontLeakGuard(ctx: any): void {
           inNativeSetFont = true;
           try {
             origSetFont.call(this, clean);
+          } catch (err) {
+            // nx.js throws "invalid font face" when a registered font file cannot be used (a 20+ MB font in
+            // A Simple Life): draw with the system font instead of stopping the game.
+            const m = /^(.*?\d*\.?\d+(?:px|pt|em|rem|%)(?:\s*\/\s*\S+)?\s+)(.+)$/i.exec(clean);
+            if (!badFontsLogged.has(clean) && badFontsLogged.size < 10) {
+              badFontsLogged.add(clean);
+              log(`[fonts] font '${m ? m[2] : clean}' cannot be used (${String((err as any)?.message ?? err)}): system font instead`);
+            }
+            try { origSetFont.call(this, `${m ? m[1] : '16px '}sans-serif`); } catch { /* keep the previous font */ }
           } finally {
             inNativeSetFont = false;
           }
@@ -278,6 +320,8 @@ export function createBrowserHost(
   options?: BrowserHostOptions,
 ): BrowserHost {
   const enableWebGL = Boolean(options?.enableWebGL);
+  // before any game font is registered: per-character fallback to the Switch system font
+  installGlyphFallback(log);
   const screenCtx = enableWebGL ? null : screenSurface.getContext('2d');
   if (screenCtx) {
     installFontLeakGuard(screenCtx);
@@ -1051,11 +1095,41 @@ export function createBrowserHost(
         };
       };
 
-      const texImage2DInner = function (...args: any[]) {
+      // WebGL here takes images and canvases, not the native video player: the current frame is drawn
+      // into a canvas per video first (PIXI video textures: A Simple Life's title movie).
+      const videoFrames = new WeakMap<object, any>();
+      const videoFrameCanvas = (node: any): any | null => {
+        const v = node.nativeVideo;
+        const w = v?.videoWidth | 0;
+        const h = v?.videoHeight | 0;
+        if (!v || w <= 0 || h <= 0 || typeof OffscreenCanvas === 'undefined') return null;
+        let c = videoFrames.get(node);
+        if (!c || c.width !== w || c.height !== h) {
+          c = new OffscreenCanvas(w, h);
+          videoFrames.set(node, c);
+        }
+        try {
+          const ctx = c.getContext('2d');
+          ctx.clearRect(0, 0, w, h);
+          ctx.drawImage(v, 0, 0, w, h);
+        } catch {
+          return null;
+        }
+        return c;
+      };
+
+      const texImage2DInner = function (...args: any[]): any {
         const last = args[args.length - 1];
-        if (last instanceof VideoNode && last.nativeVideo) {
+        if (last instanceof VideoNode) {
+          const frame = videoFrameCanvas(last);
           const copy = args.slice();
-          copy[copy.length - 1] = last.nativeVideo;
+          if (frame) {
+            copy[copy.length - 1] = frame;
+            return texImage2DInner(...copy);
+          }
+          // no frame yet: a 1x1 transparent texture (or the given size, empty) until the video has one
+          if (args.length === 6) return origTexImage2D(args[0], args[1], args[2], 1, 1, 0, args[3], args[4], new Uint8Array(4));
+          copy[copy.length - 1] = null;
           return origTexImage2D(...copy);
         }
         if (nativeTexImage2DSource) {
@@ -1085,12 +1159,14 @@ export function createBrowserHost(
         return origTexImage2D(...args);
       };
 
-      const texSubImage2DInner = function (...args: any[]) {
+      const texSubImage2DInner = function (...args: any[]): any {
         const last = args[args.length - 1];
-        if (last instanceof VideoNode && last.nativeVideo) {
+        if (last instanceof VideoNode) {
+          const frame = videoFrameCanvas(last);
+          if (!frame) return undefined; // nothing new to show yet
           const copy = args.slice();
-          copy[copy.length - 1] = last.nativeVideo;
-          return origTexSubImage2D(...copy);
+          copy[copy.length - 1] = frame;
+          return texSubImage2DInner(...copy);
         }
         if (nativeTexSubImage2DSource) {
           const nativeSrc = unwrapNativeTexSource(last);
@@ -1283,24 +1359,27 @@ export function createBrowserHost(
   // Ordered script queue (preserves RPG Maker MV plugin load order)
   let scriptChain: Promise<void> = Promise.resolve();
   let pendingCount = 0;
+  // Where loading a batch of scripts (the plugins) spends its time; logged when the queue runs empty.
+  const scriptTimes = { n: 0, wait: 0, prepare: 0, run: 0, slowest: '', slowestMs: 0, start: 0 };
+
+  /** UTF-16 (after the BOM) in chunks: one String.fromCharCode per 8192 units, not per character. */
+  function decodeUtf16(bytes: Uint8Array, bigEndian: boolean): string {
+    const n = bytes.length >> 1;
+    const units = new Uint16Array(n);
+    for (let i = 0, j = 0; i < n; i++, j += 2) {
+      units[i] = bigEndian ? (bytes[j] << 8) | bytes[j + 1] : bytes[j] | (bytes[j + 1] << 8);
+    }
+    const parts: string[] = [];
+    for (let i = 0; i < n; i += 8192) {
+      parts.push(String.fromCharCode.apply(null, units.subarray(i, Math.min(n, i + 8192)) as unknown as number[]));
+    }
+    return parts.join('');
+  }
 
   function decodeScriptBytes(raw: ArrayBuffer | Uint8Array): string {
     const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-    if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
-      // UTF-16LE BOM
-      let out = '';
-      for (let i = 2; i + 1 < bytes.length; i += 2) {
-        out += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
-      }
-      return out;
-    }
-    if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-      // UTF-16BE BOM
-      let out = '';
-      for (let i = 2; i + 1 < bytes.length; i += 2) {
-        out += String.fromCharCode((bytes[i] << 8) | bytes[i + 1]);
-      }
-      return out;
+    if (bytes.length >= 2 && ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff))) {
+      return decodeUtf16(bytes.subarray(2), bytes[0] === 0xfe);
     }
     let slice = bytes;
     if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
@@ -1326,8 +1405,18 @@ export function createBrowserHost(
 
   function enqueueScript(path: string, onDone?: () => void, onErr?: (e: unknown) => void): Promise<void> {
     pendingCount++;
+    // The file is read right away (libuv reads ahead while earlier scripts run); running stays in order on
+    // scriptChain. Reading only after the previous script had run cost about one frame per plugin, since
+    // nx.js runs libuv once per frame: ~3 s of a 170-plugin game's boot.
+    const reading: Promise<ArrayBuffer | Uint8Array | null> = Promise.resolve().then(() => assets.read(path));
+    reading.catch(() => {}); // a failed read is reported in order, below
     const job = scriptChain.then(async () => {
-      const rawBytes = await assets.read(path);
+      const tWait = performance.now();
+      if (scriptTimes.n === 0) scriptTimes.start = tWait;
+      const rawBytes = await reading;
+      const tRead = performance.now();
+      scriptTimes.n++;
+      scriptTimes.wait += tRead - tWait;
       if (!rawBytes) {
         const err = new Error(`Script not found: ${path}`);
         if (!seenMissingScripts.has(path) && seenMissingScripts.size < 40) {
@@ -1340,6 +1429,12 @@ export function createBrowserHost(
       const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
       const source = decodeScriptBytes(bytes);
       const prepared = filter(path, source);
+      const tPrep = performance.now();
+      scriptTimes.prepare += tPrep - tRead;
+      if (tPrep - tRead > scriptTimes.slowestMs) {
+        scriptTimes.slowestMs = tPrep - tRead;
+        scriptTimes.slowest = path.split('/').pop() || path;
+      }
       if (prepared === null) {
         recordSkippedScript(path);
         onDone?.();
@@ -1349,6 +1444,7 @@ export function createBrowserHost(
       scriptEl.src = path;
       const prevCurrentScript = document.currentScript;
       document.currentScript = scriptEl;
+      const tRun = performance.now();
       try {
         try {
           (0, eval)(`${prepared}\n//# sourceURL=${path}`);
@@ -1382,9 +1478,16 @@ export function createBrowserHost(
         onErr?.(err);
       } finally {
         document.currentScript = prevCurrentScript;
+        scriptTimes.run += performance.now() - tRun;
       }
     }).finally(() => {
       pendingCount--;
+      if (pendingCount === 0 && scriptTimes.n >= 10) {
+        const t = scriptTimes;
+        log(`[diag] ${t.n} scripts loaded in ${(performance.now() - t.start).toFixed(0)}ms: waiting for files ${t.wait.toFixed(0)}ms, ` +
+          `preparing ${t.prepare.toFixed(0)}ms (slowest ${t.slowest} ${t.slowestMs.toFixed(0)}ms), running ${t.run.toFixed(0)}ms`);
+      }
+      if (pendingCount === 0) Object.assign(scriptTimes, { n: 0, wait: 0, prepare: 0, run: 0, slowest: '', slowestMs: 0 });
     });
     scriptChain = job.catch(() => {});
     return job;
@@ -1421,6 +1524,18 @@ export function createBrowserHost(
     return st;
   }
 
+  /** `div`, `#id`, `.a.b`, `div#id.a` against a node. */
+  const domMatches = (n: any, simple: string): boolean => {
+    const m = /^([a-zA-Z][\w-]*|\*)?((?:[#.][\w-]+)*)$/.exec(simple);
+    if (!m || !simple) return false;
+    if (m[1] && m[1] !== '*' && String(n.tagName).toUpperCase() !== m[1].toUpperCase()) return false;
+    const classes = String(n.className || '').split(/\s+/);
+    for (const t of m[2].match(/[#.][\w-]+/g) || []) {
+      if (t[0] === '#' ? n.id !== t.slice(1) : !classes.includes(t.slice(1))) return false;
+    }
+    return true;
+  };
+
   class DomNode extends EventTarget {
     children: DomNode[] = [];
     parentNode: DomNode | null = null;
@@ -1432,6 +1547,49 @@ export function createBrowserHost(
     innerHTML = '';
     innerText = '';
     constructor(public tagName: string) { super(); }
+
+    /** Descendants matching a simple selector (`div`, `#id`, `.a.b`, `div.a`; for `x y` only `y` is checked). */
+    querySelectorAll(sel?: string): any {
+      const parts = String(sel ?? '').trim().split(/\s*,\s*/).filter(Boolean)
+        .map((p) => p.split(/\s+|>/).filter(Boolean).pop() || '');
+      const out: DomNode[] = [];
+      const walk = (n: DomNode) => {
+        for (const c of n.children) {
+          if (parts.some((p) => domMatches(c, p))) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      (out as any).item = (i: number) => out[i] ?? null;
+      return out;
+    }
+    querySelector(sel?: string): DomNode | null {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+    matches(sel?: string): boolean {
+      return String(sel ?? '').split(',').some((p) => domMatches(this, (p.trim().split(/\s+|>/).filter(Boolean).pop() || '')));
+    }
+
+    /** `el.classList.add/remove/toggle/contains` over `className` (plugins that build HTML overlays). */
+    get classList(): any {
+      const node = this;
+      const list = () => node.className.split(/\s+/).filter(Boolean);
+      const set = (names: string[]) => { node.className = names.join(' '); };
+      return {
+        add: (...names: string[]) => set([...new Set([...list(), ...names.map(String)])]),
+        remove: (...names: string[]) => set(list().filter((n) => !names.includes(n))),
+        contains: (name: string) => list().includes(String(name)),
+        toggle: (name: string, force?: boolean) => {
+          const has = list().includes(String(name));
+          const want = force === undefined ? !has : Boolean(force);
+          if (want && !has) set([...list(), String(name)]);
+          else if (!want && has) set(list().filter((n) => n !== name));
+          return want;
+        },
+        get length() { return list().length; },
+        toString: () => node.className,
+      };
+    }
     appendChild<T extends DomNode>(child: T): T {
       child.parentNode = this;
       this.children.push(child);
@@ -1447,8 +1605,8 @@ export function createBrowserHost(
         if (child.src) {
           void enqueueScript(
             child.src,
-            () => child.onload?.(),
-            (e) => child.onerror?.(e),
+            () => child._fireLoad(),
+            (e) => child._fireError(e),
           );
         } else {
           const inlineSource = child.textContent || child.innerHTML;
@@ -1457,7 +1615,7 @@ export function createBrowserHost(
             const prepared = filter(vpath, inlineSource);
             if (prepared === null) {
               recordSkippedScript(vpath);
-              child.onload?.();
+              child._fireLoad();
             } else {
               const prevScript = document.currentScript;
               document.currentScript = child;
@@ -1473,11 +1631,11 @@ export function createBrowserHost(
                     throw firstErr;
                   }
                 }
-                child.onload?.();
+                child._fireLoad();
               } catch (err) {
                 const msg = err instanceof Error ? (err.stack || `${err.name}: ${err.message}`) : String(err);
                 log(`[script] ERROR in ${vpath}: ${msg}`);
-                child.onerror?.({ target: child, error: err });
+                child._fireError({ target: child, error: err });
               } finally {
                 document.currentScript = prevScript;
               }
@@ -1533,9 +1691,20 @@ export function createBrowserHost(
     _url = '';
     type = 'text/javascript';
     async = false;
-    onload: (() => void) | null = null;
+    onload: ((ev?: any) => void) | null = null;
     onerror: ((err: unknown) => void) | null = null;
     constructor() { super('SCRIPT'); }
+
+    /** The script ran: `onload` and `addEventListener('load', ...)` listeners (PictureSpine waits on the latter). */
+    _fireLoad(): void {
+      const ev = new Event('load');
+      try { this.onload?.(ev); } finally { this.dispatchEvent(ev); }
+    }
+
+    /** The script failed to load or run: `onerror` and `'error'` listeners. */
+    _fireError(err: unknown): void {
+      try { this.onerror?.(err); } finally { this.dispatchEvent(new Event('error')); }
+    }
   }
 
   /**
@@ -1555,6 +1724,7 @@ export function createBrowserHost(
     readonly HAVE_ENOUGH_DATA = 4;
 
     private _src = '';
+    private _srcSet = false;
     private _loop = false;
     private _volume = 1;
     private _muted = false;
@@ -1596,6 +1766,18 @@ export function createBrowserHost(
     get ended(): boolean { return this._native ? Boolean(this._native.ended) : this._ended; }
     get readyState(): number { return this._native ? (this._native.readyState ?? this._readyState) : this._readyState; }
     get duration(): number { return this._native?.duration || 0; }
+    /** TimeRanges: what was played / is loaded (Drill_TitleVideo reads `played.length`). */
+    private _ranges(end: number): any {
+      const has = end > 0;
+      return {
+        length: has ? 1 : 0,
+        start: (i: number) => { if (!has || i !== 0) throw new RangeError('index'); return 0; },
+        end: (i: number) => { if (!has || i !== 0) throw new RangeError('index'); return end; },
+      };
+    }
+    get played(): any { return this._ranges(this.currentTime); }
+    get buffered(): any { return this._ranges(this.readyState >= 2 ? this.duration : 0); }
+    get seekable(): any { return this._ranges(this.readyState >= 1 ? this.duration : 0); }
     get currentTime(): number { return this._native?.currentTime || 0; }
     set currentTime(t: number) {
       if (this._native) {
@@ -1622,6 +1804,7 @@ export function createBrowserHost(
 
     get src(): string { return this._src; }
     set src(value: string) {
+      this._srcSet = true; // like the src attribute: <source> children are not used any more
       this._src = String(value ?? '');
       this._destroyNative();
       if (!this._src) return;
@@ -1648,7 +1831,7 @@ export function createBrowserHost(
     }
 
     private _attachNative(rawUrl: string) {
-      const NativeVideo = (globalThis as any).Video;
+      const NativeVideo = NATIVE_VIDEO;
       const resolved = rawUrl.startsWith('sdmc:/')
         ? rawUrl
         : (assets.resolvePath(rawUrl) ??
@@ -1681,30 +1864,35 @@ export function createBrowserHost(
         v.loop = this._loop;
         v.volume = this._volume;
         v.muted = this._muted;
-        v.addEventListener('loadedmetadata', () => {
+        // a player that was closed or replaced (src changed, PIXI texture destroyed) can still report events:
+        // the game's handlers then ran on things it had already cleared (Drill_TitleVideo on leaving the title)
+        const on = (type: string, fn: (ev: any) => void) => v.addEventListener(type, (ev: any) => {
+          if (this._native === v) fn(ev);
+        });
+        on('loadedmetadata', () => {
           this._readyState = Math.max(this._readyState, 1);
           this._emit('loadedmetadata');
         });
-        v.addEventListener('canplay', () => {
+        on('canplay', () => {
           this._readyState = 4;
           this._emit('loadeddata');
           this._emit('canplay');
         });
-        v.addEventListener('canplaythrough', () => {
+        on('canplaythrough', () => {
           this._readyState = 4;
           this._emit('canplaythrough');
         });
-        v.addEventListener('play', () => {
+        on('play', () => {
           this._paused = false;
           this._ended = false;
           activeVideos.add(this);
           this._emit('play');
         });
-        v.addEventListener('pause', () => {
+        on('pause', () => {
           this._paused = true;
           this._emit('pause');
         });
-        v.addEventListener('ended', () => {
+        on('ended', () => {
           this._ended = true;
           this._paused = true;
           activeVideos.delete(this);
@@ -1714,7 +1902,7 @@ export function createBrowserHost(
           (globalThis as any).__drVideoGcWanted = true;
           this._emit('ended');
         });
-        v.addEventListener('error', (ev: any) => {
+        on('error', (ev: any) => {
           log(`[video] decode error for ${resolved}: ${ev?.message || 'unknown'}`);
           this._ended = true;
           this._paused = true;
@@ -1746,7 +1934,10 @@ export function createBrowserHost(
     }
 
     load(): void {
-      if (!this._src) {
+      // `video.src = ""; video.load()` stops a video in browsers (Drill_TitleVideo on leaving the title); only a
+      // video whose src was never set picks a <source> child. Loading that one again restarted the movie and its
+      // 'loadedmetadata' reached the game's handlers after they had cleared their state.
+      if (!this._src && !this._srcSet) {
         for (const ch of this.children) {
           if (ch.tagName === 'SOURCE') {
             const childSrc = String((ch as any).src || ch.attributes?.src || '');
@@ -2377,9 +2568,11 @@ export function createBrowserHost(
     onprogress: ((e: Event) => void) | null = null;
 
     private _url = '';
+    private _sync = false;
 
-    open(_method: string, url: string) {
+    open(_method: string, url: string, async?: boolean) {
       this._url = String(url ?? '');
+      this._sync = async === false; // `open(m, url, false)`: send() answers before it returns
       this.responseURL = this._url;
       this.readyState = 1;
     }
@@ -2400,9 +2593,25 @@ export function createBrowserHost(
 
     send() {
       const url = this._url;
-      void (async () => {
+      if (this._sync) {
+        let bytes: ArrayBuffer | null = null;
         try {
-          const bytes = await assets.read(url);
+          bytes = assets.readSync(url);
+        } catch { /* missing */ }
+        this._finish(url, bytes);
+        return;
+      }
+      void (async () => {
+        let bytes: ArrayBuffer | null = null;
+        try {
+          bytes = await assets.read(url);
+        } catch { /* missing */ }
+        this._finish(url, bytes);
+      })();
+    }
+
+    private _finish(url: string, bytes: ArrayBuffer | null) {
+        try {
           if (!bytes) {
             this.status = 404;
             this.statusText = 'Not Found';
@@ -2439,7 +2648,6 @@ export function createBrowserHost(
           this._fire('readystatechange');
           this._fire('error');
         }
-      })();
     }
   }
 
@@ -2468,6 +2676,7 @@ export function createBrowserHost(
       check: () => true,
       add(face: any) {
         declareFontFamily(face?.family);
+        if (face?.__drStub) return; // placeholder of a font still loading: the real face is added when loaded
         try { (globalThis as any).fonts?.add?.(face); } catch { /* ignore */ }
       },
       delete() { return false; },
@@ -2493,6 +2702,18 @@ export function createBrowserHost(
         }
         default: return new DomNode(tag.toUpperCase());
       }
+    }
+    /** Plugins that build HTML dialogs (alert boxes) with Range#createContextualFragment: an empty element. */
+    createRange() {
+      return {
+        createContextualFragment: (html: string) => {
+          const n = new DomNode('DIV');
+          n.innerHTML = String(html ?? '');
+          return n;
+        },
+        selectNode() {}, selectNodeContents() {}, setStart() {}, setEnd() {}, collapse() {}, detach() {},
+        getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+      };
     }
     getElementById(id: string) {
       return [...head.getElementsByTagName('*'), ...body.getElementsByTagName('*')]
@@ -2550,7 +2771,7 @@ export function createBrowserHost(
       if (!s) return null;
       if (s.startsWith('#')) return this.getElementById(s.slice(1));
       const list = this.getElementsByTagName(s);
-      return list[0] ?? null;
+      return list[0] ?? htmlEl.querySelector(s);
     }
     querySelectorAll(sel?: string) {
       const s = String(sel || '').trim();

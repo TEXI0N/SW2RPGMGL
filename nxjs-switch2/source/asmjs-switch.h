@@ -525,7 +525,7 @@ private:
 	X(LTD) X(LED) X(GTD) X(GED) X(EQD) X(NED) X(LNOTD) \
 	X(JLT) X(JLE) X(JGT) X(JGE) X(JEQ) X(JNE) \
 	X(JLTD) X(JLED) X(JGTD) X(JGED) X(JEQD) X(JNED) X(JNLTD) X(JNLED) X(JNGTD) X(JNGED) \
-	X(I2D) X(D2I) X(FROUND) X(DADD) X(DSUB) X(DMUL) X(DDIV) X(DMOD) X(DNEG) X(DABS) X(DMIN) X(DMAX) X(DFLOOR) X(DCEIL) X(DSQRT) \
+	X(I2D) X(D2I) X(FROUND) X(DADD) X(DSUB) X(DMUL) X(DDIV) X(DMOD) X(DNEG) X(DABS) X(DMIN) X(DMAX) X(DFLOOR) X(DCEIL) X(DSQRT) X(DMATH1) X(DMATH2) \
 	X(FADD) X(FSUB) X(FMUL) X(FDIV) \
 	X(LDFX) X(LD32X) X(LD8) X(LD8U) X(LD16) X(LD16U) X(LD32) X(LD32U) X(LDF) X(LDD) X(ST8) X(ST16) X(ST32) X(STF) X(STFX) X(STD) \
 	X(SLD32) X(SLDF) X(SLDD) X(SST32) X(SSTF) X(SSTD) \
@@ -557,6 +557,31 @@ inline int32_t to_int32(double d) {
 
 // int32, any other integer (sums before `|0`, uint32), double
 enum Ty : uint8_t { TyNone, TyI32, TyInt, TyDbl };
+// Math functions the older Emscripten builds import (Math.sin...): index in DMATH1 / DMATH2's imm
+inline int math1_index(std::string_view n) {
+	static const char *const names[] = {"sin", "cos", "tan", "asin", "acos", "atan", "exp", "log"};
+	for (int i = 0; i < 8; i++) if (n == names[i]) return i;
+	return -1;
+}
+inline double math1(int i, double x) {
+	switch (i) {
+	case 0: return sin(x);
+	case 1: return cos(x);
+	case 2: return tan(x);
+	case 3: return asin(x);
+	case 4: return acos(x);
+	case 5: return atan(x);
+	case 6: return exp(x);
+	default: return log(x);
+	}
+}
+inline double math2(int i, double x, double y) {
+	if (i == 0) return atan2(x, y);
+	// Math.pow: JS gives NaN for (+-1) ** +-Infinity and 1 ** NaN, C gives 1
+	if (y != y || ((x == 1 || x == -1) && (y == INFINITY || y == -INFINITY))) return NAN;
+	return pow(x, y);
+}
+
 inline bool is_int(Ty t) { return t == TyI32 || t == TyInt; }
 
 struct Function {
@@ -582,7 +607,10 @@ class Module {
 public:
 	std::string error;
 
-	// The source of `function(env, memory, table){...return {csmUpdateModel: function(a){...}, ...}}`
+	// The source of `function(env, memory, table){...return {csmUpdateModel: function(a){...}, ...}}` (wasm2js) or
+	// `function(global, env, buffer){"almost asm"; ... var na=[f,g]; return {_csmUpdateModel: Ia, ...}}` (older
+	// Emscripten asm.js: typed array constructors through aliases, function tables as arrays). The caller puts the
+	// numbers of `env.X|0` imports into the text.
 	bool load(std::string source) {
 		src_ = std::move(source);
 		Parser p(src_, ast_);
@@ -641,6 +669,8 @@ private:
 	std::unordered_map<const Node *, int> fn_nodes_;
 	std::vector<Function *> fns_;
 	std::vector<int> table_;
+	std::unordered_map<std::string_view, int> tables_;       // `var na=[f,g]`: offset in table_
+	std::unordered_map<std::string_view, std::string_view> ctors_; // `var a=global.Int8Array`
 	std::vector<Reg> stack_;
 	Reg scratch_mem_{};
 	bool analyzed_ = false;
@@ -692,8 +722,22 @@ private:
 	void define(std::string_view name, const Node *v) {
 		if (!v) return;
 		if (v->t == N::Assign && v->op == Op::None && v->k[0]->t == N::Id) { define(v->k[0]->s, v->k[1]); return; }
+		if (v->t == N::Array) {
+			const int base = (int)table_.size();
+			tables_[name] = base;
+			table_.resize(base + v->k.size(), -1);
+			for (size_t i = 0; i < v->k.size(); i++)
+				if (v->k[i] && v->k[i]->t == N::Id) pending_table_.push_back({base + (int)i, v->k[i]->s});
+			return;
+		}
+		if (v->t == N::Member && v->k.size() == 1 && v->k[0]->t == N::Id && v->s.size() > 5 &&
+		    v->s.substr(v->s.size() - 5) == "Array") {
+			ctors_[name] = v->s;
+			return;
+		}
 		if (v->t == N::New && v->k.size() == 2) {
-			const std::string_view c = tail(v->k[0]);
+			std::string_view c = tail(v->k[0]);
+			if (auto ci = ctors_.find(c); ci != ctors_.end()) c = ci->second;
 			const Node *arg = v->k[1];
 			if (c == "ArrayBuffer") { scratch_.push_back(name); return; }
 			View w{};
@@ -1304,7 +1348,18 @@ private:
 			const int id = m_.fn_of(c, f_);
 			Val target{0, TyInt};
 			if (id < 0) {
-				if (c->t != N::Index || c->k[0]->t != N::Id || c->k[0]->s != m_.table_name_) { // an import
+				const auto named = c->t == N::Index && c->k[0]->t == N::Id ? m_.tables_.find(c->k[0]->s) : m_.tables_.end();
+				if (named != m_.tables_.end() && named->second > 0) { // `pa[x&3]`: x + offset of pa in the table
+					Node *sum = m_.ast_.make(N::Bin);
+					sum->op = Op::Add;
+					Node *off = m_.ast_.make(N::Num);
+					off->num = named->second;
+					sum->k = {c->k[1], off};
+					c->k[1] = sum;
+					c->k[0]->s = m_.table_name_;
+				}
+				if (c->t != N::Index || c->k[0]->t != N::Id ||
+				    (c->k[0]->s != m_.table_name_ && named == m_.tables_.end())) { // an import
 					for (int i = 1; i <= argc; i++) expr(n->k[i]);
 					emit(I_TRAP, 0, 0, 0);
 					return {zero(), TyInt};
@@ -1373,6 +1428,21 @@ private:
 				Val b = expr(n->k[2]);
 				const int x = as_dbl(a), y = as_dbl(b), d = temp();
 				emit(name == "min" ? I_DMIN : I_DMAX, d, x, y);
+				return {d, TyDbl};
+			}
+			if (argc == 2 && (name == "atan2" || name == "pow")) {
+				Val a = keep(expr(n->k[1]), n->k[2]);
+				Val b = expr(n->k[2]);
+				if (a.t == TyNone || b.t == TyNone) return bad();
+				const int x = as_dbl(a), y = as_dbl(b), d = temp();
+				emit(I_DMATH2, d, x, y, name == "atan2" ? 0 : 1);
+				return {d, TyDbl};
+			}
+			if (argc == 1 && math1_index(name) >= 0) {
+				Val a = expr(n->k[1]);
+				if (a.t == TyNone) return bad();
+				const int x = as_dbl(a), d = temp();
+				emit(I_DMATH1, d, x, 0, math1_index(name));
 				return {d, TyDbl};
 			}
 			if (argc == 1) {
@@ -1674,6 +1744,8 @@ private:
 		OP(DFLOOR, A.d = floor(B.d))
 		OP(DCEIL, A.d = ceil(B.d))
 		OP(DSQRT, A.d = sqrt(B.d))
+		OP(DMATH1, A.d = math1((int)p->imm, B.d))
+		OP(DMATH2, A.d = math2((int)p->imm, B.d, C.d))
 		OP(FADD, A.d = (double)(float)(B.d + C.d))
 		OP(FSUB, A.d = (double)(float)(B.d - C.d))
 		OP(FMUL, A.d = (double)(float)(B.d * C.d))

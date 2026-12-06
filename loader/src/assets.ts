@@ -25,9 +25,17 @@ export function normalizeAssetRelPath(raw: string): string | null {
   } catch {
     /* keep raw if malformed percent encoding */
   }
-  const segs = p.split('/').filter((s) => s.length > 0 && s !== '.');
+  // `data/../dataEx/x.json` (TRP_ParticleMZ) -> `dataEx/x.json`; paths that leave the game folder stay refused
+  const segs: string[] = [];
+  for (const s of p.split('/')) {
+    if (s.length === 0 || s === '.') continue;
+    if (s === '..') {
+      if (segs.length === 0) return null;
+      segs.pop();
+    } else if (s.includes(':')) return null;
+    else segs.push(s);
+  }
   if (segs.length === 0) return null;
-  if (segs.some((s) => s === '..' || s.includes(':'))) return null;
   return segs.join('/');
 }
 
@@ -71,8 +79,9 @@ export function createAssetReader(
         let orig = line.slice(0, tab).trim().replace(/\\/g, '/');
         let ascii = line.slice(tab + 1).trim().replace(/\\/g, '/');
         if (stripWwwPrefix) {
-          orig = orig.replace(/^www\/+/i, '');
-          ascii = ascii.replace(/^www\/+/i, '');
+          // `www/img/a.png`, or `bin/www/img/a.png` from a map at the top of a game kept in bin/www
+          orig = orig.replace(/^(?:[^/]+\/)*?www\/+/i, '');
+          ascii = ascii.replace(/^(?:[^/]+\/)*?www\/+/i, '');
         }
         registerJpMapping(orig, ascii);
       }
@@ -85,6 +94,9 @@ export function createAssetReader(
   if (/\/www$/i.test(cleanRoot)) {
     const parentDir = cleanRoot.replace(/\/www$/i, '');
     loadJpMapFile(`${parentDir}/_jp_map.txt`, true);
+    // games kept in a sub folder (A Simple Life: <game>/bin/www): the FTP patch puts the map at <game>
+    const slash = parentDir.lastIndexOf('/');
+    if (slash > 'sdmc:/'.length) loadJpMapFile(`${parentDir.slice(0, slash)}/_jp_map.txt`, true);
   }
 
   function resolveCaseInsensitive(rel: string): string | null {
@@ -120,9 +132,29 @@ export function createAssetReader(
     return current;
   }
 
+  // rel (lower case) -> full path, or null for "not there". Every lookup cost one or more statSync calls on the
+  // SD card (and a missing file a directory scan). "Not there" is only kept for folders a game never writes to;
+  // saves, config files and the like can appear later.
+  const resolved = new Map<string, string | null>();
+  const READ_ONLY_DIRS = /^(img|audio|movies|fonts|effects|icon|js)\//;
+  function remember(key: string, full: string | null): string | null {
+    if (full !== null || READ_ONLY_DIRS.test(key)) {
+      if (resolved.size > 50000) resolved.clear();
+      resolved.set(key, full);
+    }
+    return full;
+  }
+
   function resolvePath(relPath: string): string | null {
     const rel = normalizeAssetRelPath(relPath);
     if (!rel) return null;
+    const key = rel.toLowerCase();
+    const known = resolved.get(key);
+    if (known !== undefined) return known;
+    return remember(key, resolveUncached(rel));
+  }
+
+  function resolveUncached(rel: string): string | null {
     const mappedAscii = jpFileMap.get(rel.toLowerCase());
     if (mappedAscii) {
       const mappedFull = `${cleanRoot}/${mappedAscii}`;
@@ -177,6 +209,16 @@ export function createAssetReader(
     async read(relPath: string): Promise<ArrayBuffer | null> {
       const rel = normalizeAssetRelPath(relPath);
       if (!rel) return null;
+      const key = rel.toLowerCase();
+      const known = resolved.get(key);
+      if (known === null) return null; // known to be missing: no read that fails a frame later
+      if (known) {
+        try {
+          const bytes = await fs.readFile(known);
+          if (bytes !== null) return bytes;
+        } catch { /* gone: look again below */ }
+        resolved.delete(key);
+      }
       const mappedAscii = jpFileMap.get(rel.toLowerCase());
       if (mappedAscii) {
         try {
@@ -189,14 +231,22 @@ export function createAssetReader(
       const direct = `${cleanRoot}/${rel}`;
       try {
         const bytes = await fs.readFile(direct);
-        if (bytes !== null) return bytes;
+        if (bytes !== null) {
+          remember(key, direct);
+          return bytes;
+        }
       } catch {
         /* fallback */
       }
-      const resolved = resolveCaseInsensitive(rel);
-      if (!resolved || resolved === direct) return null;
+      const other = resolveCaseInsensitive(rel);
+      if (!other || other === direct) {
+        remember(key, null);
+        return null;
+      }
       try {
-        return await fs.readFile(resolved);
+        const bytes = await fs.readFile(other);
+        remember(key, bytes !== null ? other : null);
+        return bytes;
       } catch {
         return null;
       }

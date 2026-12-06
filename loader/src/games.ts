@@ -42,6 +42,10 @@ export interface GameConfig {
   log?: 'basic' | 'advanced';
   /** Window text drawn at 2x so it stays sharp when the game is scaled up (default true; see hires-text.ts). */
   sharpText?: boolean;
+  /** 'mouse' / 'mouse-left': a stick moves a mouse pointer (stick-mouse.ts); the default is the gamepad. */
+  input?: 'gamepad' | 'mouse' | 'mouse-left';
+  /** 'hidden': the stick mouse draws no pointer (games with their own). */
+  pointer?: 'shown' | 'hidden';
 }
 
 export interface GameEntry {
@@ -269,6 +273,8 @@ function parseGameConfig(
     if (keys) cfg.keys = keys;
     if (parsed.log === 'advanced' || parsed.log === 'basic') cfg.log = parsed.log;
     if (typeof parsed.sharpText === 'boolean') cfg.sharpText = parsed.sharpText;
+    if (parsed.input === 'gamepad' || parsed.input === 'mouse' || parsed.input === 'mouse-left') cfg.input = parsed.input;
+    if (parsed.pointer === 'shown' || parsed.pointer === 'hidden') cfg.pointer = parsed.pointer;
     return cfg;
   } catch (err) {
     log(`[games] failed to parse ${gameDir}/${cfgName}: ${String(err)}`);

@@ -5,7 +5,7 @@
 # --- Structured MKXP-Z diagnostic summary written to sdmc:/switch/SW2RPGMGL/log/mkxpz.log at boot
 begin
 	module SW2Diag
-		VERSION = "0.3.7"
+		VERSION = "0.3.8"
 		RGSS_NAMES = {
 			1 => "RPG Maker XP (RGSS1)",
 			2 => "RPG Maker VX (RGSS2)",

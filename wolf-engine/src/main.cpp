@@ -55,7 +55,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.7"
+#define SW2RPGMGL_VERSION "0.3.8"
 #endif
 
 namespace {
@@ -380,8 +380,14 @@ int g_minusTapFrames = 0;  // gamepad mode: a short tap presses gamepad button 8
 
 // Keyboard: buttons press the usual PC WOLF keys. Gamepad: the game sees a real gamepad instead (never
 // both at once, or every press would count twice). Saved per game.
-enum class InputMode { Keyboard = 0, Gamepad = 1 };
+// Mouse modes: a stick moves a mouse pointer (games made for mouse and keyboard); the game sees no gamepad
+// (some show "controller not supported" when one is there).
+//   Right stick: R left click, ZL right click, ZR fast/precise, R3 shows/hides the pointer
+//   Left stick:  L left click, ZR right click, ZL fast/precise, L3 shows/hides the pointer
+enum class InputMode { Keyboard = 0, Gamepad = 1, Mouse = 2, MouseLeft = 3 };
+bool isMouseMode(int m) { return m == 2 || m == 3; }
 InputMode g_inputMode = InputMode::Keyboard;
+bool g_cursorHidden = false;  // mouse modes: the game draws its own pointer ("pointer": "hidden")
 // Once the game has seen the gamepad it stays connected (neutral in keyboard mode): the runtime keeps the
 // last state of a gamepad that disappears, which would leave buttons stuck.
 bool g_gamepadExposed = false;
@@ -973,6 +979,8 @@ bool gameFboHasContent() {
   return false;
 }
 
+void drawMouseCursor(const ViewRect& vr);
+
 void presentGameAndOverlay() {
   if (g_eglDpy == EGL_NO_DISPLAY) return;
 
@@ -1034,6 +1042,7 @@ void presentGameAndOverlay() {
   }
 
   if (g_hudMode != 0 && !g_quickMenuOpen) drawPerfHud(vr, t);
+  if (isMouseMode(static_cast<int>(g_inputMode)) && !g_quickMenuOpen) drawMouseCursor(vr);
 
   if (!g_quickMenuOpen && g_minusHoldProgress > 0.0f) {
     int hw = 300, hh = 46;
@@ -1109,7 +1118,9 @@ void presentGameAndOverlay() {
         : (g_scaleMode == ScaleMode::IntegerPixel ? "Display Mode: Integer Pixel" : "Display Mode: Stretch 16:9");
     const char* filtLabel = g_filterMode == FilterMode::Sharp ? "Scaling Filter: Sharp"
         : (g_filterMode == FilterMode::Smooth ? "Scaling Filter: Smooth (Bilinear)" : "Scaling Filter: Crisp (Nearest)");
-    const char* inputLabel = g_inputMode == InputMode::Gamepad ? "Input: Gamepad" : "Input: Keyboard";
+    const char* inputLabel = g_inputMode == InputMode::Gamepad ? "Input: Gamepad"
+        : g_inputMode == InputMode::Mouse ? "Input: Mouse (Right Stick)"
+        : g_inputMode == InputMode::MouseLeft ? "Input: Mouse (Left Stick)" : "Input: Keyboard";
     const std::string hudLabelText = std::string("Performance HUD: ") + hudModeLabel();
     const char* hudLabel = hudLabelText.c_str();
 
@@ -1224,7 +1235,9 @@ void emitKeyEvent(bool down, int keyCode, const char* key, const char* code, boo
   }
 }
 
-void emitPointerEvent(int type, int gx, int gy, bool buttonsDown) {
+// button: 0 left, 2 right (the one that changed); mouseOnly: no touch events (the mouse pointer of Mouse mode)
+void emitPointerEvent(int type, int gx, int gy, bool buttonsDown, int button = 0, bool mouseOnly = false,
+                      int buttonsMask = -1) {
   if (!g_wasmReady) return;
   std::vector<RegisteredCb>* mList = nullptr;
   u32 mType = 0;
@@ -1241,8 +1254,8 @@ void emitPointerEvent(int type, int gx, int gy, bool buttonsDown) {
       writeWasmI32(g_mouseEventBuf + 12, gy);
       writeWasmI32(g_mouseEventBuf + 16, gx);
       writeWasmI32(g_mouseEventBuf + 20, gy);
-      writeWasmU16(g_mouseEventBuf + 28, 0);
-      writeWasmU16(g_mouseEventBuf + 30, buttonsDown ? 1 : 0);
+      writeWasmU16(g_mouseEventBuf + 28, static_cast<uint16_t>(button));
+      writeWasmU16(g_mouseEventBuf + 30, static_cast<uint16_t>(buttonsMask >= 0 ? buttonsMask : (buttonsDown ? 1 : 0)));
       writeWasmI32(g_mouseEventBuf + 40, gx);
       writeWasmI32(g_mouseEventBuf + 44, gy);
       for (const auto& cb : *mList) {
@@ -1251,6 +1264,7 @@ void emitPointerEvent(int type, int gx, int gy, bool buttonsDown) {
     }
   }
 
+  if (mouseOnly) return;
   std::vector<RegisteredCb>* tList = nullptr;
   u32 tType = 0;
   if (type == 0) { tList = &g_touchStartCbs; tType = 22; }
@@ -1307,6 +1321,102 @@ KeyBindState g_keyBinds[] = {
 
 bool g_prevTouchDown = false;
 int g_lastGameTouchX = 0, g_lastGameTouchY = 0;
+
+// ---- Mouse modes: stick pointer (game coordinates), buttons per stick (see InputMode) ----
+float g_cursorX = -1.0f, g_cursorY = -1.0f;
+bool g_cursorLeft = false, g_cursorRight = false;
+bool g_cursorPrecise = false;  // the speed button: slow pointer for small targets
+u64 g_cursorPrevHeld = 0;
+
+int cursorButtonsMask() { return (g_cursorLeft ? 1 : 0) | (g_cursorRight ? 2 : 0); }
+
+void releaseMouseButtons() {
+  const int x = static_cast<int>(g_cursorX), y = static_cast<int>(g_cursorY);
+  if (g_cursorLeft) { g_cursorLeft = false; emitPointerEvent(2, x, y, false, 0, true, cursorButtonsMask()); }
+  if (g_cursorRight) { g_cursorRight = false; emitPointerEvent(2, x, y, false, 2, true, cursorButtonsMask()); }
+}
+
+void saveInputMode();
+
+// leftStick: the left stick mode (L / ZR / ZL / L3) instead of the right one (R / ZL / ZR / R3)
+void updateMouseCursor(const HidAnalogStickState& r, u64 held, bool leftStick) {
+  if (g_gameW <= 0 || g_gameH <= 0) return;
+  const u64 clickBtn = leftStick ? HidNpadButton_L : HidNpadButton_R;
+  const u64 rightBtn = leftStick ? HidNpadButton_ZR : HidNpadButton_ZL;
+  const u64 speedBtn = leftStick ? HidNpadButton_ZL : HidNpadButton_ZR;
+  const u64 hideBtn = leftStick ? HidNpadButton_StickL : HidNpadButton_StickR;
+  const u64 pressed = held & ~g_cursorPrevHeld;
+  g_cursorPrevHeld = held;
+  if (pressed & speedBtn) {
+    g_cursorPrecise = !g_cursorPrecise;
+    logMsg("[input] pointer speed: %s", g_cursorPrecise ? "precise" : "normal");
+  }
+  if (pressed & hideBtn) {
+    g_cursorHidden = !g_cursorHidden;
+    g_gameFrameDirty = true;
+    saveInputMode();
+    logMsg("[input] pointer %s", g_cursorHidden ? "hidden" : "shown");
+  }
+  if (g_cursorX < 0.0f) { g_cursorX = g_gameW * 0.5f; g_cursorY = g_gameH * 0.5f; }
+  const float fx = r.x / 32767.0f, fy = -r.y / 32767.0f;
+  const float mag = std::sqrt(fx * fx + fy * fy);
+  const float dz = 0.15f;
+  bool moved = false;
+  if (mag > dz) {
+    // slow near the centre for aiming, fast at full tilt (about 0.7 s across the screen)
+    const float t = std::min(1.0f, (mag - dz) / (1.0f - dz));
+    const float speed = (0.12f + 0.88f * t * t) * std::max(g_gameW, g_gameH) / 42.0f * (g_cursorPrecise ? 0.3f : 1.0f);
+    const float nx = std::clamp(g_cursorX + fx / mag * speed, 0.0f, static_cast<float>(g_gameW - 1));
+    const float ny = std::clamp(g_cursorY + fy / mag * speed, 0.0f, static_cast<float>(g_gameH - 1));
+    moved = static_cast<int>(nx) != static_cast<int>(g_cursorX) || static_cast<int>(ny) != static_cast<int>(g_cursorY);
+    g_cursorX = nx;
+    g_cursorY = ny;
+  }
+  const int x = static_cast<int>(g_cursorX), y = static_cast<int>(g_cursorY);
+  if (moved) {
+    emitPointerEvent(1, x, y, g_cursorLeft || g_cursorRight, 0, true, cursorButtonsMask());
+    g_gameFrameDirty = true;
+  }
+  const bool left = (held & clickBtn) != 0, right = (held & rightBtn) != 0;
+  if (left != g_cursorLeft) {
+    g_cursorLeft = left;
+    emitPointerEvent(left ? 0 : 2, x, y, left, 0, true, cursorButtonsMask());
+  }
+  if (right != g_cursorRight) {
+    g_cursorRight = right;
+    emitPointerEvent(right ? 0 : 2, x, y, right, 2, true, cursorButtonsMask());
+  }
+}
+
+// An arrow pointer at the cursor, drawn over the game picture (screen pixels, 1280x720 space).
+void drawMouseCursor(const ViewRect& vr) {
+  constexpr int CW = 14, CH = 21;
+  static std::vector<uint32_t> px;
+  if (px.empty()) {
+    px.assign(CW * CH, 0);
+    // inside: the arrow (tip at 0,0); edge: a dark outline around it
+    auto inside = [](int x, int y) {
+      if (y < 0 || x < 0) return false;
+      if (y <= 15 && x <= y * 10 / 15 && !(y >= 12 && x > 15 - y + 6)) return true; // head
+      return y >= 11 && y <= 19 && x >= 4 + (y - 11) / 2 && x <= 6 + (y - 11) / 2;   // tail
+    };
+    for (int y = 0; y < CH; y++) {
+      for (int x = 0; x < CW; x++) {
+        if (inside(x, y)) { px[y * CW + x] = 0xFFFFFFFFu; continue; }
+        bool edge = false;
+        for (int dy = -1; dy <= 1 && !edge; dy++)
+          for (int dx = -1; dx <= 1 && !edge; dx++) edge = inside(x + dx, y + dy);
+        if (edge) px[y * CW + x] = 0xFF000000u;
+      }
+    }
+  }
+  if (g_cursorHidden || g_cursorX < 0.0f || g_gameW <= 0 || g_gameH <= 0) return;
+  const float sx = (vr.x + g_cursorX * vr.w / g_gameW) * SCREEN_W / static_cast<float>(g_screenW);
+  const float sy = (vr.y + g_cursorY * vr.h / g_gameH) * SCREEN_H / static_cast<float>(g_screenH);
+  const float x0 = -1.0f + 2.0f * (sx / SCREEN_W), x1 = -1.0f + 2.0f * ((sx + CW) / SCREEN_W);
+  const float y1 = 1.0f - 2.0f * (sy / SCREEN_H), y0 = 1.0f - 2.0f * ((sy + CH) / SCREEN_H);
+  drawOverlayBuffer(CW, CH, x0, y0, x1, y1, px.data());
+}
 int g_pendingF12ReleaseFrames = 0;
 
 void updateCustomKeys(u64 held, bool minusPulse);
@@ -1321,8 +1431,9 @@ void releaseAllHeldKeys() {
   }
 }
 
-std::string inputConfigPath() {
-  // The folder name alone is not unique once non-ASCII characters are dropped, so add a path hash.
+// Earlier versions kept the input mode in <launcher>/config/wolf/<project>-<hash>.ini; it now lives in the game's
+// sw2rpgmgl.json ("input": "gamepad", like the launcher's game settings), the old file is moved over once.
+std::string legacyInputConfigPath() {
   uint32_t h = 2166136261u;
   for (unsigned char c : g_gameDir) h = (h ^ c) * 16777619u;
   char buf[16];
@@ -1330,33 +1441,85 @@ std::string inputConfigPath() {
   return g_launcherDir + "/config/wolf/" + g_projectId + buf;
 }
 
+bool readGameSettings(const std::string& gameDir, sw2json::JVal& root, std::string& source);
+bool writeGameSettings(sw2json::JVal& root, const std::string& source, const char* tag);
+void saveInputMode();
+
+const char* inputModeName(InputMode m) {
+  return m == InputMode::Gamepad ? "gamepad" : m == InputMode::Mouse ? "mouse"
+      : m == InputMode::MouseLeft ? "mouse-left" : "keyboard";
+}
+
 void loadInputMode() {
-  FILE* f = fopen(inputConfigPath().c_str(), "rb");
-  if (f) {
-    char buf[64] {};
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    buf[n] = 0;
-    fclose(f);
-    if (strstr(buf, "input=gamepad")) g_inputMode = InputMode::Gamepad;
+  sw2json::JVal root;
+  std::string source;
+  const sw2json::JVal* v = readGameSettings(g_gameDir, root, source) ? sw2json::jsonGet(root, "input") : nullptr;
+  if (v && v->type == sw2json::JVal::Str) {
+    if (v->s == "gamepad") g_inputMode = InputMode::Gamepad;
+    else if (v->s == "mouse") g_inputMode = InputMode::Mouse;
+    else if (v->s == "mouse-left") g_inputMode = InputMode::MouseLeft;
+  } else {
+    const std::string legacy = legacyInputConfigPath();
+    FILE* f = fopen(legacy.c_str(), "rb");
+    if (f) {
+      char buf[64] {};
+      size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+      buf[n] = 0;
+      fclose(f);
+      if (strstr(buf, "input=gamepad")) g_inputMode = InputMode::Gamepad;
+      if (g_inputMode == InputMode::Gamepad) saveInputMode();
+      remove(legacy.c_str());
+      rmdir((g_launcherDir + "/config/wolf").c_str()); // only when empty
+      rmdir((g_launcherDir + "/config").c_str());
+    }
   }
+  const sw2json::JVal* pv = sw2json::jsonGet(root, "pointer");
+  g_cursorHidden = pv && pv->type == sw2json::JVal::Str && pv->s == "hidden";
   g_gamepadExposed = g_inputMode == InputMode::Gamepad;
-  logMsg("[input] mode: %s", g_inputMode == InputMode::Gamepad ? "gamepad" : "keyboard");
+  logMsg("[input] mode: %s%s", inputModeName(g_inputMode),
+         isMouseMode(static_cast<int>(g_inputMode)) && g_cursorHidden ? " (pointer hidden)" : "");
+}
+
+// "input": "gamepad" / "mouse" in the game's sw2rpgmgl.json; keyboard is the default and is not written.
+void saveInputMode() {
+  sw2json::JVal root;
+  std::string source;
+  if (!readGameSettings(g_gameDir, root, source)) {
+    logMsg("[input] %s is not valid JSON; not saved", source.c_str());
+    return;
+  }
+  if (g_inputMode != InputMode::Keyboard) {
+    sw2json::JVal v;
+    v.type = sw2json::JVal::Str;
+    v.s = inputModeName(g_inputMode);
+    sw2json::jsonSet(root, "input", std::move(v));
+  } else {
+    sw2json::jsonRemove(root, "input");
+  }
+  if (g_cursorHidden) {
+    sw2json::JVal v;
+    v.type = sw2json::JVal::Str;
+    v.s = "hidden";
+    sw2json::jsonSet(root, "pointer", std::move(v));
+  } else {
+    sw2json::jsonRemove(root, "pointer");
+  }
+  writeGameSettings(root, source, "[input]");
 }
 
 void toggleInputMode() {
   releaseAllHeldKeys();
   g_gamepad = {};
   g_minusTapFrames = 0;
-  g_inputMode = g_inputMode == InputMode::Gamepad ? InputMode::Keyboard : InputMode::Gamepad;
+  releaseMouseButtons();
+  // Keyboard -> Gamepad -> Mouse (right stick) -> Mouse (left stick) -> Keyboard
+  g_inputMode = g_inputMode == InputMode::Keyboard ? InputMode::Gamepad
+      : g_inputMode == InputMode::Gamepad ? InputMode::Mouse
+      : g_inputMode == InputMode::Mouse ? InputMode::MouseLeft : InputMode::Keyboard;
   if (g_inputMode == InputMode::Gamepad) g_gamepadExposed = true;
-  const char* name = g_inputMode == InputMode::Gamepad ? "gamepad" : "keyboard";
-  mkdirsHost(g_launcherDir + "/config/wolf");
-  FILE* f = fopen(inputConfigPath().c_str(), "wb");
-  if (f) {
-    fprintf(f, "input=%s\n", name);
-    fclose(f);
-  }
-  logMsg("[input] switched to %s%s", name, f ? "" : " (could not save the setting)");
+  const char* name = inputModeName(g_inputMode);
+  saveInputMode();
+  logMsg("[input] switched to %s", name);
 }
 
 void executeQuickMenuAction(int idx) {
@@ -1569,6 +1732,12 @@ void saveButtonMap() {
   else sw2json::jsonSet(root, "buttons", std::move(buttons));
   if (keys.obj.empty()) sw2json::jsonRemove(root, "keys");
   else sw2json::jsonSet(root, "keys", std::move(keys));
+  if (!writeGameSettings(root, source, "[buttons]")) return;
+  logMsg("[buttons] saved: %s", describeControls().empty() ? "default" : describeControls().c_str());
+}
+
+// Writes the game's sw2rpgmgl.json (removed when empty; an old mv-loader.json it was read from goes away).
+bool writeGameSettings(sw2json::JVal& root, const std::string& source, const char* tag) {
   const std::string path = g_gameDir + "/sw2rpgmgl.json";
   const std::string oldPath = g_gameDir + "/mv-loader.json";
   if (root.obj.empty()) {
@@ -1579,15 +1748,15 @@ void saveButtonMap() {
     out += '\n';
     const std::string tmp = path + ".tmp";
     FILE* fp = fopen(tmp.c_str(), "wb");
-    if (!fp) { logMsg("[buttons] could not write %s", path.c_str()); return; }
+    if (!fp) { logMsg("%s could not write %s", tag, path.c_str()); return false; }
     bool ok = fwrite(out.data(), 1, out.size(), fp) == out.size();
     ok = fclose(fp) == 0 && ok;
-    if (!ok) { remove(tmp.c_str()); logMsg("[buttons] could not write %s", path.c_str()); return; }
+    if (!ok) { remove(tmp.c_str()); logMsg("%s could not write %s", tag, path.c_str()); return false; }
     remove(path.c_str());
     rename(tmp.c_str(), path.c_str());
   }
   if (source == oldPath) remove(oldPath.c_str());
-  logMsg("[buttons] saved: %s", describeControls().empty() ? "default" : describeControls().c_str());
+  return true;
 }
 
 // Controls page: two views (L / R or the first row): 0 = Buttons, 1 = Keyboard.
@@ -1862,6 +2031,15 @@ void pollSwitchInput() {
     wolfpad::stickToAxes(stickR.x, stickR.y, g_gamepad.axes[2], g_gamepad.axes[3]);
     kHeld = 0;  // no emulated keys in gamepad mode
     stickL = {0, 0};
+  }
+
+  if (isMouseMode(static_cast<int>(g_inputMode))) {
+    const bool leftStick = g_inputMode == InputMode::MouseLeft;
+    updateMouseCursor(leftStick ? stickL : stickR, kHeld, leftStick);
+    // the pointer's buttons are not keyboard keys
+    kHeld &= ~static_cast<u64>(HidNpadButton_ZR | HidNpadButton_ZL | HidNpadButton_StickL | HidNpadButton_StickR |
+                               (leftStick ? HidNpadButton_L : HidNpadButton_R));
+    if (leftStick) stickL = {0, 0};  // the left stick moves the pointer, not the arrow keys
   }
 
   bool nowHeld[13] = {

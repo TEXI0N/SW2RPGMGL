@@ -5,9 +5,10 @@ import { FILTER_LABELS, type BrowserHost, type DisplayMode, type FilterMode } fr
 import type { GameEntry } from './games';
 import type { InputBridge } from './input';
 import { getSwitch, log } from './log';
+import { drawPointerArrow, nextStickMouseMode, releaseStickMouse, renderPointerPixi, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse } from './stick-mouse';
 import { uiScale } from './output-size';
 import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode, type PerfHudSnapshot } from './perf-hud';
-import { edgeKeys, createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys } from './quick-menu-ui';
+import { edgeKeys, createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys, renderOver } from './quick-menu-ui';
 
 export interface OverlayController {
   isOpen(): boolean;
@@ -186,6 +187,15 @@ export function createOverlay(
         },
       },
       {
+        label: `Input: ${STICK_MOUSE_LABELS[stickMouse.mode]}`,
+        run: () => {
+          releaseStickMouse(stickMouse, (globalThis as any).TouchInput);
+          stickMouse.mode = nextStickMouseMode(stickMouse.mode);
+          saveStickMouseSettings(game.gameDir, stickMouse, log);
+          log(`[overlay] input -> ${STICK_MOUSE_LABELS[stickMouse.mode]}`);
+        },
+      },
+      {
         label: 'Controls…',
         run: () => {
           page = 'controls';
@@ -319,6 +329,12 @@ export function createOverlay(
 
       const holdProgress = open ? 0 : input.getMinusHoldProgress();
       if (ctx) {
+        if (!open && stickMouse.mode !== 'off' && !stickMouse.hidden && stickMouse.x >= 0) {
+          const vp = host.getViewport();
+          const ui = uiScale(ctx.canvas);
+          drawPointerArrow(ctx, vp.x + (stickMouse.x * vp.w) / Math.max(1, vp.gw),
+            vp.y + (stickMouse.y * vp.h) / Math.max(1, vp.gh), ui);
+        }
         if (holdProgress > 0) {
           drawMinusHoldHint(ctx, ctx.canvas?.width || 1280, ctx.canvas?.height || 720, holdProgress, uiScale(ctx.canvas));
         }
@@ -342,6 +358,15 @@ export function createOverlay(
       }
 
       // WebGL2 mode (Live2D / PixiJS v5 MV games): cache overlay texture & only re-upload when menu/HUD state changes
+      if (!open && stickMouse.mode !== 'off' && !stickMouse.hidden) {
+        const Gp = (globalThis as any).Graphics;
+        const vp = host.getViewport();
+        const sw = Number((globalThis as any).screen?.width) || 1280;
+        if (Gp?._renderer) {
+          renderPointerPixi((globalThis as any).PIXI, Gp._renderer, stickMouse,
+            ((sw / 1280) * vp.gw) / Math.max(1, vp.w), renderOver);
+        }
+      }
       if (!open && holdProgress > 0) {
         // WebGL2 mode: draw the hold hint through the cached overlay texture (re-upload in 10 % steps)
         const Gr = (globalThis as any).Graphics;
@@ -371,7 +396,7 @@ export function createOverlay(
         return;
       }
 
-      const key = `menu|${page}|${selected}|${controls.key()}|${host.getDisplayMode()}|${host.getFilterMode()}|${hudMode}`;
+      const key = `menu|${page}|${selected}|${controls.key()}|${host.getDisplayMode()}|${host.getFilterMode()}|${hudMode}|${stickMouse.mode}`;
       renderScreenOverlay(renderer, gw, gh, key, (c, ui) => drawMenu(c, ui));
     },
   };

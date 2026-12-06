@@ -64,7 +64,8 @@ python3 "$SCRIPT_DIR/patch-wasm2c-atomics.py" "$GEN_DIR/woditor_wasm-impl.h"
 
 # 4. Compile & link Switch 2 ELF + NRO in parallel
 echo "=== Building wolf-engine-switch2.nro (Cortex-A78C + libounce + OunceVK + OpenAL) ==="
-make -C "$WOLF_DIR" WASM2C_DIR="$GEN_DIR" BUILD="$BUILD_DIR" -j"$(nproc)"
+# 2 jobs: each -O2 shard needs 1-2 GB, all 8 at once filled the laptop's memory (WOLF_JOBS=n to change)
+make -C "$WOLF_DIR" WASM2C_DIR="$GEN_DIR" BUILD="$BUILD_DIR" -j"${WOLF_JOBS:-2}"
 
 ELF_OUT="$BUILD_DIR/wolf-engine-switch2.elf"
 NRO_OUT="$BUILD_DIR/wolf-engine-switch2.nro"

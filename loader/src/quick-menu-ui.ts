@@ -47,6 +47,17 @@ export function gameCanvasUiScale(vp: ViewportRect | null | undefined, gw: numbe
  * A screen-sized canvas shown over the whole screen through PIXI (WebGL games), so the Quick Menu is drawn at
  * screen resolution instead of the game's. `render` falls back to the game's area when the host lacks support.
  */
+/**
+ * Draws `obj` over what is on screen. PIXI v5 takes `render(obj, renderTexture, clear)`; v6 takes
+ * `render(obj, { clear })` and ignores the old form unless it gets a RenderTexture, so `render(obj, undefined,
+ * false)` cleared the screen first (black screen behind the Quick Menu / HUD in PIXI v6 games).
+ */
+export function renderOver(renderer: any, obj: any): void {
+  const major = parseInt(String((globalThis as any).PIXI?.VERSION ?? '5'), 10);
+  if (major >= 6) renderer.render(obj, { clear: false });
+  else renderer.render(obj, undefined, false);
+}
+
 export function createScreenOverlay(PIXI: any) {
   let canvas: any = null;
   let ctx: any = null;
@@ -83,7 +94,7 @@ export function createScreenOverlay(PIXI: any) {
       if (!sprite || !container || !canvas) return;
       sprite.width = (canvas.width * gw) / sw;
       sprite.height = (canvas.height * gh) / sh;
-      const draw = () => renderer.render(container, undefined, false);
+      const draw = () => renderOver(renderer, container);
       if (typeof gl?.__drWithFullScreenViewport === 'function') gl.__drWithFullScreenViewport(draw);
       else draw();
     },

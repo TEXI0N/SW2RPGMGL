@@ -66,7 +66,7 @@ The first start of a big game can take a little while; a loading screen shows th
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
-| **ZR** | Game settings: name, controls and display options |
+| **ZR** | Game settings: name, controls, input, display options and log |
 | **X** | Rescan the SD card (after adding games) |
 | **+ (Plus)** | Back to hbmenu |
 
@@ -82,10 +82,25 @@ In most games **A** confirms, **B** cancels, **X** opens the menu, **Y** dashes 
 
 - **Display** options: screen mode, scaling filter
 - **Controls:** change what each button does in this game (**Controller** view), or which keyboard key it presses (**Keyboard** view; switch views with **L / R**). **X** sets a button back to default. The short tap of − can be changed too
+- **Input:** gamepad (keyboard in WOLF games) or a stick as a mouse pointer
 - **Performance HUD:** Off, Basic (FPS) or Pro (more details)
 - **Soft Reset**, **Return to Game Select** and **Exit**
 
-WOLF games can also switch between keyboard and gamepad input there. Try it if a WOLF game doesn't react to the buttons as expected.
+WOLF games can switch between keyboard and gamepad input there. Try it if a WOLF game doesn't react to the buttons as expected.
+
+### Games made for the mouse
+
+Set **Input** to **Mouse (Right Stick)** or **Mouse (Left Stick)** (Quick Menu, or **ZR** on the game list). A stick then moves a mouse pointer:
+
+| | Mouse (Right Stick) | Mouse (Left Stick) |
+|---|---|---|
+| Move the pointer | Right stick | Left stick (the D-Pad still walks) |
+| Left click | **R** | **L** |
+| Right click | **ZL** | **ZR** |
+| Normal / precise speed | **ZR** | **ZL** |
+| Show / hide the pointer | **R3** (press the stick) | **L3** (press the stick) |
+
+Touch still works too. If the game draws its own pointer, hide the extra one with R3 / L3, or set **Mouse Pointer** to **Hidden** in the game's settings.
 
 ---
 
@@ -105,6 +120,7 @@ Saves are kept inside each game's folder, in the same format as on PC, so you ca
 
 - **A game doesn't show up:** make sure you copied the game's whole folder (not just the `.exe`) straight into `games/`, not inside an extra folder. Press **X** on the game list to rescan.
 - **The buttons do the wrong thing:** change them with **Controls** in the Quick Menu, or **ZR** on the game list.
+- **A game only works with a mouse:** set **Input** to one of the mouse modes (see above).
 - **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR** on the game list).
 - **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor and `launcher.log` is the game list. Include the matching log when you report a problem.
 

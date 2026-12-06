@@ -2,18 +2,22 @@
  * Universal RPG Maker MZ compatibility & hardware WebGL2 (OunceVK / GLES3) layer
  * for Nintendo Switch 2 (kaiHEN / nx.js).
  */
+import { hasNativeZlib, nativeInflate } from './native-zlib';
+import { installNativeApng } from './apng-native';
 import { textStatsSinceLast } from './text-stats';
 import type { AssetReader } from './assets';
-import { FILTER_LABELS, MZ_FILTER_MODES, syncCanvas2DPluginPrototypes, type BrowserHost, type DisplayMode, type ScriptFilter } from './browser-host';
+import { FILTER_LABELS, MZ_FILTER_MODES, replaceHtmlDialogs, syncCanvas2DPluginPrototypes, type BrowserHost, type DisplayMode, type ScriptFilter } from './browser-host';
 import type { GameEntry } from './games';
 import type { InputBridge } from './input';
 import { errorText, getSwitch, log } from './log';
+import { installMzNativeSaveZip, recoverMzSaveBackups } from './mz-saves';
 import { wrapAsmFactory } from './asm-native';
 import { installFastBattle } from './mz-battle';
 import { addAnimated, installMzIncrementalTilemap } from './mz-tilemap';
-import { foldObfuscatedStringTable, isSceneHiddenForGc } from './mv-compat';
+import { foldObfuscatedStringTable, isSceneHiddenForGc, stripTopLevelUseStrict } from './mv-compat';
 import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode } from './perf-hud';
-import { edgeKeys, createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys } from './quick-menu-ui';
+import { edgeKeys, createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys, renderOver } from './quick-menu-ui';
+import { nextStickMouseMode, releaseStickMouse, renderPointerPixi, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse } from './stick-mouse';
 
 export const DEFAULT_MZ_SCRIPTS: string[] = [
   'js/libs/pixi.js',
@@ -72,15 +76,41 @@ const UNICODE_PROP_FALLBACKS: Record<string, string> = {
   C: '\\u0000-\\u001F\\u007F-\\u009F',
 };
 
+/** True when `pos` sits inside a regex character class `[...]` that opens earlier on the same line. */
+function insideCharClass(source: string, pos: number): boolean {
+  let open = false;
+  const lineStart = Math.max(source.lastIndexOf('\n', pos - 1) + 1, pos - 400);
+  for (let i = lineStart; i < pos; i++) {
+    const c = source.charCodeAt(i);
+    if (c === 92) { i++; continue; } // backslash: skip the escaped character
+    if (c === 91) open = true; // [
+    else if (c === 93) open = false; // ]
+  }
+  return open;
+}
+
 /**
- * Rewrite ES2018 `\p{...}` Unicode property escapes into BMP character ranges so
+ * Rewrite ES2018 `\p{...}` / `\P{...}` Unicode property escapes into BMP character ranges so
  * V8 built without full ICU (`v8_enable_i18n_support=false`) parses MZ plugins like `Fs.js`.
+ * Inside a character class (`[\p{L}\d]`) the ranges are inserted as they are; on their own they get
+ * brackets (`\p{M}` -> `[\u0300-\u036F]`, `\P{M}` -> `[^\u0300-\u036F]`). In a string
+ * (`new RegExp("\\p{L}+", "u")`) the backslashes are doubled.
  */
 export function rewriteUnsupportedUnicodeProps(source: string): string {
   if (!source.includes('\\p{') && !source.includes('\\P{')) return source;
-  return source.replace(/\\p\{([^}]+)\}/g, (_match, rawProp: string) => {
-    const key = String(rawProp).trim().replace(/^General_Category=/i, '');
-    return UNICODE_PROP_FALLBACKS[key] ?? 'A-Za-z0-9_';
+  return source.replace(/(\\?)\\([pP])\{([^}]+)\}/g, (_match, strEsc: string, kind: string, rawProp: string, offset: number) => {
+    const key = String(rawProp).trim().replace(/^(General_Category|gc)=/i, '');
+    const ranges = UNICODE_PROP_FALLBACKS[key] ?? 'A-Za-z0-9_';
+    const inClass = insideCharClass(source, offset);
+    let out: string;
+    if (inClass) {
+      // a negated property inside a class has no simple range form; keep the class valid
+      out = kind === 'P' ? '\\u0000-\\uFFFF' : ranges;
+    } else {
+      out = kind === 'P' ? `[^${ranges}]` : `[${ranges}]`;
+    }
+    if (strEsc) out = out.replace(/\\/g, '\\\\'); // inside a JS string: "\\u0300" stays "\\u0300"
+    return out;
   });
 }
 
@@ -325,8 +355,11 @@ export function createMzScriptPreparer(extraSkipPlugins?: string[]): ScriptFilte
       if (skipSet.has(base)) {
         return null;
       }
-      let out = rewriteUnsupportedUnicodeProps(source);
+      // a strict-mode script run through eval keeps its top-level vars to itself; as a <script> tag in
+      // a browser they are globals other plugins use (DotMoveSystem.js -> DotMoveSystem_FunctionEx.js)
+      let out = stripTopLevelUseStrict(rewriteUnsupportedUnicodeProps(source));
       out = wrapAsmFactory(foldObfuscatedStringTable(out, path));
+      out = disableHtmlChoiceOverlay(out, path);
       out = hoistTopLevelLexicals(out);
       return out;
     }
@@ -470,8 +503,10 @@ export async function installMzFontCompat(
 ): Promise<void> {
   const NativeFontFace = runtime.FontFace;
   const fontSet = runtime.fonts || runtime.document?.fonts;
-  const pakoInflate: ((data: Uint8Array) => Uint8Array) | undefined =
-    typeof runtime.pako?.inflate === 'function'
+  // WOFF tables: native zlib, pako when the runtime has no helper
+  const pakoInflate: ((data: Uint8Array) => Uint8Array) | undefined = hasNativeZlib()
+    ? (data: Uint8Array) => nativeInflate(data, 'zlib') ?? runtime.pako?.inflate?.(data)
+    : typeof runtime.pako?.inflate === 'function'
       ? (data: Uint8Array) => runtime.pako.inflate(data)
       : undefined;
 
@@ -575,6 +610,9 @@ export async function installMzFontCompat(
     const WrappedFontFace = function (this: any, family: string, source: any, descriptors?: any) {
       if (typeof source === 'string') {
         const stubFace: any = {
+          // a placeholder: the real face is added by registerFamilyFromUrl. Adding this one to the font
+          // set made nx.js pick it for `family` ("invalid font face", A Simple Life's 'Huninn').
+          __drStub: true,
           family,
           status: 'loading',
           loaded: Promise.resolve(),
@@ -1652,8 +1690,12 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
           gl.stencilFunc(gl.ALWAYS, 1, ~0);
           gl.stencilOp(gl.REPLACE, gl.REPLACE, gl.REPLACE);
           gl.blendFunc(gl.ZERO, gl.ONE);
+          // Shapes with many points (rounded windows) are drawn by PIXI directly, which sets its own blend mode
+          // again: the mask showed as a white box. Without colour writes it only reaches the stencil.
+          gl.colorMask?.(false, false, false, false);
           graphics.render(renderer);
           renderer.batch.flush();
+          gl.colorMask?.(true, true, true, true);
           gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         }
         openWins.length = 0;
@@ -2314,7 +2356,7 @@ function installMzOpenTypePixelFontCompat(runtime: Record<string, any>): void {
         let hit = groupCache.get(key);
         if (hit !== undefined) return hit;
         hit = origGroup.call(this, t, f, w);
-        if (groupCache.size >= 1024) groupCache.clear();
+        if (groupCache.size >= 1024) dropOldestHalf(groupCache);
         groupCache.set(key, hit);
         return hit;
       };
@@ -2366,7 +2408,7 @@ function installMzOpenTypePixelFontCompat(runtime: Record<string, any>): void {
         }
       }
       packed = new Float32Array(nums);
-      if (pathBufCache.size >= 1536) pathBufCache.clear();
+      if (pathBufCache.size >= 1536) dropOldestHalf(pathBufCache);
       pathBufCache.set(key, packed);
       return packed;
     };
@@ -2483,6 +2525,114 @@ function installMzOpenTypePixelFontCompat(runtime: Record<string, any>): void {
 /**
  * Install RPG Maker MZ runtime compatibility hooks + WebGL2 Quick Overlay Menu (Minus '-').
  */
+/**
+ * Effekseer is off on the Switch (no WebAssembly), so `effekseer.createContext()` returns null. Plugins
+ * such as EffekseerForRPGMakerMZ_Ex call methods on that context without checking it; the TypeError lands
+ * in their `catch`, which sets `Graphics._app = null`, and MZ stops with "Failed to initialize graphics".
+ * When the app is lost only because there is no Effekseer context, keep it (animations just play without
+ * Effekseer, as with the stock code).
+ */
+export function installSafeEffekseerContext(runtime: Record<string, any>): boolean {
+  const G = runtime.Graphics;
+  if (!G || typeof G._createEffekseerContext !== 'function' || G.__drSafeEffekseer) return false;
+  G.__drSafeEffekseer = true;
+  const orig = G._createEffekseerContext;
+  G._createEffekseerContext = function (this: any, ...args: any[]) {
+    const app = this._app;
+    try {
+      orig.apply(this, args);
+    } catch { /* same as a failing context */ }
+    if (app && !this._app && !this._effekseer) {
+      this._app = app;
+      log('[mz-compat] Effekseer is off; kept the graphics a plugin dropped when it found no Effekseer context');
+    }
+  };
+  return true;
+}
+
+/**
+ * PluginCommonBase (triacontane, used by many MZ games): every read of a plugin parameter goes through a getter
+ * that builds five suffix regexes, tests the name, and runs ~10 escape-code replacements on the value. Games
+ * that read parameters every frame (CharacterPictureManager checks ~16 conditions per stand picture) spent
+ * 40% of the map update there. Same results, less work:
+ * - text without `\` or ESC has no escape codes: convertEscapeCharacters returns it unchanged;
+ * - the suffix test is remembered per parameter name, numbers/booleans are returned as they are, and
+ *   escape-free strings are converted once.
+ * Returns true when installed.
+ */
+export function installPluginParamFastPaths(runtime: Record<string, any>): boolean {
+  const P = runtime.PluginManagerEx;
+  if (!P || typeof P.convertEscapeCharacters !== 'function' || typeof P.createParameter !== 'function'
+    || typeof P.findTextParamSuffixList !== 'function' || P.__drFastParams) return false;
+  let proto: any = null;
+  try {
+    proto = Object.getPrototypeOf(P.createParameter({ src: 'js/plugins/PluginCommonBase.js' }));
+  } catch {
+    return false;
+  }
+  const convertSrc = String(proto?._convert ?? '');
+  const varsSrc = String(P.convertVariables ?? '');
+  if (!/findTextParamSuffixList/.test(convertSrc) || !/convertVariables/.test(convertSrc)
+    || !/convertEscapeCharacters/.test(varsSrc)) return false;
+  P.__drFastParams = true;
+
+  const hasEscape = (t: string) => t.indexOf('\\') >= 0 || t.indexOf('\x1b') >= 0;
+  const origEscape = P.convertEscapeCharacters;
+  P.convertEscapeCharacters = function (this: any, text: any) {
+    if (typeof text === 'string' && !hasEscape(text)) return text;
+    return origEscape.apply(this, arguments);
+  };
+  const suffixes = P.findTextParamSuffixList();
+  if (Array.isArray(suffixes)) P.findTextParamSuffixList = () => suffixes;
+
+  const origConvert = proto._convert;
+  const isTextName = new Map<string, boolean>();
+  const converted = new Map<string, any>();
+  proto._convert = function (this: any, param: any, paramName: string) {
+    if (param !== null && typeof param === 'object') return origConvert.call(this, param, paramName);
+    let text = isTextName.get(paramName);
+    if (text === undefined) {
+      text = (Array.isArray(suffixes) ? suffixes : P.findTextParamSuffixList())
+        .some((r: RegExp) => String(paramName).match(r) !== null);
+      isTextName.set(paramName, text as boolean);
+    }
+    if (text) return String(param);
+    if (typeof param !== 'string') return param;
+    if (hasEscape(param)) return P.convertVariables(param);
+    let v = converted.get(param);
+    if (v === undefined && !converted.has(param)) {
+      v = P.convertVariables(param);
+      if (converted.size < 20000) converted.set(param, v);
+    }
+    return v;
+  };
+  return true;
+}
+
+/**
+ * AdultStudioMZ shows dialogue choices as an HTML/CSS "tone wheel" over the canvas, which this engine cannot
+ * draw (and it crashed on classList). Its own code uses the normal choice window when the wheel is not wanted,
+ * so the wheel is switched off.
+ */
+export function disableHtmlChoiceOverlay(source: string, path = ''): string {
+  const head = 'function shouldUseToneWheel(choices, meta, context = {}) {';
+  if (!source.includes(head)) return source;
+  log(`[mz-compat] ${path.split('/').pop()}: HTML choice wheel off, the normal choice window is used`);
+  return source.split(head).join(`${head} return false;`);
+}
+
+/**
+ * A full cache drops its older half (Maps keep insertion order), not everything: clearing it all made every
+ * text on screen measured / outlined again in the next frames (short stutters in text-heavy scenes).
+ */
+export function dropOldestHalf(map: Map<unknown, unknown>): void {
+  let n = map.size >> 1;
+  for (const key of map.keys()) {
+    if (n-- <= 0) break;
+    map.delete(key);
+  }
+}
+
 export function installMzCompat(
   runtime: Record<string, any>,
   host: BrowserHost,
@@ -2580,6 +2730,8 @@ export function installMzCompat(
     StorageManager.isLocalMode = () => true;
     StorageManager.fileDirectoryPath = () => cleanSaveDir;
     log(`[mz-saves] SD-card saves mounted at ${cleanSaveDir}`);
+    recoverMzSaveBackups(cleanSaveDir, runtime.pako, log);
+    installMzNativeSaveZip(runtime, log);
   }
   const DM = runtime.DataManager;
   if (DM && !DM.__drMzSaveDiagHooked) {
@@ -2709,6 +2861,15 @@ export function installMzCompat(
       },
     },
     {
+      label: `Input: ${STICK_MOUSE_LABELS[stickMouse.mode]}`,
+      run: () => {
+        releaseStickMouse(stickMouse, runtime.TouchInput);
+        stickMouse.mode = nextStickMouseMode(stickMouse.mode);
+        saveStickMouseSettings(game.gameDir, stickMouse, log);
+        log(`[mz-overlay] input -> ${STICK_MOUSE_LABELS[stickMouse.mode]}`);
+      },
+    },
+    {
       label: 'Controls…',
       run: () => {
         mzMenuPage = 'controls';
@@ -2815,6 +2976,48 @@ export function installMzCompat(
   };
 
   let mzScreenOverlay: ReturnType<typeof createScreenOverlay> | null = null;
+
+  // MZ shows movies as a <video> element over the canvas (Video._element). Here that element is a VideoNode with a
+  // native FFmpeg player that nothing draws: the sound played over a black screen. Draw its frame on top of
+  // the game picture each frame while it plays (fitted, black bars).
+  let mzVideoLayer: { canvas: any; ctx: any; texture: any; sprite: any; w: number; h: number } | null = null;
+  let mzVideoLogged = false;
+  const drawMzVideo = (renderer: any): void => {
+    const el = runtime.Video?._element;
+    if (!el?.nativeVideo || el.paused || el.ended || !renderer || !PIXI?.Sprite) return;
+    const gw = Graphics?.width || 816;
+    const gh = Graphics?.height || 624;
+    try {
+      if (!mzVideoLayer || mzVideoLayer.w !== gw || mzVideoLayer.h !== gh) {
+        mzVideoLayer?.texture?.destroy?.(true);
+        const canvas = runtime.document.createElement('canvas');
+        canvas.width = gw;
+        canvas.height = gh;
+        const texture = PIXI.Texture.from(canvas);
+        mzVideoLayer = { canvas, ctx: canvas.getContext('2d'), texture, sprite: new PIXI.Sprite(texture), w: gw, h: gh };
+      }
+      const { ctx, texture, sprite } = mzVideoLayer;
+      const vw = el.videoWidth || gw;
+      const vh = el.videoHeight || gh;
+      const scale = Math.min(gw / vw, gh / vh);
+      const dw = vw * scale;
+      const dh = vh * scale;
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, gw, gh);
+      ctx.drawImage(el, (gw - dw) / 2, (gh - dh) / 2, dw, dh);
+      texture.baseTexture.update();
+      renderOver(renderer, sprite);
+      if (!mzVideoLogged) {
+        mzVideoLogged = true;
+        log(`[mz-video] drawing movie frames (${vw}x${vh} -> ${Math.round(dw)}x${Math.round(dh)})`);
+      }
+    } catch (err) {
+      if (!mzVideoLogged) {
+        mzVideoLogged = true;
+        log(`[mz-video] cannot draw the movie: ${String(err)}`);
+      }
+    }
+  };
   let mzScreenKey = '';
 
   // Performance HUD at the game's resolution (only redrawn when its content changes)
@@ -3052,6 +3255,13 @@ export function installMzCompat(
         mzHudLastMs = mzHudPrevFrameMs;
       }
 
+      if (this._app?.renderer) drawMzVideo(this._app.renderer);
+      // stick mouse pointer (stick-mouse.ts), over a frame that was drawn this tick
+      if (mzDrewFrame && this._app?.renderer && stickMouse.mode !== 'off' && !stickMouse.hidden) {
+        const vp = host.getViewport();
+        const sw = Number(runtime.screen?.width) || 1280;
+        renderPointerPixi(PIXI, this._app.renderer, stickMouse, ((sw / 1280) * vp.gw) / Math.max(1, vp.w), renderOver);
+      }
       if (mzDrewFrame && this._app?.renderer) {
         drawOverlayAndHud(this._app.renderer);
       }
@@ -3137,6 +3347,14 @@ export function installMzCompat(
       };
     }
   }
+
+  installSafeEffekseerContext(runtime);
+  if (installNativeApng(runtime, log)) log('[mz-compat] animated PNGs (PixiApngAndGif) decoded natively');
+  {
+    const dialogs = replaceHtmlDialogs(runtime);
+    if (dialogs.length) log(`[mz-compat] HTML pop-ups (${dialogs.join(', ')}) go to the log; the game keeps running`);
+  }
+  if (installPluginParamFastPaths(runtime)) log('[mz-compat] PluginCommonBase: plugin parameters read without repeated conversion');
 
   try {
     const m: any = (getSwitch() as any)?.memoryUsage?.();

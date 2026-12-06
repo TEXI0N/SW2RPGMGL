@@ -9,6 +9,8 @@ import { discoverGames, engineFullLabel, findMkxpzNroPath, inspectSingleMvGame, 
 import { createInputBridge } from './input';
 import { installButtonMap } from './button-map';
 import { installHiResText } from './hires-text';
+import { installNameKeyboard } from './name-keyboard';
+import { configureStickMouse, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse, stickMouseHooks } from './stick-mouse';
 import {
   errorText,
   SW2RPGMGL_VERSION,
@@ -216,12 +218,6 @@ async function launchGame(
   const title = game.title;
   setAdvancedLog(game.config.log === 'advanced');
   const assets = createAssetReader(game.wwwRoot, sw);
-  logGameDiagnostics(sw, game, assets, {
-    rendererMode: enableWebGL ? `Hardware WebGL2 (OunceVK ES3, reason: ${webglReason})` : 'Canvas2D (Skia GPU)',
-    displayMode: game.config.displayMode ?? 'fit',
-    filterMode: game.config.filterMode ?? 'auto',
-  });
-
   installAsmNative(globalThis);
   const scriptPreparer = createScriptPreparer(game.config.skipPlugins);
   const host = createBrowserHost(assets, scriptPreparer, screen, {
@@ -314,6 +310,15 @@ async function launchGame(
     }
   };
 
+  // The loading screen first: the screen stayed black while the game folder was indexed for the diagnostics
+  await updateSplash(0.02, 'Starting…', game.gameDir);
+  log('[boot] loading screen shown');
+  logGameDiagnostics(sw, game, assets, {
+    rendererMode: enableWebGL ? `Hardware WebGL2 (OunceVK ES3, reason: ${webglReason})` : 'Canvas2D (Skia GPU)',
+    displayMode: game.config.displayMode ?? 'fit',
+    filterMode: game.config.filterMode ?? 'auto',
+  });
+
   await updateSplash(0.08, 'Reading www/index.html…', game.wwwRoot);
   const indexBytes = await assets.read('index.html');
   if (!indexBytes) {
@@ -379,6 +384,12 @@ async function launchGame(
   logRuntimeDiagnostics(runtime, { skippedScripts: host.getSkippedScripts?.() });
   installButtonMap(runtime, game.config.buttons, log, game.config.keys);
   if (game.config.sharpText !== false) installHiResText(runtime, log);
+  installNameKeyboard(runtime, log);
+  configureStickMouse(game.config.input, game.config.pointer);
+  stickMouseHooks.saveSettings = () => { saveStickMouseSettings(game.gameDir, stickMouse, log); };
+  if (stickMouse.mode !== 'off') {
+    log(`[input] ${STICK_MOUSE_LABELS[stickMouse.mode]}${stickMouse.hidden ? ', pointer hidden' : ''}`);
+  }
   const input = createInputBridge();
   installNativeSaveCodec(runtime.LZString); // before installMvCompat wraps LZString
   installMvCompat(runtime, host, {

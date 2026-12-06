@@ -1,0 +1,365 @@
+/**
+ * Per-character font fallback for canvas text (MV / MZ).
+ *
+ * The Switch canvas draws a whole string with one font and shows a box for every character that font does
+ * not have. On PC the browser quietly takes such characters from another font. Here every game font's
+ * character table (cmap) is read when it is registered; when text is drawn or measured, runs of characters
+ * the font lacks are drawn with the Switch system font ("system-ui", Latin + Japanese) instead. The rest of
+ * the text keeps the game font, and alignment, maxWidth and measureText stay consistent.
+ * Example: the full-width yen sign "￥" used as a currency in a game whose only font is Latin/Korean.
+ */
+
+type LogFn = (msg: string) => void;
+
+interface Coverage {
+  bmp: Uint8Array; // one bit per BMP code point
+  astral: Array<[number, number]>; // covered ranges above U+FFFF
+}
+
+const coverageByFamily = new Map<string, Coverage>();
+const FALLBACK_FAMILY = 'system-ui';
+
+function newCoverage(): Coverage {
+  return { bmp: new Uint8Array(8192), astral: [] };
+}
+
+function setBmpRange(cov: Coverage, start: number, end: number): void {
+  for (let c = Math.max(0, start); c <= Math.min(end, 0xffff); c++) cov.bmp[c >> 3] |= 1 << (c & 7);
+}
+
+/** Characters the font maps to a real glyph, from its cmap (format 4 and 12). Null when unreadable. */
+export function readFontCoverage(data: ArrayBuffer | ArrayBufferView): Coverage | null {
+  try {
+    const u8 = data instanceof ArrayBuffer
+      ? new Uint8Array(data)
+      : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    let base = 0;
+    if (dv.getUint32(0) === 0x74746366) base = dv.getUint32(12); // 'ttcf': first font of the collection
+    const numTables = dv.getUint16(base + 4);
+    let cmap = -1;
+    for (let i = 0; i < numTables; i++) {
+      const rec = base + 12 + i * 16;
+      if (dv.getUint32(rec) === 0x636d6170) { cmap = dv.getUint32(rec + 8); break; } // 'cmap'
+    }
+    if (cmap < 0) return null;
+    const n = dv.getUint16(cmap + 2);
+    let best = -1;
+    let bestScore = -1;
+    for (let i = 0; i < n; i++) {
+      const rec = cmap + 4 + i * 8;
+      const platform = dv.getUint16(rec);
+      const encoding = dv.getUint16(rec + 2);
+      const sub = cmap + dv.getUint32(rec + 4);
+      const format = dv.getUint16(sub);
+      let score = -1;
+      if (format === 12 && (platform === 3 || platform === 0)) score = 3;
+      else if (format === 4 && platform === 3 && (encoding === 1 || encoding === 10)) score = 2;
+      else if (format === 4 && platform === 0) score = 1;
+      if (score > bestScore) { bestScore = score; best = sub; }
+    }
+    if (best < 0) return null;
+    const cov = newCoverage();
+    const format = dv.getUint16(best);
+    if (format === 12) {
+      const groups = dv.getUint32(best + 12);
+      for (let i = 0; i < groups; i++) {
+        const g = best + 16 + i * 12;
+        const start = dv.getUint32(g);
+        const end = dv.getUint32(g + 4);
+        const startGlyph = dv.getUint32(g + 8);
+        const from = startGlyph === 0 ? start + 1 : start; // glyph 0 is "missing"
+        if (from > end) continue;
+        if (from <= 0xffff) setBmpRange(cov, from, Math.min(end, 0xffff));
+        if (end > 0xffff) cov.astral.push([Math.max(from, 0x10000), end]);
+      }
+    } else {
+      const segX2 = dv.getUint16(best + 6);
+      const ends = best + 14;
+      const starts = ends + segX2 + 2;
+      const deltas = starts + segX2;
+      const offsets = deltas + segX2;
+      for (let s = 0; s < segX2 / 2; s++) {
+        const end = dv.getUint16(ends + s * 2);
+        const start = dv.getUint16(starts + s * 2);
+        const delta = dv.getUint16(deltas + s * 2);
+        const roAddr = offsets + s * 2;
+        const ro = dv.getUint16(roAddr);
+        for (let c = start; c <= end && c !== 0xffff; c++) {
+          let gid: number;
+          if (ro === 0) gid = (c + delta) & 0xffff;
+          else {
+            const at = roAddr + ro + (c - start) * 2;
+            if (at + 2 > u8.byteLength) continue;
+            const raw = dv.getUint16(at);
+            gid = raw === 0 ? 0 : (raw + delta) & 0xffff;
+          }
+          if (gid !== 0) cov.bmp[c >> 3] |= 1 << (c & 7);
+        }
+      }
+    }
+    return cov;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Remembers which characters `family` has. nx.js draws a family with the first font added under that name
+ * (findFont), so a later font of the same family changes nothing: the first one counts. (A game that loads
+ * two fonts as 'rmmz-mainfont' draws with the first; merging both said "has everything" and boxes stayed.)
+ */
+export function registerFontCoverage(family: string, data: ArrayBuffer | ArrayBufferView): void {
+  const key = String(family ?? '').replace(/["']/g, '').trim().toLowerCase();
+  if (!key || key === FALLBACK_FAMILY || key === 'sans-serif' || coverageByFamily.has(key)) return;
+  const cov = readFontCoverage(data);
+  if (cov) coverageByFamily.set(key, cov);
+}
+
+function covers(cov: Coverage, cp: number): boolean {
+  if (cp <= 0xffff) return (cov.bmp[cp >> 3] & (1 << (cp & 7))) !== 0;
+  for (const [a, b] of cov.astral) if (cp >= a && cp <= b) return true;
+  return false;
+}
+
+/** Whitespace and control characters never need another font (an empty glyph is right). */
+function isBlank(cp: number): boolean {
+  return cp <= 0x20 || cp === 0xa0 || cp === 0x3000 || (cp >= 0x2000 && cp <= 0x200f) || cp === 0xfeff;
+}
+
+interface ParsedFont { prefix: string; primary: string; }
+let lastFontString = '';
+let lastParsed: ParsedFont | null = null;
+
+/** "italic bold 28px "GameFont", sans-serif" -> prefix "italic bold 28px ", primary family "gamefont". */
+export function parseCanvasFont(font: string): ParsedFont | null {
+  if (font === lastFontString) return lastParsed;
+  lastFontString = font;
+  const m = /^(.*?\d+(?:\.\d+)?(?:px|pt|em|rem|%)(?:\s*\/\s*\S+)?\s+)(.+)$/.exec(String(font ?? '').trim());
+  lastParsed = m
+    ? { prefix: m[1], primary: m[2].split(',')[0].replace(/["']/g, '').trim().toLowerCase() }
+    : null;
+  return lastParsed;
+}
+
+/** Characters that look alike: a missing one is drawn as the first of these the font has. */
+const LOOKALIKES: Record<number, number[]> = {
+  0xffe5: [0xa5], 0xa5: [0xffe5], 0xffe0: [0xa2], 0xffe1: [0xa3], 0xffe6: [0x20a9],
+  0x2015: [0x2014, 0x2013, 0x2d], 0x2014: [0x2015, 0x2013, 0x2d], 0x2013: [0x2014, 0x2d], 0x2212: [0x2d],
+  0x2500: [0x2015, 0x2014, 0x2d], 0x301c: [0xff5e, 0x7e], 0xff5e: [0x301c, 0x7e],
+  0x2764: [0x2665], 0x2665: [0x2764], 0x2661: [0x2665, 0x2764],
+  0x2018: [0x27], 0x2019: [0x27], 0x201c: [0x22], 0x201d: [0x22], 0x30fb: [0xb7],
+};
+
+function lookalikeFor(cov: Coverage, cp: number): number {
+  const list = LOOKALIKES[cp];
+  if (list) for (const alt of list) if (covers(cov, alt)) return alt;
+  // full-width ASCII (！ ＡＢ １２) -> ASCII
+  if (cp >= 0xff01 && cp <= 0xff5e && covers(cov, cp - 0xfee0)) return cp - 0xfee0;
+  return 0;
+}
+
+/** Replaces characters the font lacks by look-alikes it has (￥ -> ¥). Returns `text` itself when nothing changed. */
+export function substituteLookalikes(text: string, primary: string): string {
+  const cov = coverageByFamily.get(primary);
+  if (!cov) return text;
+  let out: string[] | null = null;
+  let i = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    if (!isBlank(cp) && !covers(cov, cp)) {
+      const alt = lookalikeFor(cov, cp);
+      if (alt) {
+        out ??= Array.from(text);
+        out[i] = String.fromCodePoint(alt);
+      }
+    }
+    i++;
+  }
+  return out ? out.join('') : text;
+}
+
+/** Splits `text` into runs: [text, usesFallback]. Null when the font has every character (the usual case). */
+export function splitByCoverage(text: string, primary: string): Array<[string, boolean]> | null {
+  const cov = coverageByFamily.get(primary);
+  if (!cov) return null;
+  let missing = false;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    if (!isBlank(cp) && !covers(cov, cp)) { missing = true; break; }
+  }
+  if (!missing) return null;
+  const runs: Array<[string, boolean]> = [];
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    const fb = !isBlank(cp) && !covers(cov, cp);
+    const last = runs[runs.length - 1];
+    if (last && (last[1] === fb || isBlank(cp))) last[0] += ch;
+    else runs.push([ch, fb]);
+  }
+  return runs;
+}
+
+/**
+ * Wraps the native FontFace (to read the cmap of every font a game registers) and the canvas text methods.
+ * Call once, before the game's fonts are loaded.
+ */
+export function installGlyphFallback(log?: LogFn): boolean {
+  const g = globalThis as any;
+  const NativeFontFace = g.FontFace;
+  if (typeof NativeFontFace !== 'function') return false;
+  let changed = false;
+
+  // Coverage is taken when a font is added to the font set (what nx.js searches); without a set (tests), when made.
+  const faceBytes = new WeakMap<object, ArrayBuffer | ArrayBufferView>();
+  let addHooked = false;
+  const fontSet = g.fonts ?? g.document?.fonts;
+  const setProto = fontSet ? Object.getPrototypeOf(fontSet) : null;
+  if (setProto && typeof setProto.add === 'function') {
+    if (!setProto.__drCoverageAdd) {
+      const origAdd = setProto.add;
+      setProto.add = function (this: any, face: any) {
+        if (face && face.__drStub) return this; // placeholder of a font still loading (see mz-compat)
+        const bytes = face && typeof face === 'object' ? (g.__drFaceBytes as WeakMap<object, any> | undefined)?.get(face) : null;
+        if (bytes) {
+          try { registerFontCoverage(face.family, bytes); } catch { /* ignore */ }
+        }
+        return origAdd.apply(this, arguments as any);
+      };
+      setProto.__drCoverageAdd = true;
+      changed = true;
+    }
+    addHooked = true;
+  }
+  if (!(g.__drFaceBytes instanceof WeakMap)) g.__drFaceBytes = faceBytes;
+
+  if (!NativeFontFace.__drCoverage) {
+    const bytesOf = g.__drFaceBytes as WeakMap<object, any>;
+    const Wrapped = function (this: any, family: string, source: any, descriptors?: any) {
+      const face = new NativeFontFace(family, source, descriptors);
+      if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+        if (addHooked) bytesOf.set(face, source);
+        else {
+          try { registerFontCoverage(family, source); } catch { /* ignore */ }
+        }
+      }
+      return face;
+    } as any;
+    for (const k of Object.getOwnPropertyNames(NativeFontFace)) {
+      if (!(k in Wrapped)) {
+        try { Wrapped[k] = NativeFontFace[k]; } catch { /* ignore */ }
+      }
+    }
+    Wrapped.prototype = NativeFontFace.prototype;
+    Wrapped.__drCoverage = true;
+    g.FontFace = Wrapped;
+    changed = true;
+  }
+
+  const loggedFamilies = new Set<string>();
+  const protos = [g.CanvasRenderingContext2D?.prototype, g.OffscreenCanvasRenderingContext2D?.prototype]
+    .filter((p, i, a) => p && a.indexOf(p) === i);
+  for (const proto of protos) {
+    if (proto.__drGlyphFallback) continue;
+    const origFill = proto.fillText;
+    const origStroke = proto.strokeText;
+    const origMeasure = proto.measureText;
+    if (typeof origFill !== 'function' || typeof origMeasure !== 'function') continue;
+    proto.__drGlyphFallback = true;
+    changed = true;
+
+    // null: draw as it is; runs null: only look-alikes were swapped in (`text` has them)
+    const runsFor = (ctx: any, text: any): { text: string; runs: Array<[string, boolean]> | null; parsed: ParsedFont } | null => {
+      if (typeof text !== 'string' || !text || coverageByFamily.size === 0) return null;
+      const parsed = parseCanvasFont(ctx.font);
+      if (!parsed) return null;
+      const swapped = substituteLookalikes(text, parsed.primary);
+      const runs = splitByCoverage(swapped, parsed.primary);
+      return runs || swapped !== text ? { text: swapped, runs, parsed } : null;
+    };
+
+    const measureRuns = (ctx: any, runs: Array<[string, boolean]>, parsed: ParsedFont) => {
+      const font = ctx.font;
+      const fbFont = `${parsed.prefix}${FALLBACK_FAMILY}`;
+      const widths: number[] = [];
+      let total = 0;
+      for (const [s, fb] of runs) {
+        if (fb) ctx.font = fbFont;
+        const w = origMeasure.call(ctx, s).width;
+        if (fb) ctx.font = font;
+        widths.push(w);
+        total += w;
+      }
+      return { widths, total, fbFont };
+    };
+
+    const drawRuns = (draw: (this: any, ...a: any[]) => any, ctx: any, text: string, x: number, y: number,
+      maxWidth: number | undefined, split: { runs: Array<[string, boolean]>; parsed: ParsedFont }) => {
+      if (loggedFamilies.size < 8 && !loggedFamilies.has(split.parsed.primary)) {
+        loggedFamilies.add(split.parsed.primary);
+        const missing = split.runs.filter((r) => r[1]).map((r) => r[0]).join('').slice(0, 12);
+        log?.(`[fonts] characters missing in '${split.parsed.primary}' (e.g. "${missing}") are drawn with the Switch system font`);
+      }
+      const { widths, total, fbFont } = measureRuns(ctx, split.runs, split.parsed);
+      const align = String(ctx.textAlign || 'start');
+      let start = x;
+      if (align === 'center') start = x - total / 2;
+      else if (align === 'right' || align === 'end') start = x - total;
+      const squeeze = maxWidth !== undefined && maxWidth > 0 && total > maxWidth ? maxWidth / total : 1;
+      const font = ctx.font;
+      ctx.save();
+      try {
+        ctx.textAlign = 'left';
+        if (squeeze !== 1) {
+          ctx.translate(start, 0);
+          ctx.scale(squeeze, 1);
+          start = 0;
+        }
+        let cx = start;
+        for (let i = 0; i < split.runs.length; i++) {
+          const [s, fb] = split.runs[i];
+          ctx.font = fb ? fbFont : font;
+          draw.call(ctx, s, cx, y);
+          cx += widths[i];
+        }
+      } finally {
+        ctx.restore();
+      }
+    };
+
+    proto.fillText = function (this: any, text: any, x: number, y: number, maxWidth?: number) {
+      const split = runsFor(this, text);
+      const t = split ? split.text : text;
+      if (split && !split.runs && loggedFamilies.size < 8 && !loggedFamilies.has(`~${split.parsed.primary}`)) {
+        loggedFamilies.add(`~${split.parsed.primary}`);
+        log?.(`[fonts] '${split.parsed.primary}' lacks some characters: drawn as look-alikes it has ("${text.slice(0, 12)}" -> "${t.slice(0, 12)}")`);
+      }
+      if (!split?.runs) return maxWidth === undefined ? origFill.call(this, t, x, y) : origFill.call(this, t, x, y, maxWidth);
+      drawRuns(origFill, this, t, x, y, maxWidth, split as any);
+    };
+    if (typeof origStroke === 'function') {
+      proto.strokeText = function (this: any, text: any, x: number, y: number, maxWidth?: number) {
+        const split = runsFor(this, text);
+        const t = split ? split.text : text;
+        if (!split?.runs) return maxWidth === undefined ? origStroke.call(this, t, x, y) : origStroke.call(this, t, x, y, maxWidth);
+        drawRuns(origStroke, this, t, x, y, maxWidth, split as any);
+      };
+    }
+    proto.measureText = function (this: any, text: any) {
+      const split = runsFor(this, text);
+      if (split && !split.runs) return origMeasure.call(this, split.text);
+      const base = origMeasure.call(this, text);
+      if (!split?.runs) return base;
+      const { total } = measureRuns(this, split.runs, split.parsed);
+      const out: any = {};
+      for (const k of ['actualBoundingBoxLeft', 'actualBoundingBoxRight', 'actualBoundingBoxAscent',
+        'actualBoundingBoxDescent', 'fontBoundingBoxAscent', 'fontBoundingBoxDescent', 'alphabeticBaseline',
+        'hangingBaseline', 'ideographicBaseline', 'emHeightAscent', 'emHeightDescent']) {
+        if (base && base[k] !== undefined) out[k] = base[k];
+      }
+      out.width = total;
+      return out;
+    };
+  }
+  return changed;
+}

@@ -60,7 +60,7 @@ sdmc:/switch/SW2RPGMGL/
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
-| **ZR** | Game settings: name, controls, display, output and log |
+| **ZR** | Game settings: name, controls, input, display, output and log |
 | **X** | Rescan the SD card |
 | **+ (Plus)** | Back to the homebrew menu |
 
@@ -72,11 +72,26 @@ In most games **A** confirms, **B** cancels, **X** opens the menu, **Y** dashes 
 
 The Quick Menu has:
 - **Display** options: screen mode and **Scaling Filter** (Crisp, Smooth, ...). VX Ace / VX / XP and WOLF default to **Sharp**, which keeps pixels crisp without uneven sizes; VX Ace / VX / XP also offer Bicubic, Lanczos3 and xBRZ
-- **Controls:** change what each button does in this game (**Controller** view), or which keyboard key it presses (**Keyboard** view; L / R switches views). **X** sets a button back to default. The short tap of − can be mapped too
-- **Performance HUD:** Off, Basic (FPS) or Pro (FPS, frame times, details)
+- **Controls:** change what each button does in this game (**Controller** view), or which keyboard key it presses (**Keyboard** view; L / R switches views). **X** sets a button back to default.
+- **Input:** gamepad (keyboard in WOLF games) or a stick as a mouse pointer, see below
+- **Performance HUD:** Off, Basic (FPS) or Pro (FPS, frame times, details).
 - **Soft Reset**, **Return to Game Select** and **Exit**
 
-WOLF games can also switch between keyboard and gamepad input in the Quick Menu.
+### Mouse games
+
+Some games are made for the mouse. In MV, MZ and WOLF games, set **Input** in the Quick Menu (or the game's settings) to **Mouse (Right Stick)** or **Mouse (Left Stick)** and a stick moves a mouse pointer:
+
+| | Mouse (Right Stick) | Mouse (Left Stick) |
+|---|---|---|
+| Move the pointer | Right stick | Left stick (the D-Pad still walks) |
+| Left click | **R** | **L** |
+| Right click | **ZL** | **ZR** |
+| Normal / precise speed | **ZR** | **ZL** |
+| Show / hide the pointer | **R3** (press the stick) | **L3** (press the stick) |
+
+The other buttons keep working as before. In WOLF games the mouse modes also hide the gamepad from the game, so games that complain about controllers don't. If a game draws its own pointer, hide the extra one with R3 / L3 or the **Mouse Pointer** setting.
+
+WOLF games can also switch between keyboard and gamepad input. Some games only react to one of them.
 
 ---
 
@@ -88,6 +103,8 @@ Press **ZR** in the launcher to change a game's settings. They apply from the ne
 - **Scaling Filter** and other display options
 - **Output** (MV / MZ): 1080p (default) or 720p for slow games
 - **Sharp Text** (MV / MZ, on by default): window text is drawn at twice the resolution, so it stays sharp on the big screen
+- **Input** (MV / MZ / WOLF): gamepad (WOLF: keyboard or gamepad) or **Mouse (Right Stick)** / **Mouse (Left Stick)**, see [Mouse games](#mouse-games)
+- **Mouse Pointer**: Shown (default) or Hidden, for games that draw their own
 - **Log**: Basic (default) or Advanced
 
 They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit on a PC:
@@ -100,12 +117,16 @@ They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit o
   "output": "720p",
   "filterMode": "sharp",
   "sharpText": false,
+  "input": "mouse",
+  "pointer": "hidden",
   "log": "advanced",
   "skipPlugins": ["SomeBrokenPCPlugin.js"]
 }
 ```
 
-`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` (the default) or `advanced`.
+`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` (the default) or `advanced`. `input` is `mouse` (right stick), `mouse-left` or `gamepad`; WOLF games also take `keyboard` (their default). WOLF games used to keep their input mode in a `config` folder on the SD card: it is moved into `sw2rpgmgl.json` the next time the game starts, and the old folder is removed.
+
+A few rarely needed MV / MZ options are only in `sw2rpgmgl.json`, not in the launcher: `audioFormat` (`auto`, `ogg` or `m4a`), and for MV `fastMenu` (`true` / `false`) and `live2dUpdateRate` (`auto`, `half` or `full`).
 
 ---
 
@@ -115,7 +136,6 @@ They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit o
 - **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR**) and compare with the HUD.
 - **A VX Ace / VX / XP game stutters:** with **Log: Advanced**, `mkxpz.log` also lists every slow frame and what it spent its time on. Set it back to Basic afterwards, as it slows the game down a little.
 - **A WOLF game closes right away:** it probably uses newer WOLF 3.x encryption. Unpacking the game on PC often helps.
-- **`hello-v8-mman.log` on the SD card:** a harmless debug file, safe to delete.
 
 ---
 
@@ -134,7 +154,7 @@ bash scripts/wsl-build-wolf.sh              # WOLF engine
 bash scripts/wsl-rebuild-fast.sh            # optional: the nx.js base runtime
 ```
 
-Everything is staged in `dist/sd-ready/`.
+Everything is staged in `dist/sd-ready/`. The WOLF build compiles 2 files at a time, as each needs 1-2 GB of memory; set `WOLF_JOBS` to change that.
 
 ---
 

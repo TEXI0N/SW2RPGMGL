@@ -2,6 +2,7 @@
  * Nintendo Switch 2 Joy-Con / Pro Controller + Touchscreen input bridge
  * for Universal RPG Maker MV games (including Mano_InputConfig, Backlog, MessageSkip, etc.).
  */
+import { maskGamepadForMouse, notifyDrillButton, notifyMousePosition, stickMouse, stickMouseHooks, updateStickMouse } from './stick-mouse';
 import type { ViewportRect } from './browser-host';
 import { getRawGamepads, hasMinusMapping, pulseMinus } from './button-map';
 
@@ -110,6 +111,8 @@ export function createInputBridge(): InputBridge {
       if ('_gamepadWait' in Input) Input._gamepadWait = 0;
     }
     try { attachedRuntime?.TouchInput?.clear?.(); } catch { /* ignore */ }
+    stickMouse.left = false;
+    stickMouse.right = false;
   }
 
   function areMenuCloseButtonsHeld(): boolean {
@@ -453,6 +456,12 @@ export function createInputBridge(): InputBridge {
               resumeCooldown--;
             }
           }
+          // stick mouse (stick-mouse.ts): before TouchInput.update reads this frame's touch events
+          if (stickMouse.mode !== 'off' && waitMenuReleaseFrames <= 0 && resumeCooldown <= 0) {
+            const vp = getViewport();
+            const r = updateStickMouse(stickMouse, pollGamepadRaw(), vp.gw, vp.gh, TouchInput);
+            if (r.toggledHidden) stickMouseHooks.saveSettings?.();
+          }
           return origInputUpdate.call(this);
         };
       }
@@ -493,6 +502,8 @@ export function createInputBridge(): InputBridge {
             if ('_gamepadWait' in this) this._gamepadWait = 0;
             return;
           }
+          // the stick mouse's buttons (and its stick) are not the game's
+          gamepad = maskGamepadForMouse(stickMouse, gamepad);
           const prevRaw = this._gamepadStates?.[gamepad.index];
           const prevState = Array.isArray(prevRaw) ? prevRaw.slice() : [];
           origUpdate(gamepad);
@@ -614,12 +625,14 @@ export function createInputBridge(): InputBridge {
         if (!t) return;
         const { x, y, gw, gh } = mapCoords(t);
         if (x >= 0 && y >= 0 && x <= gw && y <= gh) {
+          notifyMousePosition(TouchInput, x, y);
           TouchInput._screenPressed = true;
           TouchInput._pressedTime = 0;
           if ((ev.touches?.length ?? 0) >= 2) {
             TouchInput._onCancel?.(x, y);
           } else {
             TouchInput._onTrigger?.(x, y);
+            notifyDrillButton(TouchInput, 'Left', true);
           }
         }
       });
@@ -630,6 +643,7 @@ export function createInputBridge(): InputBridge {
         if (!t) return;
         const raw = mapCoords(t);
         const { x, y } = clampCoords(raw.x, raw.y, raw.gw, raw.gh);
+        notifyMousePosition(TouchInput, x, y);
         TouchInput._onMove?.(x, y);
       });
 
@@ -643,7 +657,9 @@ export function createInputBridge(): InputBridge {
         if (!t) return;
         const raw = mapCoords(t);
         const { x, y } = clampCoords(raw.x, raw.y, raw.gw, raw.gh);
+        notifyMousePosition(TouchInput, x, y);
         TouchInput._onRelease?.(x, y);
+        if (remaining === 0) notifyDrillButton(TouchInput, 'Left', false);
       };
 
       touchTarget.addEventListener('touchend', handleTouchEnd);

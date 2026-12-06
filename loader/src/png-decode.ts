@@ -9,6 +9,8 @@
  * PNG color type (bypassing nx.js's libpng RGBA8-only assumptions).
  */
 
+import { nativeInflate } from './native-zlib';
+
 export interface DecodedPng {
   width: number;
   height: number;
@@ -40,6 +42,8 @@ function paethPredictor(a: number, b: number, c: number): number {
 }
 
 async function inflateZlib(compressed: Uint8Array): Promise<Uint8Array> {
+  const direct = nativeInflate(compressed, 'zlib');
+  if (direct) return direct;
   const DS = (globalThis as any).DecompressionStream;
   if (typeof DS !== 'function') {
     throw new Error('DecompressionStream unavailable');

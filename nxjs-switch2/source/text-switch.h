@@ -59,7 +59,16 @@ struct RunHash {
 		return h * 31 + ((size_t)k.font >> 4);
 	}
 };
-inline std::unordered_map<RunKey, Run, RunHash> runs;
+// Two generations: when `runs` is full it becomes `runs_old` and a new one starts; texts used again move back.
+// (Clearing everything at once made every text on screen shaped again in the next frames.)
+inline std::unordered_map<RunKey, Run, RunHash> runs, runs_old;
+
+// Makes room in a two-generation cache: a full current generation becomes the old one.
+template <typename Map> inline void next_generation(Map &cur, Map &old, size_t limit) {
+	if (cur.size() < limit) return;
+	old.clear();
+	old.swap(cur);
+}
 
 inline void shape_into(hb_font_t *font, const char *text, Run &r) {
 	hb_buffer_t *buf = hb_buffer_create();
@@ -99,8 +108,15 @@ inline const Run &shape(hb_font_t *font, const char *text) {
 			stats.shape_hit++;
 			return it->second;
 		}
-		if (runs.size() >= 3000)
-			runs.clear();
+		auto old = runs_old.find(key);
+		if (old != runs_old.end()) {
+			stats.shape_hit++;
+			Run moved = std::move(old->second);
+			runs_old.erase(old);
+			next_generation(runs, runs_old, 3000);
+			return runs[key] = std::move(moved);
+		}
+		next_generation(runs, runs_old, 3000);
 	}
 	Timer timer(&stats.shape_n, &stats.shape_t);
 	Run &r = keep ? runs[key] : large;
@@ -124,12 +140,15 @@ struct OutlineHash {
 		return h * 1000003u ^ k.typeface * 31u ^ k.join;
 	}
 };
-inline std::unordered_map<OutlineKey, SkPath, OutlineHash> outlines;
+inline std::unordered_map<OutlineKey, SkPath, OutlineHash> outlines, outlines_old; // two generations, as runs
 
 inline void font_gone() {
 	runs.clear();
+	runs_old.clear();
 	outlines.clear();
+	outlines_old.clear();
 }
+
 
 inline uint32_t bits(float v) {
 	uint32_t u;
@@ -163,9 +182,19 @@ inline SkPath outline_path(const SkFont &font, const std::vector<SkGlyphID> &gly
 		key.glyph = glyphs[i];
 		auto it = outlines.find(key);
 		if (it == outlines.end()) {
+			auto old = outlines_old.find(key);
+			if (old != outlines_old.end()) {
+				stats.outline_hit++;
+				SkPath moved = std::move(old->second);
+				outlines_old.erase(old);
+				next_generation(outlines, outlines_old, 3000);
+				it = outlines.emplace(key, std::move(moved)).first;
+				if (!it->second.isEmpty())
+					acc.addPath(it->second, SkMatrix::Translate(pos[i].x(), pos[i].y()), SkPath::kAppend_AddPathMode);
+				continue;
+			}
 			Timer timer(&stats.outline_n, &stats.outline_t);
-			if (outlines.size() >= 3000)
-				outlines.clear();
+			next_generation(outlines, outlines_old, 3000);
 			SkPath stroked;
 			std::optional<SkPath> gp = font.getPath(glyphs[i]);
 			if (gp && !gp->isEmpty()) {
@@ -243,6 +272,7 @@ inline void draw_outlines(SkCanvas *cr, const SkFont &font, const std::vector<Sk
 		if (d > 4) {
 			stats.off = 1;
 			outlines.clear();
+			outlines_old.clear();
 			cr->drawPath(plain, paint);
 			return;
 		}

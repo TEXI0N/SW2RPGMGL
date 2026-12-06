@@ -40,6 +40,12 @@ const bundleRes = await build({
       export * from './src/png-decode.ts';
       export * from './src/perf-hud.ts';
       export * from './src/hires-text.ts';
+      export * from './src/name-keyboard.ts';
+      export * from './src/stick-mouse.ts';
+      export * from './src/apng-native.ts';
+      export * from './src/mz-saves.ts';
+      export * from './src/native-zlib.ts';
+      export * from './src/glyph-fallback.ts';
     `,
     resolveDir: loaderDir,
     loader: 'ts',
@@ -494,6 +500,8 @@ console.log('[PASS] Spaced folder paths + MediaRecorder / captureStream / localS
 // 7. Verify asset path normalization & traversal blocking
 assert.equal(mod.normalizeAssetRelPath('./img/pictures/test%20name.png?v=1'), 'img/pictures/test name.png');
 assert.equal(mod.normalizeAssetRelPath('../secret.txt'), null);
+assert.equal(mod.normalizeAssetRelPath('data/../dataEx/TrpParticles.json'), 'dataEx/TrpParticles.json');
+assert.equal(mod.normalizeAssetRelPath('data/../../x.json'), null);
 assert.equal(mod.normalizeAssetRelPath('sdmc:/escape'), null);
 console.log('[PASS] Asset path normalization & traversal guard');
 
@@ -2026,6 +2034,15 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   globalThis.document.body.appendChild(inlineScr);
   assert.equal(globalThis.__inlineRan, 77);
   delete globalThis.__inlineRan;
+  // 'load' listeners fire too (PictureSpine waits with addEventListener('load', ...))
+  let loadEvents = 0;
+  const inlineScr2 = globalThis.document.createElement('script');
+  inlineScr2.textContent = 'globalThis.__inlineRan2 = 1;';
+  inlineScr2.addEventListener('load', () => { loadEvents++; });
+  inlineScr2.onload = () => { loadEvents += 10; };
+  globalThis.document.body.appendChild(inlineScr2);
+  assert.equal(loadEvents, 11, 'onload and load listeners both run');
+  delete globalThis.__inlineRan2;
 
   // Subdirectory saves & negative/zero autosave slot IDs (CoffinAndyLeyley/)
   const coffinSaveSw = createMockSwitch();
@@ -4340,7 +4357,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.7', 'SW2RPGMGL_VERSION must be bumped to 0.3.7');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.8', 'SW2RPGMGL_VERSION must be bumped to 0.3.8');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4430,7 +4447,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.7 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.8 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4469,7 +4486,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.7 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.8 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4478,7 +4495,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.7 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.8 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -4945,6 +4962,31 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   delete globalThis.__drAsmWrap;
   assert.equal(mod.installAsmNative({}), false);
   console.log('[PASS] Live2D core update runs native and falls back');
+
+  // the older core: `var asm=function(global,env,buffer){"almost asm"; ...}(...)`, env numbers go into the text
+  const oldCode = `var Module={};var buffer=new ArrayBuffer(64);var asm=function(global,env,buffer){"almost asm";var a=global.Float32Array;var h=new a(buffer);var u=env.STACKTOP|0;function Ia(p){p=p|0;h[p>>2]=+h[p>>2]+1.0}function sa(){return u|0}function ra(n){n=n|0;u=u+n|0}return{_csmUpdateModel:Ia,stackSave:sa,stackAlloc:ra}}({Float32Array},{STACKTOP:16},buffer);globalThis.__old={asm,buffer};`;
+  const oldWrapped = mod.wrapAsmFactory(oldCode);
+  assert.notEqual(oldWrapped, oldCode, 'older core is wrapped');
+  let oldSource = '';
+  let oldCalls = 0;
+  globalThis.__drNative = {
+    ...good,
+    asmCompile: (src, entry) => { oldSource = src; assert.equal(entry, '_csmUpdateModel'); return 1; },
+    asmCall: (_id, buf, p) => { oldCalls++; new Float32Array(buf)[p >> 2] += 1; return true; },
+  };
+  assert.equal(mod.installAsmNative(globalThis), true);
+  (0, eval)(oldWrapped);
+  const { asm: oldAsm, buffer: oldBuf } = globalThis.__old;
+  assert.ok(oldSource.includes('var u=16;') && !oldSource.includes('env.STACKTOP'), 'STACKTOP is a number in the text');
+  for (let i = 0; i < 4; i++) oldAsm._csmUpdateModel(8);
+  assert.deepEqual([new Float32Array(oldBuf)[2], oldCalls], [4, 4]);
+  oldAsm.stackAlloc(16);
+  oldAsm._csmUpdateModel(8);
+  assert.deepEqual([new Float32Array(oldBuf)[2], oldCalls], [5, 4], 'stack moved: JavaScript');
+  delete globalThis.__drNative;
+  delete globalThis.__drAsmWrap;
+  delete globalThis.__old;
+  console.log('[PASS] Older Live2D core (asm.js) runs native');
 }
 
 // MPP_MapLight: cached light gradients
@@ -6022,6 +6064,617 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   assert.equal(mod.FILTER_LABELS.nearest, 'Crisp (Nearest)');
   assert.deepEqual(mod.MZ_FILTER_MODES, ['auto', 'nearest', 'bilinear']);
   console.log('[PASS] Scaling filter for WebGL games');
+}
+
+// --- Unicode property escapes rewritten for V8 without ICU
+{
+  const rw = mod.rewriteUnsupportedUnicodeProps;
+  const ev = (src) => (0, eval)(rw(src));
+  // standalone escapes get brackets; \P negates
+  const re1 = ev(String.raw`/^\P{M}\p{M}*/u`);
+  assert.equal(re1.exec('éx')[0], 'é', 'base letter + combining mark');
+  const re2 = ev(String.raw`/\P{M}\p{M}*|\p{M}+/gu`);
+  assert.deepEqual('àb'.match(re2), ['à', 'b']);
+  // inside a class the ranges are inserted as they are
+  const re3 = ev(String.raw`/[\p{L}\p{N}_]+/u`);
+  assert.equal(re3.exec('--abc12_--')[0], 'abc12_');
+  // in a string the backslashes stay escaped
+  const re4 = ev(String.raw`new RegExp("^\p{L}+", "u")`);
+  assert.equal(re4.exec('Hello1')[0], 'Hello');
+  assert.ok(!rw(String.raw`/\p{M}/u`).includes('\p{'), 'no property escapes left');
+  console.log('[PASS] Unicode property escapes for V8 without ICU');
+}
+
+// --- MZ: strict-mode plugins share their top-level vars; Effekseer-less graphics survive plugins
+{
+  const prep = mod.createMzScriptPreparer();
+  const a = prep('js/plugins/DotMoveA.js', '"use strict";\nvar DrTestDotMove;\n(function (D) { D.Mover = class {}; })(DrTestDotMove || (DrTestDotMove = {}));\n');
+  assert.ok(!/^\s*"use strict"/m.test(a.split('\n')[0]), 'top-level "use strict" removed');
+  assert.equal(a.split('\n').length, 4, 'line numbers kept');
+  (0, eval)(a);
+  (0, eval)(prep('js/plugins/DotMoveB.js', '"use strict";\nvar DrTestDotMove;\n(function (D) { D.Ext = D.Mover.prototype; })(DrTestDotMove || (DrTestDotMove = {}));\n'));
+  assert.ok(globalThis.DrTestDotMove.Ext, 'the second plugin sees the first one\'s global');
+  delete globalThis.DrTestDotMove;
+  const fnBody = prep('js/plugins/C.js', 'function f() {\n  "use strict";\n  return this;\n}\n');
+  assert.ok(fnBody.includes('"use strict"'), 'directives inside functions stay');
+
+  const app = { renderer: {} };
+  const Graphics = {
+    _app: app,
+    _effekseer: null,
+    _createEffekseerContext() {
+      try {
+        this._effekseer = null; // effekseer.createContext() with Effekseer off
+        this._effekseer.setRestorationOfStatesFlag(false);
+      } catch (e) { this._app = null; }
+    },
+  };
+  assert.ok(mod.installSafeEffekseerContext({ Graphics }));
+  Graphics._createEffekseerContext();
+  assert.equal(Graphics._app, app, 'graphics kept');
+  const G2 = { _app: app, _effekseer: { ok: 1 }, _createEffekseerContext() { this._app = null; } };
+  mod.installSafeEffekseerContext({ Graphics: G2 });
+  G2._createEffekseerContext();
+  assert.equal(G2._app, null, 'a real context failure is left alone');
+  console.log('[PASS] MZ strict plugins share globals; graphics without Effekseer');
+}
+
+// --- Switch keyboard for keyboard-only name screens
+{
+  assert.equal(mod.clampTypedName('Vespa the Great', 8), 'Vespa th');
+  assert.equal(mod.clampTypedName('名前テスト', 3), '名前テ');
+  const make = (gridVisible) => {
+    const edit = {
+      _name: 'Default', _maxLength: 6, _index: 7, refreshed: 0, y: 300,
+      name() { return this._name; }, refresh() { this.refreshed++; }, restoreDefault() { this._name = 'Default'; },
+    };
+    class Scene_Name {
+      constructor() { this._editWindow = edit; this._inputWindow = { visible: gridVisible, active: gridVisible }; this.ok = 0; }
+      update() {}
+      isBusy() { return false; }
+      onInputOk() { this.ok++; }
+    }
+    return { Scene_Name, edit };
+  };
+  const asked = [];
+  const a = make(false);
+  assert.ok(mod.installNameKeyboard({ Scene_Name: a.Scene_Name }, undefined, (m, init) => { asked.push(init); return '  Vespa Tricks '; }));
+  const sa = new a.Scene_Name();
+  sa.update(); sa.update();
+  assert.deepEqual(asked, ['Default'], 'keyboard opens once with the current name');
+  assert.equal(a.edit._name, 'Vespa ', 'name cut to the box limit');
+  assert.equal(sa.ok, 1, 'name confirmed');
+  const b = make(true);
+  let opened = 0;
+  mod.installNameKeyboard({ Scene_Name: b.Scene_Name }, undefined, () => { opened++; return 'x'; });
+  const sb = new b.Scene_Name();
+  sb.update();
+  assert.equal(opened, 0, 'normal letter grid: no keyboard');
+  assert.equal(sb.ok, 0);
+  const c = make(false);
+  mod.installNameKeyboard({ Scene_Name: c.Scene_Name }, undefined, () => null);
+  const sc = new c.Scene_Name();
+  sc.update();
+  assert.equal(c.edit._name, 'Default', 'cancel keeps the default');
+  assert.equal(sc.ok, 1);
+  // nx.js: no prompt(), the inline keyboard (navigator.virtualKeyboard) answers through events
+  const kb = {
+    value: '', shown: 0, listeners: {}, boundingRect: { width: 0, height: 0 },
+    show() { this.shown++; this.boundingRect = { width: 1280, height: 300 }; },
+    hide() {},
+    addEventListener(t, f) { (this.listeners[t] ??= []).push(f); },
+    removeEventListener(t, f) { this.listeners[t] = (this.listeners[t] || []).filter((g) => g !== f); },
+    fire(t) { for (const f of [...(this.listeners[t] || [])]) f(); },
+  };
+  const d = make(false);
+  assert.ok(mod.installNameKeyboard({ Scene_Name: d.Scene_Name }, undefined, undefined, kb));
+  const sd = new d.Scene_Name();
+  sd.update(); sd.update();
+  assert.deepEqual([kb.shown, kb.value, kb.maxLength], [1, 'Default', 6], 'inline keyboard opens with the name');
+  assert.equal(d.edit.y, Math.round(624 * 0.08), 'name box moved above the keyboard');
+  kb.value = 'Ves'; kb.fire('change');
+  assert.equal(d.edit._name, 'Ves', 'typing shows in the name box');
+  assert.equal(sd.ok, 0);
+  kb.value = 'Vespa'; kb.boundingRect = { width: 0, height: 0 }; kb.fire('geometrychange'); kb.fire('submit');
+  assert.deepEqual([d.edit._name, sd.ok], ['Vespa', 1], 'submit confirms the name');
+  assert.equal(d.edit.y, 300, 'name box back in place');
+  assert.equal((kb.listeners.submit || []).length, 0, 'listeners removed');
+  // the full-screen Switch keyboard (native helper) comes first: synchronous, the name box stays in place
+  const prevNative = globalThis.__drNative;
+  const calls = [];
+  globalThis.__drNative = { ...(prevNative || {}), swkbdPrompt: (init, max, guide) => { calls.push([init, max, guide]); return 'Nova'; } };
+  try {
+    const e = make(false);
+    assert.ok(mod.installNameKeyboard({ Scene_Name: e.Scene_Name }, undefined));
+    const se = new e.Scene_Name();
+    se.update();
+    assert.deepEqual(calls, [['Default', 6, 'Enter a name']]);
+    assert.deepEqual([e.edit._name, se.ok, e.edit.y], ['Nova', 1, 300], 'typed, confirmed, box not moved');
+  } finally {
+    globalThis.__drNative = prevNative;
+  }
+  console.log('[PASS] Switch keyboard for keyboard-only name screens');
+}
+
+// --- Per-character font fallback (glyph-fallback.ts)
+{
+  // a minimal font: one cmap (format 4) mapping 'A'..'Z' and ' ' to glyphs
+  const segs = [[0x20, 0x20], [0x41, 0x5a], [0xffff, 0xffff]];
+  const segX2 = segs.length * 2;
+  const sub = new DataView(new ArrayBuffer(16 + segX2 * 4));
+  sub.setUint16(0, 4); sub.setUint16(2, sub.byteLength); sub.setUint16(6, segX2);
+  segs.forEach(([st, en], k) => {
+    sub.setUint16(14 + k * 2, en);
+    sub.setUint16(16 + segX2 + k * 2, st);
+    sub.setUint16(16 + segX2 * 2 + k * 2, en === 0xffff ? 1 : 1); // idDelta 1 -> glyph = code + 1
+  });
+  const cmapHead = 4 + 8;
+  const font = new DataView(new ArrayBuffer(12 + 16 + cmapHead + sub.byteLength));
+  font.setUint32(0, 0x00010000); font.setUint16(4, 1);
+  font.setUint32(12, 0x636d6170); font.setUint32(20, 28); font.setUint32(24, cmapHead + sub.byteLength);
+  font.setUint16(28 + 2, 1); font.setUint16(28 + 4, 3); font.setUint16(28 + 6, 1); font.setUint32(28 + 8, cmapHead);
+  new Uint8Array(font.buffer, 28 + cmapHead).set(new Uint8Array(sub.buffer));
+  const cov = mod.readFontCoverage(font.buffer);
+  const has = (cp) => (cov.bmp[cp >> 3] & (1 << (cp & 7))) !== 0;
+  assert.ok(has(0x41) && has(0x5a) && has(0x20), 'mapped characters');
+  assert.ok(!has(0x61) && !has(0xffe5), 'unmapped characters');
+
+  assert.deepEqual(mod.parseCanvasFont('italic bold 28px "TestLatin", sans-serif'), { prefix: 'italic bold 28px ', primary: 'testlatin' });
+
+  // fake canvas: every character is 10px wide; fillText records (text, x, font)
+  const drawn = [];
+  class FakeCtx {
+    constructor() { this.font = '20px TestLatin'; this.textAlign = 'left'; this.stack = []; this.tx = 0; this.sx = 1; }
+    save() { this.stack.push([this.font, this.textAlign, this.tx, this.sx]); }
+    restore() { [this.font, this.textAlign, this.tx, this.sx] = this.stack.pop(); }
+    translate(x) { this.tx += x * this.sx; }
+    scale(x) { this.sx *= x; }
+    fillText(text, x) { drawn.push([text, this.tx + x * this.sx, this.font]); }
+    strokeText(text, x) { drawn.push(['stroke:' + text, this.tx + x * this.sx, this.font]); }
+    measureText(text) { return { width: Array.from(text).length * 10, actualBoundingBoxAscent: 7 }; }
+  }
+  class FakeFontFace { constructor(family, data) { this.family = family; this.data = data; } }
+  const prevFF = globalThis.FontFace;
+  const prevCtx = globalThis.CanvasRenderingContext2D;
+  globalThis.FontFace = FakeFontFace;
+  globalThis.CanvasRenderingContext2D = FakeCtx;
+  try {
+    const logs = [];
+    assert.ok(mod.installGlyphFallback((m) => logs.push(m)));
+    const face = new globalThis.FontFace('TestLatin', font.buffer);
+    assert.ok(face instanceof FakeFontFace, 'FontFace still constructs the native face');
+    const ctx = new FakeCtx();
+    ctx.fillText('ABC', 5, 0);
+    assert.deepEqual(drawn.pop(), ['ABC', 5, '20px TestLatin'], 'covered text is drawn as before');
+    ctx.fillText('AB 100￥', 0, 0);
+    assert.deepEqual(drawn.splice(0), [['AB ', 0, '20px TestLatin'], ['100￥', 30, '20px system-ui']],
+      'missing characters are drawn with the system font, right after the rest');
+    assert.equal(ctx.font, '20px TestLatin', 'font restored');
+    ctx.textAlign = 'right';
+    ctx.fillText('A￥', 100, 0);
+    assert.deepEqual(drawn.splice(0).map((d) => d[1]), [80, 90], 'right alignment uses the whole width');
+    ctx.textAlign = 'left';
+    ctx.fillText('AAAA￥', 0, 0, 25);
+    assert.ok(Math.abs(drawn.splice(0)[1][1] - 20) < 1e-9, 'maxWidth squeezes all runs together');
+    ctx.fillText('ＡＢ', 0, 0);
+    assert.deepEqual(drawn.pop(), ['AB', 0, '20px TestLatin'], 'full-width letters drawn as the ASCII ones the font has');
+    assert.equal(ctx.measureText('A￥').width, 20);
+    assert.equal(ctx.measureText('A￥').actualBoundingBoxAscent, 7);
+    assert.match(logs[0], /drawn with the Switch system font/);
+  } finally {
+    globalThis.FontFace = prevFF;
+    globalThis.CanvasRenderingContext2D = prevCtx;
+  }
+  console.log('[PASS] Per-character font fallback');
+}
+
+// --- MadeWithMv splash: gotoTitleOrTest runs once per splash while the scene changes
+{
+  let calls = 0;
+  let changing = false;
+  class Scene_Splash { gotoTitleOrTest() { calls++; changing = true; } }
+  const rt = { Scene_Splash, SceneManager: { isSceneChanging: () => changing } };
+  assert.ok(mod.installSplashOnce(rt));
+  const sc = new Scene_Splash();
+  for (let i = 0; i < 30; i++) sc.gotoTitleOrTest();
+  assert.equal(calls, 1, 'once while the scene is changing');
+  changing = false;
+  sc.gotoTitleOrTest();
+  assert.equal(calls, 2, 'runs again if the change did not happen');
+  console.log('[PASS] MadeWithMv splash runs gotoTitleOrTest once');
+}
+
+// --- KMS_Minimap: walkable area in one pass
+{
+  const ops = [];
+  const ctx = {
+    save() { ops.push('save'); }, restore() { ops.push('restore'); }, beginPath() { ops.push('begin'); },
+    rect(x, y, w, h) { ops.push(`rect ${x},${y},${w},${h}`); }, fill() { ops.push(`fill ${this.fillStyle}`); },
+  };
+  class Bitmap {
+    constructor() { this._context = ctx; this.dirty = 0; this.direct = 0; }
+    fillRect() { this.direct++; }
+    _setDirty() { this.dirty++; }
+  }
+  function Sprite_Minimap() {}
+  Sprite_Minimap.prototype.drawMapForeground = function (bitmap) {
+    bitmap.fillRect(0, 0, 4, 4, 'red'); bitmap.fillRect(4, 0, 3, 4, 'blue'); bitmap.fillRect(8, 0, 4, 3, 'red');
+  };
+  const rt = { Sprite_Minimap };
+  assert.ok(mod.installBatchedMinimap(rt));
+  assert.equal(mod.installBatchedMinimap(rt), false);
+  const bmp = new Bitmap();
+  new Sprite_Minimap().drawMapForeground(bmp);
+  assert.deepEqual(ops, ['save', 'begin', 'rect 0,0,4,4', 'rect 8,0,4,3', 'fill red', 'begin', 'rect 4,0,3,4', 'fill blue', 'restore']);
+  assert.deepEqual([bmp.direct, bmp.dirty, Object.prototype.hasOwnProperty.call(bmp, 'fillRect')], [0, 1, false]);
+  console.log('[PASS] KMS_Minimap walkable area in one pass');
+}
+
+// --- PluginCommonBase: plugin parameters without repeated conversion
+{
+  const make = () => {
+    let vars = { 3: 42 };
+    class PluginParam {
+      constructor(parameter) { this._parameter = parameter; for (const k in parameter) this._createAccessor(k); }
+      _createAccessor(name) {
+        Object.defineProperty(this, name, { get() { return this._convert(this._param(name), name); }, configurable: true });
+      }
+      _convert(param, paramName) {
+        if (this._isStruct(param) || this._isStructArray(param)) return param;
+        else if (Array.isArray(param)) return param.map((p) => this._convert(p, paramName));
+        if (!PluginManagerEx.findTextParamSuffixList().some((regExp) => paramName.match(regExp))) {
+          return PluginManagerEx.convertVariables(param);
+        }
+        return String(param);
+      }
+      _isStructArray(param) { return Array.isArray(param) && (param.length === 0 || this._isStruct(param[0])); }
+      _isStruct(param) { return Object.prototype.toString.call(param) === '[object Object]'; }
+      _param(name) { return this._parameter[name]; }
+    }
+    class PluginManagerEx {
+      static convertVariables(text) {
+        if (text !== String(text)) return text;
+        text = this.convertEscapeCharacters(text);
+        if (text === 'true') return true;
+        if (text === 'false') return false;
+        if (Number(text) === parseFloat(text)) return parseFloat(text);
+        return text;
+      }
+      static convertEscapeCharacters(text) {
+        text = text.replace(/\\/g, '\x1b');
+        return text.replace(/\x1bV\[(\d+)]/gi, (_, n) => vars[n]);
+      }
+      static findTextParamSuffixList() { return [/text$/gi, /name$/gi]; }
+      static createParameter() { return new PluginParam({}); }
+    }
+    const params = new PluginParam({
+      Num: 5, Flag: true, Str: '12.5', Word: 'abc', Bool: 'false', Var: '\\V[3]', HelpText: '007', Nil: null,
+      List: ['1', 'x'], Struct: { a: 1 },
+    });
+    return { PluginManagerEx, params, setVar: (v) => { vars = { 3: v }; } };
+  };
+  const read = (p) => ['Num', 'Flag', 'Str', 'Word', 'Bool', 'Var', 'HelpText', 'Nil', 'List', 'Struct'].map((k) => p[k]);
+  const a = make();
+  const expected = read(a.params);
+  const b = make();
+  assert.ok(mod.installPluginParamFastPaths({ PluginManagerEx: b.PluginManagerEx }));
+  assert.equal(mod.installPluginParamFastPaths({ PluginManagerEx: b.PluginManagerEx }), false);
+  assert.deepEqual(read(b.params), expected, 'same values');
+  assert.deepEqual(read(b.params), expected, 'same values from the cache');
+  b.setVar(7);
+  assert.equal(b.params.Var, 7, 'escape codes are converted on every read');
+  assert.equal(b.PluginManagerEx.convertEscapeCharacters('plain'), 'plain');
+  console.log('[PASS] PluginCommonBase parameters without repeated conversion');
+}
+
+// --- HTML pop-up dialogs (alert/confirm) do not freeze the game
+{
+  const logs = [];
+  const g = {
+    alert(msg) { return DialogManager.enqueue({ msg }); },
+    confirm: function nativeLike(msg) { return true; },
+  };
+  const DialogManager = { enqueue() { throw new Error('would stop the scene'); } };
+  assert.deepEqual(mod.replaceHtmlDialogs(g, (m) => logs.push(m)), ['alert']);
+  const r = g.alert('Failed to load file: img/x.png');
+  assert.ok(r instanceof Promise);
+  assert.deepEqual(logs, ['[alert] Failed to load file: img/x.png']);
+  assert.equal(g.confirm('ok?'), true, 'plain confirm stays');
+  assert.deepEqual(mod.replaceHtmlDialogs(g, () => {}), [], 'only once');
+  console.log('[PASS] HTML pop-up dialogs go to the log');
+}
+
+// --- DOM elements: querySelector, classList
+{
+  mod.createBrowserHost({ readText: () => null, exists: () => false }, (_p, s) => s, { width: 1280, height: 720, getContext: () => null }, { enableWebGL: false });
+  const doc = globalThis.document;
+  const root = doc.createElement('div');
+  root.id = 'loading-root';
+  const wrap = doc.createElement('div');
+  wrap.className = 'wrap big';
+  const text = doc.createElement('div');
+  text.className = 'loading-text';
+  wrap.appendChild(text);
+  root.appendChild(wrap);
+  doc.body.appendChild(root);
+  assert.equal(root.querySelector('.loading-text'), text);
+  assert.equal(root.querySelector('div.wrap.big'), wrap);
+  assert.equal(root.querySelector('.wrap .loading-text'), text);
+  assert.equal(root.querySelector('.missing'), null);
+  assert.equal(doc.querySelector('.loading-text'), text);
+  root.classList.add('show');
+  assert.ok(root.classList.contains('show') && root.matches('#loading-root.show'));
+  root.classList.remove('show');
+  assert.equal(root.className, '');
+  console.log('[PASS] DOM elements: querySelector and classList');
+}
+
+// --- video: src = "" + load() stops it (no reload from a <source> child)
+{
+  mod.createBrowserHost({ readText: () => null, exists: () => false, resolvePath: () => null }, (_p, s) => s, { width: 1280, height: 720, getContext: () => null }, { enableWebGL: false });
+  const doc = globalThis.document;
+  const events = [];
+  const v = doc.createElement('video');
+  const src = doc.createElement('source');
+  src.src = 'movies/a.webm';
+  v.appendChild(src);
+  v.load();
+  await new Promise((r) => setTimeout(r, 20));
+  v.addEventListener('loadedmetadata', () => events.push('meta'));
+  v.src = '';
+  v.load();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(events, [], 'a cleared video does not load its <source> again');
+  assert.equal(v.played.length, 0);
+  console.log('[PASS] Cleared videos stay stopped');
+}
+
+// --- Stick mouse (MV/MZ): a stick moves the TouchInput pointer
+{
+  const sm = mod.stickMouse;
+  const ev = [];
+  const TouchInput = {
+    _onTrigger: (x, y) => ev.push(['trigger', x, y]), _onRelease: (x, y) => ev.push(['release', x, y]),
+    _onMove: (x, y) => ev.push(['move', x, y]), _onHover: (x, y) => ev.push(['hover', x, y]),
+    _onCancel: (x, y) => ev.push(['cancel', x, y]),
+  };
+  const pad = (axes, pressed = []) => ({ index: 0, connected: true, axes,
+    buttons: Array.from({ length: 16 }, (_, i) => ({ pressed: pressed.includes(i), value: pressed.includes(i) ? 1 : 0 })) });
+  mod.configureStickMouse('mouse', undefined);
+  assert.equal(sm.mode, 'right');
+  sm.x = -1;
+  mod.updateStickMouse(sm, pad([0, 0, 0, 0]), 800, 600, TouchInput);
+  assert.deepEqual([sm.x, sm.y], [400, 300], 'starts in the middle');
+  mod.updateStickMouse(sm, pad([0, 0, 1, 0]), 800, 600, TouchInput);
+  assert.ok(sm.x > 400 && ev.at(-1)[0] === 'hover', 'right stick moves the pointer (hover)');
+  mod.updateStickMouse(sm, pad([0, 0, 0, 0], [5]), 800, 600, TouchInput);
+  assert.equal(ev.at(-1)[0], 'trigger', 'R clicks');
+  mod.updateStickMouse(sm, pad([0, 0, 0, 1], [5]), 800, 600, TouchInput);
+  assert.equal(ev.at(-1)[0], 'move', 'drag while held');
+  mod.updateStickMouse(sm, pad([0, 0, 0, 0]), 800, 600, TouchInput);
+  assert.equal(ev.at(-1)[0], 'release');
+  mod.updateStickMouse(sm, pad([0, 0, 0, 0], [6]), 800, 600, TouchInput);
+  assert.equal(ev.at(-1)[0], 'cancel', 'ZL right-clicks');
+  const before = sm.precise;
+  mod.updateStickMouse(sm, pad([0, 0, 0, 0], [7]), 800, 600, TouchInput);
+  assert.equal(sm.precise, !before, 'ZR toggles the speed');
+  const r = mod.updateStickMouse(sm, pad([0, 0, 0, 0], [11]), 800, 600, TouchInput);
+  assert.ok(r.toggledHidden && sm.hidden, 'R3 hides the pointer');
+  const masked = mod.maskGamepadForMouse(sm, pad([0.5, 0.5, 1, 1], [1, 5, 6, 7, 11]));
+  assert.deepEqual(masked.buttons.map((b) => b.pressed).slice(0, 12), [false, true, false, false, false, false, false, false, false, false, false, false]);
+  assert.deepEqual(masked.axes, [0.5, 0.5, 0, 0], 'right stick mode: the game keeps the left stick');
+  mod.configureStickMouse('mouse-left', 'hidden');
+  assert.deepEqual([sm.mode, sm.hidden], ['left', true]);
+  assert.deepEqual(mod.maskGamepadForMouse(sm, pad([0.5, 0.5, 1, 1])).axes, [0, 0, 1, 1]);
+  mod.configureStickMouse(undefined, undefined);
+  assert.equal(mod.maskGamepadForMouse(sm, pad([0.5, 0, 0, 0])).axes[0], 0.5, 'off: untouched');
+  // the position also reaches _onMouseMove (Drill plugins read their pointer from it); clicks stay direct
+  const prevG = globalThis.Graphics;
+  globalThis.Graphics = { pageToCanvasX: (p) => Math.round((p - 240) / 1.5), pageToCanvasY: (p) => Math.round(p / 1.5) };
+  const got = [];
+  const TI2 = {
+    _onMouseMove: (e) => got.push(['move', globalThis.Graphics.pageToCanvasX(e.pageX), globalThis.Graphics.pageToCanvasY(e.pageY)]),
+    _onMouseDown: () => got.push(['dom-down']),
+    _onTrigger: () => got.push(['trigger']),
+    _onRelease: () => got.push(['release']),
+    _onHover: () => {},
+  };
+  try {
+    mod.configureStickMouse('mouse', undefined);
+    sm.x = 100; sm.y = 50;
+    mod.updateStickMouse(sm, pad([0, 0, 1, 0]), 800, 600, TI2);
+    assert.deepEqual(got.at(-1), ['move', Math.round(sm.x), Math.round(sm.y)], 'the game maps the event back to the pointer');
+    mod.updateStickMouse(sm, pad([0, 0, 0, 0], [5]), 800, 600, TI2);
+    assert.deepEqual(got.at(-1), ['trigger'], 'clicks go to TouchInput directly');
+    mod.updateStickMouse(sm, pad([0, 0, 0, 0]), 800, 600, TI2);
+    assert.deepEqual(got.at(-1), ['release']);
+    assert.ok(!got.some((g) => g[0] === 'dom-down'));
+    TI2.drill_COI_onLeftDown = () => got.push(['drill-left-down']);
+    TI2.drill_COI_onLeftUp = () => got.push(['drill-left-up']);
+    mod.updateStickMouse(sm, pad([0, 0, 0, 0], [5]), 800, 600, TI2);
+    mod.updateStickMouse(sm, pad([0, 0, 0, 0]), 800, 600, TI2);
+    assert.deepEqual(got.filter((g) => g[0] !== 'move').slice(-4).map((g) => g[0]), ['trigger', 'drill-left-down', 'release', 'drill-left-up'], 'Drill_CoreOfInput sees the button');
+  } finally {
+    globalThis.Graphics = prevG;
+    mod.configureStickMouse(undefined, undefined);
+  }
+  console.log('[PASS] Stick mouse for MV/MZ');
+}
+
+// --- APNG frames from the native decoder, as PixiApngAndGif builds them
+{
+  function PixiApngAndGif() {}
+  let jsCalls = 0;
+  PixiApngAndGif.prototype.apngResourceToTextures = () => { jsCalls++; return { delayTimes: [1], textures: ['js'] }; };
+  const drawn = [];
+  const doc = { createElement: () => ({ getContext: () => ({
+    createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData: (img) => drawn.push(Array.from(img.data.slice(0, 4))),
+  }) }) };
+  class Texture { constructor(base, rect) { this.base = base; this.rect = rect; } }
+  const PIXI = { Texture, Rectangle: class { constructor(x, y, w, h) { Object.assign(this, { x, y, w, h }); } },
+    BaseTexture: { fromCanvas: (c) => ({ canvas: c }) } };
+  const rgba = new Uint8Array(2 * 1 * 4 * 2);
+  rgba.set([1, 2, 3, 4], 0); rgba.set([9, 8, 7, 6], 8);
+  let fail = false;
+  const rt = { PixiApngAndGif, PIXI, document: doc, __drNative: { apngDecode: () => (fail ? null : { width: 2, height: 1, delays: [40, 80], rgba: rgba.buffer }) } };
+  assert.ok(mod.installNativeApng(rt));
+  const r = new PixiApngAndGif().apngResourceToTextures({ data: new ArrayBuffer(8) });
+  assert.deepEqual(r.delayTimes, [40, 80]);
+  assert.equal(r.textures.length, 2);
+  assert.deepEqual(drawn, [[1, 2, 3, 4], [9, 8, 7, 6]], 'each frame gets its own pixels');
+  assert.equal(r.textures[1].rect.w, 2);
+  fail = true;
+  assert.deepEqual(new PixiApngAndGif().apngResourceToTextures({ data: new ArrayBuffer(8) }).textures, ['js'], 'falls back');
+  assert.equal(jsCalls, 1);
+  console.log('[PASS] Native APNG frames');
+}
+
+// --- Plugin scripts: all files read ahead, run in order
+{
+  const events = [];
+  const enc = new TextEncoder();
+  const files = { 'js/plugins/A.js': 'globalThis.__drOrder.push("A")', 'js/plugins/B.js': 'globalThis.__drOrder.push("B")', 'js/plugins/C.js': 'globalThis.__drOrder.push("C")' };
+  const delays = { 'js/plugins/A.js': 30, 'js/plugins/B.js': 5, 'js/plugins/C.js': 1 };
+  const assets = {
+    readText: () => null, exists: () => true, resolvePath: () => null,
+    read: (p) => { events.push(`read:${p.split('/').pop()}`); return new Promise((r) => setTimeout(() => r(enc.encode(files[p])), delays[p])); },
+  };
+  globalThis.__drOrder = [];
+  const host = mod.createBrowserHost(assets, (_p, s) => s, { width: 1280, height: 720, getContext: () => null }, { enableWebGL: false });
+  const jobs = ['js/plugins/A.js', 'js/plugins/B.js', 'js/plugins/C.js'].map((p) => host.loadScript(p));
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(events, ['read:A.js', 'read:B.js', 'read:C.js'], 'every read starts before the first script ran');
+  await Promise.all(jobs);
+  assert.deepEqual(globalThis.__drOrder, ['A', 'B', 'C'], 'scripts still run in order');
+  delete globalThis.__drOrder;
+  // UTF-16 scripts with a BOM
+  const text = 'globalThis.__drU16 = "äöü✓";';
+  const le = new Uint8Array(2 + text.length * 2); le[0] = 0xff; le[1] = 0xfe;
+  for (let k = 0; k < text.length; k++) { le[2 + k * 2] = text.charCodeAt(k) & 255; le[3 + k * 2] = text.charCodeAt(k) >> 8; }
+  files['js/plugins/U.js'] = null;
+  const host2 = mod.createBrowserHost({ ...assets, read: async () => le }, (_p, s) => s, { width: 1280, height: 720, getContext: () => null }, { enableWebGL: false });
+  await host2.loadScript('js/plugins/U.js');
+  assert.equal(globalThis.__drU16, 'äöü✓', 'UTF-16LE script decoded');
+  delete globalThis.__drU16;
+  console.log('[PASS] Plugin scripts read ahead, run in order');
+}
+
+// --- Asset paths: found paths remembered, "missing" only in folders games never write to
+{
+  const files = new Set(['sdmc:/g/www/img/a.png', 'sdmc:/g/www/save/x.rpgsave']);
+  let stats = 0;
+  const sw = {
+    statSync: (p) => { stats++; return files.has(p) ? {} : null; },
+    readDirSync: () => [],
+    readFileSync: () => null,
+    readFile: async (p) => (files.has(p) ? new ArrayBuffer(1) : null),
+  };
+  const r = mod.createAssetReader('sdmc:/g/www', sw);
+  stats = 0;
+  assert.ok(r.exists('img/a.png'));
+  const afterFirst = stats;
+  assert.ok(r.exists('img/a.png') && r.exists('IMG/A.png'));
+  assert.equal(stats, afterFirst, 'a found path is remembered');
+  assert.ok(!r.exists('img/b.rpgmvp'));
+  const afterMiss = stats;
+  assert.ok(!r.exists('img/b.rpgmvp'));
+  assert.equal(stats, afterMiss, 'missing image remembered');
+  assert.equal(await r.read('img/b.rpgmvp'), null);
+  assert.ok(!r.exists('save/new.rpgsave'));
+  files.add('sdmc:/g/www/save/new.rpgsave');
+  assert.ok(r.exists('save/new.rpgsave'), 'a save that appears later is found');
+  console.log('[PASS] Asset path cache');
+}
+
+// --- MZ saves: native zlib packing (same format as pako) and backup recovery
+{
+  const zlib = await import('node:zlib');
+  const SM = {
+    jsonToZip(json) { return Promise.resolve('pako.deflate' && 'js:' + json); },
+    zipToJson(zip) { return Promise.resolve('pako.inflate' && zip.slice(3)); },
+  };
+  // the stock functions mention pako.deflate / pako.inflate
+  SM.jsonToZip = new Function('json', 'return Promise.resolve(typeof pako === "undefined" ? "js:" + json : pako.deflate(json))');
+  SM.zipToJson = new Function('zip', 'return Promise.resolve(typeof pako === "undefined" ? zip.slice(3) : pako.inflate(zip))');
+  assert.ok(mod.installMzNativeSaveZip({ StorageManager: SM }));
+  const json = JSON.stringify({ name: 'Härø ✓', n: [1, 2, 3], big: 'x'.repeat(5000) });
+  const zip = await SM.jsonToZip(json);
+  const bytes = mod.binaryStringToBytes(zip);
+  assert.equal(bytes[0], 0x78, 'zlib header, like pako');
+  assert.equal(zlib.inflateSync(Buffer.from(bytes)).toString('utf8'), json, 'readable by any zlib (pako on PC)');
+  assert.equal(await SM.zipToJson(zip), json, 'round trip');
+  const fromPc = mod.bytesToBinaryString(new Uint8Array(zlib.deflateSync(Buffer.from(json, 'utf8'), { level: 1 })));
+  assert.equal(await SM.zipToJson(fromPc), json, 'a PC save loads');
+  assert.equal(await SM.zipToJson(''), 'null');
+  // recovery: a cut-off save next to its backup
+  const files = new Map([
+    ['sdmc:/g/save/file1.rmmzsave', new ArrayBuffer(0)],
+    ['sdmc:/g/save/file1.rmmzsave_', new TextEncoder().encode('good').buffer],
+    ['sdmc:/g/save/file2.rmmzsave', new TextEncoder().encode('fine').buffer],
+    ['sdmc:/g/save/file2.rmmzsave_', new TextEncoder().encode('older').buffer],
+  ]);
+  const fsw = {
+    readDirSync: () => [...files.keys()].map((k) => k.split('/').pop()),
+    readFileSync: (p) => files.get(p) ?? null,
+    writeFileSync: (p, d) => files.set(p, d),
+    removeSync: (p) => files.delete(p),
+  };
+  const restored = mod.recoverMzSaveBackups('sdmc:/g/save/', { inflate: (t) => { if (t !== 'fine' && t !== 'good') throw new Error('bad'); return t; } }, undefined, fsw);
+  assert.deepEqual(restored, ['file1.rmmzsave']);
+  assert.equal(new TextDecoder().decode(files.get('sdmc:/g/save/file1.rmmzsave')), 'good');
+  assert.ok(!files.has('sdmc:/g/save/file1.rmmzsave_'));
+  assert.equal(new TextDecoder().decode(files.get('sdmc:/g/save/file2.rmmzsave')), 'fine', 'a good save is kept');
+  // MZ text caches: the older half goes, not everything
+  const m = new Map([[1, 'a'], [2, 'b'], [3, 'c'], [4, 'd']]);
+  mod.dropOldestHalf(m);
+  assert.deepEqual([...m.keys()], [3, 4]);
+  console.log('[PASS] MZ saves: native packing and backup recovery');
+}
+
+// --- native zlib helper: used when there, JavaScript when not
+{
+  const zlib = await import('node:zlib');
+  const prev = globalThis.__drNative;
+  const text = new TextEncoder().encode('Native zlib ✓ '.repeat(500));
+  assert.equal(mod.nativeInflate(zlib.deflateSync(text)), null, 'no helper: null');
+  const calls = [];
+  globalThis.__drNative = {
+    ...(prev || {}),
+    zlibInflate: (b, mode) => {
+      calls.push(['inflate', mode]);
+      try {
+        const buf = Buffer.from(b);
+        const out = mode === 1 ? zlib.inflateRawSync(buf) : mode === 2 ? zlib.gunzipSync(buf) : mode === 0 ? zlib.inflateSync(buf) : zlib.unzipSync(buf);
+        return new Uint8Array(out);
+      } catch { return null; }
+    },
+    zlibDeflate: (b, level, mode) => {
+      calls.push(['deflate', level, mode]);
+      const buf = Buffer.from(b);
+      return new Uint8Array(mode === 1 ? zlib.deflateRawSync(buf, { level }) : mode === 2 ? zlib.gzipSync(buf, { level }) : zlib.deflateSync(buf, { level }));
+    },
+  };
+  try {
+    assert.ok(mod.hasNativeZlib());
+    assert.deepEqual(mod.nativeInflate(zlib.gzipSync(text)), text, 'auto mode reads gzip');
+    assert.equal(mod.nativeInflate(new Uint8Array([1, 2, 3]), 'zlib'), null, 'bad data: null');
+    // MZ saves pack with zlib level 1, synchronously
+    const SM = {
+      jsonToZip: new Function('json', 'return Promise.resolve(pako.deflate(json))'),
+      zipToJson: new Function('zip', 'return Promise.resolve(pako.inflate(zip))'),
+    };
+    assert.ok(mod.installMzNativeSaveZip({ StorageManager: SM }));
+    calls.length = 0;
+    const json = JSON.stringify({ a: 'Härø', b: [1, 2, 3] });
+    const zip = await SM.jsonToZip(json);
+    assert.deepEqual(calls[0], ['deflate', 1, 0], 'native deflate, level 1 like MZ');
+    assert.equal(await SM.zipToJson(zip), json);
+    assert.equal(calls[1][0], 'inflate');
+  } finally {
+    globalThis.__drNative = prev;
+  }
+  console.log('[PASS] Native zlib helper');
 }
 
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

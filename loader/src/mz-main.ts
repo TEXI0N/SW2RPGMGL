@@ -13,6 +13,8 @@ import { discoverGames, inspectSingleMzGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
 import { installButtonMap } from './button-map';
 import { installHiResText } from './hires-text';
+import { installNameKeyboard } from './name-keyboard';
+import { configureStickMouse, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse, stickMouseHooks } from './stick-mouse';
 import {
   errorText,
   SW2RPGMGL_VERSION,
@@ -57,12 +59,6 @@ async function launchMzGame(
 ): Promise<void> {
   setAdvancedLog(game.config.log === 'advanced');
   const assets = createAssetReader(game.wwwRoot, sw);
-  logGameDiagnostics(sw, game, assets, {
-    rendererMode: 'Hardware WebGL2 (OunceVK ES3)',
-    displayMode: game.config.displayMode ?? 'fit',
-    filterMode: game.config.filterMode ?? 'auto',
-  });
-
   installAsmNative(globalThis);
   const scriptPreparer = createMzScriptPreparer(game.config.skipPlugins);
   const host = createBrowserHost(assets, scriptPreparer, screen, {
@@ -70,6 +66,22 @@ async function launchMzGame(
     displayMode: game.config.displayMode ?? 'fit',
     filterMode: game.config.filterMode ?? 'auto',
     enableWebGL: true,
+  });
+
+  // The loading screen first: the screen stayed black while the game folder was indexed for the diagnostics
+  const gl = host.ensureWebGLContext();
+  const splash = createWebGLSplash(
+    gl,
+    `SW2RPGMGL v${SW2RPGMGL_VERSION}  •  RPG Maker MZ (kaiHEN / OunceVK WebGL2)`,
+    '#3dd6a5',
+  );
+  await splash?.draw(game.title, 0.02, 'Starting...', game.gameDir);
+  log(`[boot] loading screen shown`);
+
+  logGameDiagnostics(sw, game, assets, {
+    rendererMode: 'Hardware WebGL2 (OunceVK ES3)',
+    displayMode: game.config.displayMode ?? 'fit',
+    filterMode: game.config.filterMode ?? 'auto',
   });
 
   let exitingGame = false;
@@ -81,13 +93,6 @@ async function launchMzGame(
   };
   (globalThis as any).close = exitGameCleanly;
 
-  // Bring up WebGL2 immediately so we can show the loading screen from 0% -> 100%
-  const gl = host.ensureWebGLContext();
-  const splash = createWebGLSplash(
-    gl,
-    `SW2RPGMGL v${SW2RPGMGL_VERSION}  •  RPG Maker MZ (kaiHEN / OunceVK WebGL2)`,
-    '#3dd6a5',
-  );
   await splash?.draw(game.title, 0.06, 'Initializing Switch 2 MZ runtime (WebGL2)...', game.gameDir);
 
   const runtime = globalThis as any;
@@ -148,6 +153,12 @@ async function launchMzGame(
   logRuntimeDiagnostics(runtime, { skippedScripts: host.getSkippedScripts?.() });
   installButtonMap(runtime, game.config.buttons, log, game.config.keys);
   if (game.config.sharpText !== false) installHiResText(runtime, log);
+  installNameKeyboard(runtime, log);
+  configureStickMouse(game.config.input, game.config.pointer);
+  stickMouseHooks.saveSettings = () => { saveStickMouseSettings(game.gameDir, stickMouse, log); };
+  if (stickMouse.mode !== 'off') {
+    log(`[input] ${STICK_MOUSE_LABELS[stickMouse.mode]}${stickMouse.hidden ? ', pointer hidden' : ''}`);
+  }
   const input = createInputBridge();
   let fatalShown = false;
   installMzCompat(runtime, host, input, game, {
