@@ -155,14 +155,34 @@ export function installSdSaves(
     }
   } catch { /* ignore */ }
 
+  const ensuredDirs = new Set<string>([cleanDir]);
   const atomicWrite = (path: string, content: string): void => {
     const slash = path.lastIndexOf('/');
-    if (slash > 0) ensureDir(sw, path.slice(0, slash));
+    if (slash > 0) {
+      const dir = path.slice(0, slash);
+      if (!ensuredDirs.has(dir)) {
+        ensureDir(sw, dir);
+        ensuredDirs.add(dir);
+      }
+    }
     const journal = `${path}.journal`;
-    const prev = readText(path);
-    if (prev !== null) sw.writeFileSync(journal, prev);
+    const hadPrev = existsFile(path);
+    if (hadPrev) {
+      if (typeof (sw as any).renameSync === 'function') {
+        try {
+          removeFile(journal);
+          (sw as any).renameSync(path, journal);
+        } catch {
+          const prev = readText(path);
+          if (prev !== null) sw.writeFileSync(journal, prev);
+        }
+      } else {
+        const prev = readText(path);
+        if (prev !== null) sw.writeFileSync(journal, prev);
+      }
+    }
     sw.writeFileSync(path, content);
-    if (prev !== null) removeFile(journal);
+    if (hadPrev) removeFile(journal);
   };
 
   let globalCache: string | null | undefined = undefined;

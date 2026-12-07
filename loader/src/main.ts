@@ -3,7 +3,7 @@
  * Runs under nx.js compiled with ounce-devkit (libounce + OunceVK + libkaihen).
  */
 import { createAssetReader } from './assets';
-import { createBrowserHost, installFontLeakGuard } from './browser-host';
+import { createBrowserHost, installFontLeakGuard, setNativeScripts } from './browser-host';
 import { runGameSelect } from './game-select';
 import { discoverGames, engineFullLabel, findMkxpzNroPath, inspectSingleMvGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
@@ -219,6 +219,7 @@ async function launchGame(
   setAdvancedLog(game.config.log === 'advanced');
   const assets = createAssetReader(game.wwwRoot, sw);
   installAsmNative(globalThis);
+  setNativeScripts(game.config.nativeScripts !== false, log);
   const scriptPreparer = createScriptPreparer(game.config.skipPlugins);
   const host = createBrowserHost(assets, scriptPreparer, screen, {
     gameTitle: title,

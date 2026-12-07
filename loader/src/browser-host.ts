@@ -36,7 +36,50 @@ export interface ViewportRect {
   gh: number;
 }
 
-export type ScriptFilter = (path: string, source: string) => string | null;
+/**
+ * Prepares a game script before it runs; null skips it. `nativeGlobal`: the script runs as a real classic script
+ * (runGlobalScript), so the rewrites that only emulate <script> scoping under eval are not needed.
+ */
+export type ScriptFilter = (path: string, source: string, opts?: { nativeGlobal?: boolean }) => string | null;
+
+let nativeScriptsOff = false;
+
+/** "nativeScripts": false in sw2rpgmgl.json: the old eval loading, to compare a game both ways. */
+export function setNativeScripts(on: boolean, log?: (m: string) => void): void {
+  nativeScriptsOff = !on;
+  const available = typeof (globalThis as any).__drNative?.runGlobalScript === 'function';
+  log?.(`[scripts] ${on && available ? 'native classic scripts' : `eval with rewrites${on ? ' (runtime has no native runner)' : ' ("nativeScripts": false)'}`}`);
+}
+
+/** The runtime's classic-script runner (nxjs-switch2/source/pixels-switch.cc), or null on older runtimes. */
+function nativeScriptRunner(): ((source: string, url: string) => unknown) | null {
+  if (nativeScriptsOff) return null;
+  const fn = (globalThis as any).__drNative?.runGlobalScript;
+  return typeof fn === 'function' ? fn : null;
+}
+
+const TOP_LEVEL_CLASS_RE = /^class\s+([A-Za-z_$][\w$]*)/gm;
+
+/**
+ * Runs a game script in the global scope like a browser <script> tag: natively when the runtime can (top-level
+ * let / const / class shared with later scripts), else through an indirect eval (the preparer then rewrites
+ * those). Top-level classes also go on globalThis, as the eval rewrite did, for code that looks them up there.
+ */
+export function runGameScript(code: string, url: string): void {
+  const run = nativeScriptRunner();
+  if (!run) {
+    (0, eval)(`${code}\n//# sourceURL=${url}`);
+    return;
+  }
+  run(code, url);
+  TOP_LEVEL_CLASS_RE.lastIndex = 0;
+  const names = new Set<string>();
+  for (let m = TOP_LEVEL_CLASS_RE.exec(code); m; m = TOP_LEVEL_CLASS_RE.exec(code)) names.add(m[1]);
+  if (!names.size) return;
+  const exports = Array.from(names, (n) =>
+    `if (typeof ${n} === 'function' && !Object.prototype.hasOwnProperty.call(globalThis, '${n}')) globalThis.${n} = ${n};`);
+  try { run(exports.join('\n'), 'sw2rpgmgl:class-exports'); } catch { /* a name was not a global class */ }
+}
 
 export interface BrowserHost {
   loadScript(path: string): Promise<void>;
@@ -187,7 +230,35 @@ export function stripUndeclaredFontFamilies(font: string): string {
  *    like `OpenTypePixelFont.js` (`getFont(this.font)`) always see the exact family, size, and italic
  *    flags (even for virtual font families such as `rmmz-tinyfont` or `Tiny Pixel`).
  */
-const badFontsLogged = new Set<string>();
+const FONT_SIZE_PREFIX_RE = /^(.*?\d*\.?\d+(?:px|pt|em|rem|%)(?:\s*\/\s*\S+)?\s+)(.+)$/i;
+const GENERIC_FONT_FAMILIES = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui']);
+
+/**
+ * Font families nx.js cannot use ("invalid font face": a broken or too large font file), by lower-case name
+ * without quotes. They are dropped from later font strings, so the next family in the CSS list is used
+ * (it used to be the system font, and the failed load was retried and logged for every size).
+ */
+const badFontFamilies = new Set<string>();
+
+function fontFamilyKey(f: string): string {
+  return f.replace(/["']/g, '').trim().toLowerCase();
+}
+
+/** `font` without the families known to be unusable (the system font when none is left). */
+export function dropBadFontFamilies(font: string): string {
+  if (!badFontFamilies.size) return font;
+  const m = FONT_SIZE_PREFIX_RE.exec(font);
+  if (!m) return font;
+  const fams = m[2].split(',');
+  const kept = fams.filter((f) => !badFontFamilies.has(fontFamilyKey(f)));
+  if (kept.length === fams.length) return font;
+  return m[1] + (kept.length ? kept.join(',').trim() : 'sans-serif');
+}
+
+/** For tests: forget the unusable families. */
+export function resetBadFontFamilies(): void {
+  badFontFamilies.clear();
+}
 
 export function installFontLeakGuard(ctx: any): void {
   if (!ctx) return;
@@ -223,22 +294,38 @@ export function installFontLeakGuard(ctx: any): void {
             self.__drCssFont = raw;
             return;
           }
-          const clean = stripUndeclaredFontFamilies(raw.replace(
+          const clean = dropBadFontFamilies(stripUndeclaredFontFamilies(raw.replace(
             /\b(?:italic|oblique|bold|bolder|lighter|[1-9]00)\s+/gi,
             '',
-          ));
+          )));
           inNativeSetFont = true;
           try {
             origSetFont.call(this, clean);
           } catch (err) {
             // nx.js throws "invalid font face" when a registered font file cannot be used (a 20+ MB font in
-            // A Simple Life): draw with the system font instead of stopping the game.
-            const m = /^(.*?\d*\.?\d+(?:px|pt|em|rem|%)(?:\s*\/\s*\S+)?\s+)(.+)$/i.exec(clean);
-            if (!badFontsLogged.has(clean) && badFontsLogged.size < 10) {
-              badFontsLogged.add(clean);
-              log(`[fonts] font '${m ? m[2] : clean}' cannot be used (${String((err as any)?.message ?? err)}): system font instead`);
+            // A Simple Life): try the list's families one by one, remember the ones that fail, and use the
+            // system font only when none works.
+            const m = FONT_SIZE_PREFIX_RE.exec(clean);
+            const prefix = m ? m[1] : '16px ';
+            let ok = false;
+            for (const fam of m ? m[2].split(',').map((f) => f.trim()).filter(Boolean) : []) {
+              const key = fontFamilyKey(fam);
+              if (GENERIC_FONT_FAMILIES.has(key)) break; // the system font, below
+              try {
+                origSetFont.call(this, prefix + fam);
+                ok = true;
+                break;
+              } catch (famErr) {
+                if (!badFontFamilies.has(key)) {
+                  badFontFamilies.add(key);
+                  log(`[fonts] font '${fam.replace(/["']/g, '')}' cannot be used ` +
+                    `(${String((famErr as any)?.message ?? famErr ?? err)}): the next font of the list instead`);
+                }
+              }
             }
-            try { origSetFont.call(this, `${m ? m[1] : '16px '}sans-serif`); } catch { /* keep the previous font */ }
+            if (!ok) {
+              try { origSetFont.call(this, `${prefix}sans-serif`); } catch { /* keep the previous font */ }
+            }
           } finally {
             inNativeSetFont = false;
           }
@@ -1428,7 +1515,7 @@ export function createBrowserHost(
       }
       const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
       const source = decodeScriptBytes(bytes);
-      const prepared = filter(path, source);
+      const prepared = filter(path, source, { nativeGlobal: nativeScriptRunner() !== null });
       const tPrep = performance.now();
       scriptTimes.prepare += tPrep - tRead;
       if (tPrep - tRead > scriptTimes.slowestMs) {
@@ -1441,18 +1528,22 @@ export function createBrowserHost(
         return;
       }
       const scriptEl = new ScriptNode();
-      scriptEl.src = path;
+      try {
+        scriptEl.src = new URL(path, 'file:///index.html').href;
+      } catch {
+        scriptEl.src = `file:///${path.replace(/^\/+/, '')}`;
+      }
       const prevCurrentScript = document.currentScript;
       document.currentScript = scriptEl;
       const tRun = performance.now();
       try {
         try {
-          (0, eval)(`${prepared}\n//# sourceURL=${path}`);
+          runGameScript(prepared, path);
         } catch (firstErr) {
           if (firstErr instanceof SyntaxError && prepared.includes('\uFFFD')) {
             const sanitized = sanitizeShiftJisScript(prepared);
             log(`[script] retrying ${path} after Shift-JIS/non-UTF8 sanitization`);
-            (0, eval)(`${sanitized}\n//# sourceURL=${path}`);
+            runGameScript(sanitized, path);
           } else {
             throw firstErr;
           }
@@ -1612,7 +1703,7 @@ export function createBrowserHost(
           const inlineSource = child.textContent || child.innerHTML;
           if (inlineSource) {
             const vpath = child._url || 'inline-script.js';
-            const prepared = filter(vpath, inlineSource);
+            const prepared = filter(vpath, inlineSource, { nativeGlobal: nativeScriptRunner() !== null });
             if (prepared === null) {
               recordSkippedScript(vpath);
               child._fireLoad();
@@ -1621,12 +1712,12 @@ export function createBrowserHost(
               document.currentScript = child;
               try {
                 try {
-                  (0, eval)(`${prepared}\n//# sourceURL=${vpath}`);
+                  runGameScript(prepared, vpath);
                 } catch (firstErr) {
                   if (firstErr instanceof SyntaxError && prepared.includes('\uFFFD')) {
                     const sanitized = sanitizeShiftJisScript(prepared);
                     log(`[script] retrying ${vpath} after Shift-JIS/non-UTF8 sanitization`);
-                    (0, eval)(`${sanitized}\n//# sourceURL=${vpath}`);
+                    runGameScript(sanitized, vpath);
                   } else {
                     throw firstErr;
                   }
@@ -2135,6 +2226,16 @@ export function createBrowserHost(
         if (patternStack.length) activePattern = patternStack.pop()!;
         target.restore();
       };
+      const nativeFillRectRgba = (globalThis as any).__drNative?.fillRectRgba;
+      if (typeof nativeFillRectRgba === 'function') {
+        wrapper.__drFillRectRgba = (
+          x: number, y: number, w: number, h: number,
+          r: number, g: number, b: number, a: number,
+        ) => {
+          owner.revision++;
+          nativeFillRectRgba(target, x, y, w, h, r, g, b, a);
+        };
+      }
       wrapper.fillRect = (x: number, y: number, w: number, h: number) => {
         owner.revision++;
         if (activePattern) {
@@ -2809,6 +2910,116 @@ export function createBrowserHost(
     };
   }
 
+  // Lightweight Intl polyfill for V8 builds without ICU (`v8_enable_i18n_support=false`):
+  // prevents ReferenceError: Intl is not defined in MZ/MV plugins (announcements, timestamps, sorting, CJK).
+  if (typeof (globalThis as any).Intl === 'undefined') {
+    const defaultLoc = typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en-US';
+    const normLoc = (l?: any): string => (Array.isArray(l) ? String(l[0] || defaultLoc) : l ? String(l) : defaultLoc);
+    class NumberFormatShim {
+      private loc: string;
+      private opts: any;
+      constructor(locales?: any, options?: any) {
+        this.loc = normLoc(locales);
+        this.opts = options || {};
+      }
+      format(v: number): string {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return String(n);
+        const minF = typeof this.opts.minimumFractionDigits === 'number' ? this.opts.minimumFractionDigits : undefined;
+        const maxF = typeof this.opts.maximumFractionDigits === 'number' ? this.opts.maximumFractionDigits : undefined;
+        let s = maxF !== undefined ? n.toFixed(maxF) : (minF !== undefined ? n.toFixed(minF) : String(n));
+        if (this.opts.useGrouping !== false) {
+          const [intP, fracP] = s.split('.');
+          const grouped = intP.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+          s = fracP !== undefined ? `${grouped}.${fracP}` : grouped;
+        }
+        return s;
+      }
+      formatToParts(v: number): Array<{ type: string; value: string }> {
+        return [{ type: 'integer', value: this.format(v) }];
+      }
+      resolvedOptions() { return { locale: this.loc, ...this.opts }; }
+      static supportedLocalesOf(l: any) { return Array.isArray(l) ? l.slice() : l ? [String(l)] : []; }
+    }
+    class DateTimeFormatShim {
+      private loc: string;
+      private opts: any;
+      constructor(locales?: any, options?: any) {
+        this.loc = normLoc(locales);
+        this.opts = options || {};
+      }
+      format(date?: Date | number): string {
+        const d = date instanceof Date ? date : new Date(date ?? Date.now());
+        if (Number.isNaN(d.getTime())) return 'Invalid Date';
+        const pad = (x: number) => (x < 10 ? `0${x}` : String(x));
+        const y = d.getFullYear(), m = pad(d.getMonth() + 1), day = pad(d.getDate());
+        const hh = pad(d.getHours()), mm = pad(d.getMinutes()), ss = pad(d.getSeconds());
+        const hasTime = this.opts.hour || this.opts.minute || this.opts.second || this.opts.timeStyle;
+        const hasDate = this.opts.year || this.opts.month || this.opts.day || this.opts.dateStyle || !hasTime;
+        if (hasDate && hasTime) return `${y}-${m}-${day} ${hh}:${mm}:${ss}`;
+        if (hasTime) return `${hh}:${mm}:${ss}`;
+        return `${y}-${m}-${day}`;
+      }
+      formatToParts(date?: Date | number): Array<{ type: string; value: string }> {
+        return [{ type: 'literal', value: this.format(date) }];
+      }
+      resolvedOptions() { return { locale: this.loc, timeZone: 'UTC', ...this.opts }; }
+      static supportedLocalesOf(l: any) { return Array.isArray(l) ? l.slice() : l ? [String(l)] : []; }
+    }
+    class CollatorShim {
+      private loc: string;
+      private opts: any;
+      constructor(locales?: any, options?: any) {
+        this.loc = normLoc(locales);
+        this.opts = options || {};
+      }
+      compare(a: string, b: string): number {
+        const sa = String(a), sb = String(b);
+        return sa < sb ? -1 : sa > sb ? 1 : 0;
+      }
+      resolvedOptions() { return { locale: this.loc, ...this.opts }; }
+      static supportedLocalesOf(l: any) { return Array.isArray(l) ? l.slice() : l ? [String(l)] : []; }
+    }
+    class PluralRulesShim {
+      private loc: string;
+      constructor(locales?: any) { this.loc = normLoc(locales); }
+      select(n: number): string { return n === 1 ? 'one' : 'other'; }
+      resolvedOptions() { return { locale: this.loc }; }
+      static supportedLocalesOf(l: any) { return Array.isArray(l) ? l.slice() : l ? [String(l)] : []; }
+    }
+    class SegmenterShim {
+      private loc: string;
+      private opts: any;
+      constructor(locales?: any, options?: any) {
+        this.loc = normLoc(locales);
+        this.opts = options || {};
+      }
+      segment(input: string) {
+        const s = String(input ?? '');
+        const items: Array<{ segment: string; index: number; input: string; isWordLike: boolean }> = [];
+        let idx = 0;
+        for (const ch of s) {
+          items.push({ segment: ch, index: idx, input: s, isWordLike: /\S/.test(ch) });
+          idx += ch.length;
+        }
+        return {
+          [Symbol.iterator]: () => items[Symbol.iterator](),
+          containing(i: number) { return items.find((x) => i >= x.index && i < x.index + x.segment.length); },
+        };
+      }
+      resolvedOptions() { return { locale: this.loc, granularity: this.opts.granularity || 'grapheme' }; }
+      static supportedLocalesOf(l: any) { return Array.isArray(l) ? l.slice() : l ? [String(l)] : []; }
+    }
+    (globalThis as any).Intl = {
+      NumberFormat: NumberFormatShim,
+      DateTimeFormat: DateTimeFormatShim,
+      Collator: CollatorShim,
+      PluralRules: PluralRulesShim,
+      Segmenter: SegmenterShim,
+      getCanonicalLocales(l: any) { return Array.isArray(l) ? l.map(String) : l ? [String(l)] : []; },
+    };
+  }
+
   // Multi-encoding & stack-safe TextDecoder wrapper:
   // 1. nx.js's built-in TextDecoder throws `TypeError: Only "utf-8" decoding is supported` on 'utf-16le',
   //    'latin1', or uppercase 'UTF-8' (breaking Live2D `enc_lv2d.js`, etc.).
@@ -3316,6 +3527,112 @@ export function createBrowserHost(
         } catch {
           proto.createMediaStreamDestination = createMsdShim;
         }
+      }
+
+      // Passthrough shims for Web Audio nodes not yet implemented in nx.js
+      // (prevents unhandled rejections in plugins like Shiroin_UnderwaterBgm.js).
+      const makeStubAudioParam = (initial = 0) => ({
+        __drStubParam: true,
+        value: initial,
+        defaultValue: initial,
+        minValue: -3.4028235e38,
+        maxValue: 3.4028235e38,
+        automationRate: 'a-rate',
+        setValueAtTime(v: number) { this.value = Number(v); return this; },
+        linearRampToValueAtTime(v: number) { this.value = Number(v); return this; },
+        exponentialRampToValueAtTime(v: number) { this.value = Number(v); return this; },
+        setTargetAtTime(v: number) { this.value = Number(v); return this; },
+        setValueCurveAtTime(vals: ArrayLike<number>) {
+          if (vals && vals.length > 0) this.value = Number(vals[vals.length - 1]);
+          return this;
+        },
+        cancelScheduledValues() { return this; },
+        cancelAndHoldAtTime() { return this; },
+      });
+      const defAudioMethod = (name: string, fn: any) => {
+        try {
+          Object.defineProperty(proto, name, { configurable: true, writable: true, value: fn });
+        } catch {
+          proto[name] = fn;
+        }
+      };
+      defAudioMethod('createBiquadFilter', function (this: any) {
+        const node = typeof this.createGain === 'function' ? this.createGain() : { connect(d: any) { return d; }, disconnect() {} };
+        node.type = 'lowpass';
+        node.frequency = makeStubAudioParam(350);
+        node.Q = makeStubAudioParam(1);
+        Object.defineProperty(node, 'gain', { configurable: true, writable: true, value: makeStubAudioParam(0) });
+        node.detune = makeStubAudioParam(0);
+        node.getFrequencyResponse = (_f: any, mag: Float32Array, phase: Float32Array) => {
+          if (mag) mag.fill(1);
+          if (phase) phase.fill(0);
+        };
+        return node;
+      });
+      defAudioMethod('createConvolver', function (this: any) {
+        const node = typeof this.createGain === 'function' ? this.createGain() : { connect(d: any) { return d; }, disconnect() {} };
+        node.buffer = null;
+        node.normalize = true;
+        return node;
+      });
+      defAudioMethod('createDelay', function (this: any) {
+        const node = typeof this.createGain === 'function' ? this.createGain() : { connect(d: any) { return d; }, disconnect() {} };
+        node.delayTime = makeStubAudioParam(0);
+        return node;
+      });
+      defAudioMethod('createOscillator', function (this: any) {
+        return {
+          __drStubNode: true,
+          type: 'sine',
+          frequency: makeStubAudioParam(440),
+          detune: makeStubAudioParam(0),
+          onended: null,
+          start() {},
+          stop() {},
+          setPeriodicWave() {},
+          connect(dest: any) { return dest; },
+          disconnect() {},
+          addEventListener() {},
+          removeEventListener() {},
+        };
+      });
+    }
+    // nx.js leaves AudioParam.prototype.cancelAndHoldAtTime unimplemented (throws 'Method not implemented.'),
+    // which breaks plugins like Shiroin_UnderwaterBgm.js when opening menus. Polyfill via cancel + setValueAtTime.
+    const AudioParamCtor = (globalThis as any).AudioParam;
+    if (AudioParamCtor?.prototype) {
+      try {
+        Object.defineProperty(AudioParamCtor.prototype, 'cancelAndHoldAtTime', {
+          configurable: true,
+          writable: true,
+          value: function (cancelTime: number) {
+            const cur = this.value;
+            if (typeof this.cancelScheduledValues === 'function') this.cancelScheduledValues(cancelTime);
+            if (typeof this.setValueAtTime === 'function') this.setValueAtTime(cur, cancelTime);
+            return this;
+          },
+        });
+      } catch {
+        // ignore
+      }
+    }
+    // Guard AudioNode.prototype.connect / disconnect when targeting a stub AudioParam or stub node.
+    const AudioNodeProto = g.AudioNode?.prototype;
+    if (AudioNodeProto && !AudioNodeProto.__drStubConnectGuarded) {
+      AudioNodeProto.__drStubConnectGuarded = true;
+      const origConnect = AudioNodeProto.connect;
+      if (typeof origConnect === 'function') {
+        AudioNodeProto.connect = function (dest: any, ...rest: any[]) {
+          if (!dest || dest.__drStubParam || dest.__drStubNode) return dest;
+          return origConnect.call(this, dest, ...rest);
+        };
+      }
+      const origDisconnect = AudioNodeProto.disconnect;
+      if (typeof origDisconnect === 'function') {
+        AudioNodeProto.disconnect = function (...args: any[]) {
+          if (args[0] && (args[0].__drStubParam || args[0].__drStubNode)) return;
+          try { return origDisconnect.apply(this, args); } catch { /* ignore */ }
+        };
       }
     }
   };

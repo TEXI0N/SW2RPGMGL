@@ -452,6 +452,7 @@ SW2_QUICKMENU_TRACE = TracePoint.new(:end) do |tp|
 	next unless m.is_a?(Module) && SW2_MODULE_NAME.bind_call(m) == "SwitchControls" && m.respond_to?(:run_quick_menu)
 	next if m.singleton_class.include?(SW2QuickMenuTrace)
 	m.singleton_class.prepend(SW2QuickMenuTrace)
+	tp.disable
 end
 module SW2QuickMenuTrace
 	def run_quick_menu(*args, &blk)
@@ -488,6 +489,7 @@ SW2_HM7_TRACE = TracePoint.new(:end) do |tp|
 	next unless m.method_defined?(:hm7)
 	next if m.ancestors.include?(SW2Hm7Fallback)
 	m.prepend(SW2Hm7Fallback)
+	tp.disable
 end
 SW2_HM7_TRACE.enable
 
@@ -505,6 +507,7 @@ SW2_PAD_TRACE = TracePoint.new(:end) do |tp|
 	count = m.const_defined?(:COUNT, false) ? m.const_get(:COUNT, false) : 32
 	m.define_singleton_method(:read_controller) { Array.new(count, false) }
 	System.puts("[input] Muted game's own Input::Pad controller reader (Switch controller handled via SwitchControls)") rescue nil
+	tp.disable
 end
 SW2_PAD_TRACE.enable
 
@@ -517,6 +520,7 @@ SW2_TRAINER_TRACE = TracePoint.new(:end) do |tp|
 	next if nil.respond_to?(:pokegear)
 	NilClass.class_eval { def pokegear; false; end }
 	System.puts("[input] DexNav key is ignored until the player exists") rescue nil
+	tp.disable
 end
 SW2_TRAINER_TRACE.enable
 
@@ -684,9 +688,13 @@ module SW2MissingPicture
 	EXTS = ["", ".png", ".jpg", ".jpeg", ".bmp", ".gif"].freeze
 	CACHE = {}
 
+	# Names without an extension (the usual Bitmap.new("Graphics/Pictures/x")) try ".png" first: listed files are
+	# answered from the folder scan, a miss asks the SD card
+	EXTS_NO_EXT = [".png", "", ".jpg", ".jpeg", ".bmp", ".gif"].freeze
+
 	def self.exists?(name)
 		return true unless System.respond_to?(:file_exist?)
-		EXTS.any? { |e| System.file_exist?(name + e) }
+		(File.extname(name).empty? ? EXTS_NO_EXT : EXTS).any? { |e| System.file_exist?(name + e) }
 	rescue StandardError
 		true
 	end
@@ -786,5 +794,279 @@ at_exit do
 			System.puts("[exit] the game's scripts ended normally (scene: #{$scene.class})")
 		end
 	rescue StandardError
+	end
+end
+
+# --- Pokemon Essentials: tilesets stay loaded. Its RPG::Cache hands out refcounted bitmaps (BitmapWrapper) and frees
+# a tileset as soon as the last user lets go: on every map change, and for every event with a tile graphic
+# (RPG::Cache.tile loads the whole tileset, copies one tile and disposes it). Decoding an outdoor tileset again took
+# ~0.1 s on the Switch, several times per map. The most recently used tilesets (KEEP) and autotiles (KEEP_AUTO;
+# small, up to 7 per map, so they get their own budget and do not push the tilesets out) are marked never_dispose
+# (Essentials' own flag); one pushed out is freed if nothing uses it any more. The game's
+# load_bitmap / load_bitmap_path are wrapped once the game has defined them (checked on Graphics.update, so the
+# order the game loads its scripts in does not matter); other games are not affected.
+module SW2KeepTilesets
+	KEEP = 12
+	KEEP_AUTO = 64
+	PATH_RE = %r{(?:\A|/)(tilesets|autotiles)/}i
+	@kept = { "tilesets" => [], "autotiles" => [] }
+	@frames = 0
+
+	def self.note(path, bmp)
+		return unless path.is_a?(String) && (m = PATH_RE.match(path))
+		return unless bmp && bmp.respond_to?(:never_dispose=) && !bmp.disposed?
+		list = @kept[m[1].downcase]
+		limit = list.equal?(@kept["tilesets"]) ? KEEP : KEEP_AUTO
+		if list.include?(bmp)
+			list.delete(bmp)
+			list << bmp
+			return
+		end
+		return if bmp.never_dispose # pinned by the game itself (RPG::Cache.retain)
+		bmp.never_dispose = true
+		list << bmp
+		release(list.shift) while list.size > limit
+	rescue StandardError
+	end
+
+	def self.release(bmp)
+		return unless bmp
+		bmp.never_dispose = false
+		if !bmp.disposed? && bmp.respond_to?(:refcount) && bmp.refcount <= 0
+			Bitmap.instance_method(:dispose).bind(bmp).call
+		end
+	rescue StandardError
+	end
+
+	def self.ours?(m)
+		(m.source_location || [""])[0].to_s.include?("win32_wrap")
+	rescue StandardError
+		true
+	end
+
+	# Wraps the cache's loaders when they are not ours yet (the game redefined them)
+	def self.ensure_wrapped
+		return unless defined?(RPG::Cache) && defined?(BitmapWrapper) && BitmapWrapper.method_defined?(:never_dispose=)
+		cache = RPG::Cache
+		if cache.respond_to?(:load_bitmap) && !ours?(cache.method(:load_bitmap))
+			orig = cache.method(:load_bitmap)
+			cache.define_singleton_method(:load_bitmap) do |*args|
+				ret = orig.call(*args)
+				path = args[1].is_a?(String) ? "#{args[0]}#{args[1]}" : args[0].to_s
+				bmp = (ret && ret.respond_to?(:never_dispose=)) ? ret : (@cache[path] rescue nil)
+				SW2KeepTilesets.note(path, bmp)
+				ret
+			end
+		end
+		if cache.respond_to?(:load_bitmap_path) && !ours?(cache.method(:load_bitmap_path))
+			orig2 = cache.method(:load_bitmap_path)
+			cache.define_singleton_method(:load_bitmap_path) do |path, hue = 0|
+				ret = orig2.call(path, hue)
+				bmp = (ret && ret.respond_to?(:never_dispose=)) ? ret : (@cache[path] rescue nil)
+				SW2KeepTilesets.note(path, bmp)
+				ret
+			end
+		end
+	rescue StandardError => e
+		System.puts("[cache] could not keep tilesets: #{e.class}: #{e.message}") rescue nil
+	end
+
+	def self.tick
+		@frames += 1
+		if @frames == 120
+			# All game scripts have finished loading by frame 120; disable any unused boot TracePoints
+			# so Ruby VM does not pay per-class-end tracing overhead during gameplay.
+			[SW2_QUICKMENU_TRACE, SW2_HM7_TRACE, SW2_PAD_TRACE, SW2_TRAINER_TRACE].each do |tp|
+				tp.disable if tp.enabled?
+			end rescue nil
+		end
+		if @frames <= 5 || @frames % 60 == 1
+			ensure_wrapped
+			SW2FastTilemap.ensure_installed
+			SW2FastCustomTilemap.ensure_installed
+		end
+	end
+end
+
+# --- Speed: Pokemon Essentials TilemapRenderer (pure Ruby, 663 TileSprites):
+#     1) Fast-path refresh_tile_coordinates using C++ Sprite#sw2_set_pos(x, y) (1 C++ call instead of 2).
+#     2) Fast-path refresh_tile_z for priority-0 ground tiles (~90% of tiles) when z is already 0.
+#     3) Cache get_autotile_overrides(tileset_id, map_id) per weather state instead of recomputing 663x/refresh.
+module SW2FastTilemap
+	@installed = false
+
+	def self.ensure_installed
+		return if @installed
+		return unless defined?(::TilemapRenderer)
+		tr = ::TilemapRenderer
+		return unless tr.method_defined?(:refresh_tile_z) && tr.method_defined?(:refresh_tile_coordinates)
+		@installed = true
+
+		if Sprite.method_defined?(:sw2_set_pos) && tr.const_defined?(:DISPLAY_TILE_WIDTH) && tr.const_defined?(:DISPLAY_TILE_HEIGHT)
+			tw = tr::DISPLAY_TILE_WIDTH
+			th = tr::DISPLAY_TILE_HEIGHT
+			tr.class_eval do
+				define_method(:refresh_tile_coordinates) do |tile, x, y|
+					tile.sw2_set_pos((x * tw) - @pixel_offset_x, (y * th) - @pixel_offset_y)
+				end
+			end
+		end
+
+		if tr.const_defined?(:DISPLAY_TILE_HEIGHT)
+			th = tr::DISPLAY_TILE_HEIGHT
+			tr.class_eval do
+				define_method(:refresh_tile_z) do |tile, map, y, layer, tile_id|
+					if tile.underwater_tile
+						new_z = -5
+					elsif tile.bridge && $PokemonGlobal && $PokemonGlobal.bridge > 0
+						new_z = 0
+					else
+						priority = tile.priority
+						new_z = (priority == 0) ? 0 : y * th + priority * 32 + 32
+					end
+					if tile.instance_variable_get(:@sw2_z) != new_z
+						tile.instance_variable_set(:@sw2_z, new_z)
+						tile.z = new_z
+					end
+				end
+			end
+		end
+
+		if tr.method_defined?(:get_autotile_overrides)
+			tr.class_eval do
+				alias_method :__sw2_orig_get_autotile_overrides, :get_autotile_overrides
+				def get_autotile_overrides(tileset_id, map_id)
+					cache = (@sw2_at_ov_cache ||= {})
+					if @sw2_at_ov_weather != @last_weather_type
+						cache.clear
+						@sw2_at_ov_weather = @last_weather_type
+					end
+					key = (tileset_id.to_i << 16) | (map_id.to_i & 0xFFFF)
+					return cache[key] if cache.key?(key)
+					cache[key] = __sw2_orig_get_autotile_overrides(tileset_id, map_id)
+				end
+			end
+		end
+
+		if tr.const_defined?(:TileSprite) && tr::TileSprite.method_defined?(:set_bitmap) &&
+		   tr.const_defined?(:SOURCE_TILE_WIDTH) && tr.const_defined?(:SOURCE_TILE_HEIGHT) &&
+		   tr.const_defined?(:ZOOM_X) && tr.const_defined?(:ZOOM_Y)
+			sw = tr::SOURCE_TILE_WIDTH
+			sh = tr::SOURCE_TILE_HEIGHT
+			zx = tr::ZOOM_X
+			zy = tr::ZOOM_Y
+			tr::TileSprite.class_eval do
+				define_method(:set_bitmap) do |filename, tile_id, autotile, animated, priority, bitmap|
+					unless @sw2_bmp.equal?(bitmap)
+						@sw2_bmp = bitmap
+						self.bitmap = bitmap
+					end
+					self.src_rect.set(0, 0, sw, sh)
+					unless @sw2_zoom_set
+						@sw2_zoom_set = true
+						self.zoom_x = zx
+						self.zoom_y = zy
+					end
+					@filename = filename
+					@tile_id = tile_id
+					@is_autotile = autotile
+					@animated = animated
+					@priority = priority
+				end
+			end
+		end
+
+		System.puts("[compat] TilemapRenderer fast-path enabled (native pos, z cache, autotile cache, zero-alloc TileSprite)") rescue nil
+	rescue StandardError => e
+		System.puts("[compat] TilemapRenderer fast-path skipped: #{e.class}: #{e.message}") rescue nil
+	end
+end
+
+# --- Speed: Pokemon Reborn / Rejuvenation CustomTilemap (TilemapXP.rb):
+#     addTile runs for every visible priority tile on every scroll frame, calling visible=, x=, y=,
+#     tone=, color=, getRegularTile, and z= unconditionally (triggering C++ Tone/Color copies and
+#     Z-list re-sorts even when unchanged). Cache tile_id/tileset/z on reused sprites and use
+#     native Sprite#sw2_set_pos(x, y).
+module SW2FastCustomTilemap
+	@installed = false
+
+	def self.ensure_installed
+		return if @installed
+		return unless defined?(::CustomTilemap) && defined?(::CustomTilemapSprite)
+		ct = ::CustomTilemap
+		return unless ct.method_defined?(:addTile) && ct.method_defined?(:getRegularTile) && ct.method_defined?(:getAutotile)
+		@installed = true
+
+		has_set_pos = Sprite.method_defined?(:sw2_set_pos)
+		ct.class_eval do
+			define_method(:addTile) do |tiles, count, xpos, ypos, id|
+				is_reg = id >= 384
+				if count >= tiles.length
+					sprite = CustomTilemapSprite.new(@viewport)
+					tiles.push(sprite, is_reg ? 0 : 1)
+					sprite.tone = @tone
+					sprite.color = @color
+					sprite.visible = @visible
+					if has_set_pos
+						sprite.sw2_set_pos(xpos, ypos)
+					else
+						sprite.x = xpos
+						sprite.y = ypos
+					end
+					if is_reg
+						getRegularTile(sprite, id)
+						sprite.instance_variable_set(:@sw2_tid, id)
+						sprite.instance_variable_set(:@sw2_ts, @tileset)
+					else
+						getAutotile(sprite, id)
+						sprite.instance_variable_set(:@sw2_tid, nil)
+					end
+					prio = @priorities[id]
+					sz = (!prio || prio == 0) ? 0 : ypos + prio * 32 + 32
+					sprite.z = sz
+					sprite.instance_variable_set(:@sw2_z, sz)
+				else
+					sprite = tiles[count]
+					tiles[count + 1] = is_reg ? 0 : 1
+					sprite.visible = @visible if sprite.visible != @visible
+					if has_set_pos
+						sprite.sw2_set_pos(xpos, ypos)
+					else
+						sprite.x = xpos
+						sprite.y = ypos
+					end
+					if is_reg
+						if sprite.instance_variable_get(:@sw2_tid) != id ||
+						   !sprite.instance_variable_get(:@sw2_ts).equal?(@tileset)
+							getRegularTile(sprite, id)
+							sprite.instance_variable_set(:@sw2_tid, id)
+							sprite.instance_variable_set(:@sw2_ts, @tileset)
+						end
+					else
+						getAutotile(sprite, id)
+						sprite.instance_variable_set(:@sw2_tid, nil)
+					end
+					prio = @priorities[id]
+					sz = (!prio || prio == 0) ? 0 : ypos + prio * 32 + 32
+					if sprite.instance_variable_get(:@sw2_z) != sz
+						sprite.z = sz
+						sprite.instance_variable_set(:@sw2_z, sz)
+					end
+				end
+				count + 2
+			end
+		end
+
+		System.puts("[compat] CustomTilemap fast-path enabled (native pos, cached tile/z, zero redundant tone/color)") rescue nil
+	rescue StandardError => e
+		System.puts("[compat] CustomTilemap fast-path skipped: #{e.class}: #{e.message}") rescue nil
+	end
+end
+
+class << Graphics
+	alias_method :sw2_keep_tilesets_update, :update
+	def update(*a)
+		SW2KeepTilesets.tick
+		sw2_keep_tilesets_update(*a)
 	end
 end

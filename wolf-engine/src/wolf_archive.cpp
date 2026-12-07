@@ -24,6 +24,9 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#ifdef __SWITCH__
+#include <switch.h>  // fsDirRead: batched folder listing (listHostEntries)
+#endif
 
 namespace wolf {
 
@@ -100,8 +103,14 @@ bool isHostFile(const std::string& p, uint64_t* outSz = nullptr) {
   return false;
 }
 
+// Bumped by every change this file makes on the SD card: the save folder name index (persistHostPath) is rebuilt
+// after one, instead of listing the folders for every lookup.
+unsigned g_hostWriteGen = 1;
+inline void noteHostWrite() { ++g_hostWriteGen; }
+
 void mkdirsHost(const std::string& path) {
   if (path.empty() || isHostDir(path)) return;
+  noteHostWrite();
   std::string cur;
   for (char c : path) {
     cur.push_back(c);
@@ -121,6 +130,59 @@ std::string parentPathOf(const std::string& rel) {
 std::string baseNameOf(const std::string& rel) {
   size_t pos = rel.rfind('/');
   return (pos == std::string::npos) ? rel : rel.substr(pos + 1);
+}
+
+struct HostEntry {
+  std::string name;
+  bool dir;
+  uint64_t size;
+};
+
+// A folder's entries with their type and size. On the SD card they come in batches from the file system service
+// (fsDirRead: 128 entries per call, type and size included); readdir + two stat() calls per entry made an unpacked
+// game's start-up scan take ~7 s. Other paths (the PC harness) use readdir + stat.
+std::vector<HostEntry> listHostEntries(const std::string& dir) {
+  std::vector<HostEntry> out;
+#ifdef __SWITCH__
+  if (dir.compare(0, 5, "sdmc:") == 0) {
+    FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc");
+    std::string p = dir.substr(5);
+    if (p.empty()) p = "/";
+    if (fs && p.size() < FS_MAX_PATH) {
+      char path[FS_MAX_PATH] = {};
+      memcpy(path, p.c_str(), p.size());
+      FsDir d;
+      if (R_SUCCEEDED(fsFsOpenDirectory(fs, path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &d))) {
+        std::vector<FsDirectoryEntry> buf(128);
+        for (;;) {
+          s64 n = 0;
+          if (R_FAILED(fsDirRead(&d, &n, buf.size(), buf.data())) || n <= 0) break;
+          for (s64 i = 0; i < n; i++) {
+            const FsDirectoryEntry& e = buf[static_cast<size_t>(i)];
+            if (!e.name[0]) continue;
+            out.push_back({e.name, e.type == FsDirEntryType_Dir, static_cast<uint64_t>(e.file_size)});
+          }
+        }
+        fsDirClose(&d);
+        std::sort(out.begin(), out.end(), [](const HostEntry& a, const HostEntry& b) { return a.name < b.name; });
+        return out;
+      }
+    }
+  }
+#endif
+  DIR* d = opendir(dir.c_str());
+  if (!d) return out;
+  while (struct dirent* e = readdir(d)) {
+    if (!e->d_name[0] || strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+    struct stat st {};
+    std::string full = dir + "/" + e->d_name;
+    if (stat(full.c_str(), &st) != 0) continue;
+    if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) continue;
+    out.push_back({e->d_name, S_ISDIR(st.st_mode), static_cast<uint64_t>(st.st_size)});
+  }
+  closedir(d);
+  std::sort(out.begin(), out.end(), [](const HostEntry& a, const HostEntry& b) { return a.name < b.name; });
+  return out;
 }
 
 std::vector<std::string> listHostDir(const std::string& dir) {
@@ -159,6 +221,7 @@ bool readWholeHostFile(const std::string& path, std::vector<uint8_t>& out) {
 // first, which then replaces the file (a rename does not replace an existing file on the Switch, so it is removed
 // first; recoverTempFiles() finishes a swap that was cut off between the two).
 bool writeHostFileSafe(const std::string& path, const uint8_t* data, size_t len) {
+  noteHostWrite();
   const std::string tmp = path + ".tmp";
   FILE* fp = fopen(tmp.c_str(), "wb");
   if (!fp) return false;
@@ -175,6 +238,7 @@ bool writeHostFileSafe(const std::string& path, const uint8_t* data, size_t len)
 
 // "<file>.tmp" left by writeHostFileSafe: complete if <file> is gone (cut off during the swap), otherwise unfinished.
 void recoverTempFiles(const std::string& dir, int depth = 0) {
+  noteHostWrite();
   for (const auto& n : listHostDir(dir)) {
     const std::string p = dir + "/" + n;
     if (isHostDir(p)) {
@@ -266,9 +330,14 @@ bool decodeLz(const uint8_t* src, size_t srcLen, uint64_t expectedSize, std::vec
     si += idxSize + 1;
     dist += 1;
     if (dist > di || di + copyLen > dstSize) return false;
-    for (uint32_t k = 0; k < copyLen; k++) {
-      out[di] = out[di - dist];
-      di++;
+    if (dist >= copyLen) {
+      memcpy(out.data() + di, out.data() + (di - dist), copyLen);
+      di += copyLen;
+    } else {
+      for (uint32_t k = 0; k < copyLen; k++) {
+        out[di] = out[di - dist];
+        di++;
+      }
     }
   }
   return di == dstSize;
@@ -378,7 +447,11 @@ std::array<uint8_t, 12> makeLegacyDxKey(const uint8_t src[12]) {
 
 void xorKeyInPlace(uint8_t* buf, size_t len, const uint8_t* key, size_t keyLen, uint64_t pos) {
   if (!key || keyLen == 0) return;
-  for (size_t i = 0; i < len; i++) buf[i] ^= key[(pos + i) % keyLen];
+  size_t k = static_cast<size_t>(pos % keyLen);
+  for (size_t i = 0; i < len; i++) {
+    buf[i] ^= key[k];
+    if (++k == keyLen) k = 0;
+  }
 }
 
 static const uint8_t kKeyWolf201[12] = {0x0f,0x53,0xe1,0x3e,0x04,0x37,0x12,0x17,0x60,0x0f,0x53,0xe1};
@@ -655,12 +728,12 @@ void xorChaCha20InPlace(uint8_t* buf, size_t len, const uint8_t key[32], const u
     s[a] += s[b]; s[d] = rol32(s[d] ^ s[a], 8);
     s[c] += s[d]; s[b] = rol32(s[b] ^ s[c], 7);
   };
+  uint32_t init[16];
+  memcpy(init, "expand 32-byte k", 16);
+  for (int i = 0; i < 8; i++) init[4 + i] = readU32LE(key + i * 4);
+  for (int i = 0; i < 3; i++) init[13 + i] = readU32LE(nonce + i * 4);
   while (cur < len) {
-    uint32_t init[16];
-    memcpy(init, "expand 32-byte k", 16);
-    for (int i = 0; i < 8; i++) init[4 + i] = readU32LE(key + i * 4);
     init[12] = counter;
-    for (int i = 0; i < 3; i++) init[13 + i] = readU32LE(nonce + i * 4);
     uint32_t st[16];
     memcpy(st, init, sizeof(st));
     for (int r = 0; r < 10; r++) {
@@ -942,23 +1015,24 @@ struct WolfVfs::Impl {
   }
 
   void scanLooseHostTree(const std::string& hostRoot, const std::string& relPrefix, int depth = 0) {
-    if (depth > 6 || !isHostDir(hostRoot)) return;
+    // the root is checked once; sub-folders come from their parent's listing
+    if (depth > 6 || (depth == 0 && !isHostDir(hostRoot))) return;
     virtualDirs[toLower(relPrefix)];
-    for (const auto& name : listHostDir(hostRoot)) {
+    for (const auto& e : listHostEntries(hostRoot)) {
+      const std::string& name = e.name;
       if (name.empty() || name[0] == '.') continue;
       std::string lowName = toLower(name);
       // Skip Save folder in loose GameAssets scan (Save is its own mem/persist layer!)
       if (relPrefix.empty() && lowName == "save") continue;
       std::string fullHost = hostRoot + "/" + name;
       std::string rel = relPrefix.empty() ? name : (relPrefix + "/" + name);
-      uint64_t fsz = 0;
-      if (isHostDir(fullHost)) {
+      if (e.dir) {
         addDirHierarchy(rel, false);
         scanLooseHostTree(fullHost, rel, depth + 1);
-      } else if (isHostFile(fullHost, &fsz)) {
+      } else {
         std::string lowRel = toLower(rel);
         if (hostFiles.find(lowRel) == hostFiles.end()) {
-          hostFiles[lowRel] = {rel, fullHost, fsz};
+          hostFiles[lowRel] = {rel, fullHost, e.size};
           addDirHierarchy(rel, true);
         }
       }
@@ -1301,7 +1375,20 @@ struct WolfVfs::Impl {
 
   std::shared_ptr<std::vector<uint8_t>> decodeArchiveEntry(const ArchiveEntryRef& ref) {
     if (ref.dataSize == 0) return std::make_shared<std::vector<uint8_t>>();
+    if (ref.archiveIdx >= archives.size()) return nullptr;
     const MountedArchive& ma = archives[ref.archiveIdx];
+    // A broken or misread entry table must not make us allocate gigabytes or read past the archive: sizes are
+    // capped, and the stored bytes must lie inside the archive file
+    constexpr uint64_t kMaxEntry = 1ull << 30;
+    if (ref.dataSize > kMaxEntry || (ref.pressSize != MAX_U64_VAL && ref.pressSize > kMaxEntry) ||
+        (ref.huffSize != MAX_U64_VAL && ref.huffSize > kMaxEntry)) {
+      return nullptr;
+    }
+    {
+      const uint64_t stored = (ref.huffSize != MAX_U64_VAL) ? ref.huffSize
+                              : (ref.pressSize != MAX_U64_VAL) ? ref.pressSize : ref.dataSize;
+      if (ma.archiveSize && (ref.dataPos > ma.archiveSize || stored > ma.archiveSize - ref.dataPos)) return nullptr;
+    }
 
     if (ma.kind == ArchiveKind::Legacy1To5 || ma.kind == ArchiveKind::Dx6) {
       uint64_t stored = (ref.pressSize != MAX_U64_VAL) ? ref.pressSize : ref.dataSize;
@@ -1372,9 +1459,7 @@ struct WolfVfs::Impl {
   std::shared_ptr<std::vector<uint8_t>> getCachedOrLoad(const std::string& lowRel) {
     auto cit = cache.find(lowRel);
     if (cit != cache.end()) {
-      lruOrder.erase(cit->second.it);
-      lruOrder.push_front(lowRel);
-      cit->second.it = lruOrder.begin();
+      lruOrder.splice(lruOrder.begin(), lruOrder, cit->second.it);
       return cit->second.data;
     }
     std::shared_ptr<std::vector<uint8_t>> decoded;
@@ -1445,20 +1530,63 @@ struct WolfVfs::Impl {
   // The engine keeps saves as "<id>-Save/Save/<file>". They live in <gameDir>/Save/<file>, like on PC. Versions up
   // to 0.3.6 put them in <gameDir>/Save/Save/<file>; those are still found when there is no newer place for them.
   // Returns the real path (of an existing file or folder in any case, otherwise where it would be created).
-  std::string persistHostPath(const RoutedPath& r) const {
+  // When outExists != nullptr, sets *outExists to false on a known cache miss (0 SD syscalls).
+  std::string persistHostPath(const RoutedPath& r, bool* outExists = nullptr) const {
+    if (outExists) *outExists = true;
     std::string sub = r.rel, low = r.lowRel;
     if (low == "save") return saveDir;
     if (low.compare(0, 5, "save/") == 0) { sub = sub.substr(5); low = low.substr(5); }
     if (low.empty()) return saveDir;
-    for (const std::string& dir : {saveDir, saveDir + "/Save", saveDir + "/save"}) {
-      const std::string direct = dir + "/" + sub;
-      struct stat st {};
-      if (stat(direct.c_str(), &st) == 0) return direct;
-      for (const auto& n : listHostDir(dir)) {
-        if (toLower(n) == low) return dir + "/" + n;
+    const DirIndex& rootIx = saveDirIndexOf(saveDir);
+    const size_t slashPos = low.find('/');
+    const bool nested = slashPos != std::string::npos;
+    const std::string firstSeg = nested ? low.substr(0, slashPos) : low;
+    auto hasSubSave = rootIx.names.find("save");
+    const bool checkNestedSave = (hasSubSave != rootIx.names.end() && hasSubSave->second.isDir);
+    auto tryDir = [&](const std::string& dir, const DirIndex& ix) -> std::string {
+      if (nested) {
+        auto segIt = ix.names.find(firstSeg);
+        if (segIt == ix.names.end() || !segIt->second.isDir) return {};
+        const std::string direct = dir + "/" + sub;
+        struct stat st {};
+        if (stat(direct.c_str(), &st) == 0) return direct;
+        return {};
       }
+      auto it = ix.names.find(low);
+      if (it != ix.names.end()) return dir + "/" + it->second.name;
+      return {};
+    };
+    std::string found = tryDir(saveDir, rootIx);
+    if (!found.empty()) return found;
+    if (checkNestedSave) {
+      const std::string subSaveDir = saveDir + "/" + hasSubSave->second.name;
+      found = tryDir(subSaveDir, saveDirIndexOf(subSaveDir));
+      if (!found.empty()) return found;
     }
+    if (outExists) *outExists = false;
     return saveDir + "/" + sub;
+  }
+
+  // Lower-case name -> {real name, isDir} of one save folder's entries, rebuilt after a change on the SD card.
+  struct DirEntryInfo {
+    std::string name;
+    bool isDir = false;
+  };
+  struct DirIndex {
+    unsigned gen = 0;
+    std::unordered_map<std::string, DirEntryInfo> names;
+  };
+  mutable std::unordered_map<std::string, DirIndex> saveDirIndex;
+  mutable bool saveDirEnsured = false;
+
+  const DirIndex& saveDirIndexOf(const std::string& dir) const {
+    DirIndex& ix = saveDirIndex[dir];
+    if (ix.gen != g_hostWriteGen) {
+      ix.gen = g_hostWriteGen;
+      ix.names.clear();
+      for (const auto& e : listHostEntries(dir)) ix.names.emplace(toLower(e.name), DirEntryInfo{e.name, e.dir});
+    }
+    return ix;
   }
 
   // Single source of truth for inode numbers so stat()/fstat() and getdents64() always agree
@@ -1675,7 +1803,10 @@ bool WolfVfs::init(const std::string& gameDir, const std::string& romfsDir, cons
 
 void WolfVfs::syncWorkingSavesToDisk() {
   if (!impl_) return;
-  mkdirsHost(impl_->saveDir);
+  if (!impl_->saveDirEnsured) {
+    mkdirsHost(impl_->saveDir);
+    impl_->saveDirEnsured = true;
+  }
   for (const auto& [low, mf] : impl_->memFiles) {
     if (low.compare(0, 5, "save/") != 0 || !mf.data) continue;
     std::string sub = mf.origRelPath.substr(5);
@@ -1684,9 +1815,9 @@ void WolfVfs::syncWorkingSavesToDisk() {
     if (done == mf.data) continue;
     done = mf.data;
     std::string dst = impl_->saveDir + "/" + sub;
-    for (const auto& n : listHostDir(impl_->saveDir)) {
-      if (toLower(n) == toLower(sub)) { dst = impl_->saveDir + "/" + n; break; }
-    }
+    const auto& ix = impl_->saveDirIndexOf(impl_->saveDir);
+    auto it = ix.names.find(toLower(sub));
+    if (it != ix.names.end()) dst = impl_->saveDir + "/" + it->second.name;
     std::vector<uint8_t> have;
     if (readWholeHostFile(dst, have) && have == *mf.data) continue;
     if (!writeHostFileSafe(dst, mf.data->data(), mf.data->size())) done.reset();
@@ -1711,7 +1842,9 @@ bool WolfVfs::statPath(const std::string& normVPath, VfsStat& out) {
   }
 
   if (r.kind == Impl::RouteKind::PersistSave) {
-    std::string hp = impl_->persistHostPath(r);
+    bool knownExists = true;
+    std::string hp = impl_->persistHostPath(r, &knownExists);
+    if (!knownExists) return false;
     struct stat st {};
     if (stat(hp.c_str(), &st) != 0) return false;
     bool dir = S_ISDIR(st.st_mode);
@@ -1864,7 +1997,9 @@ std::shared_ptr<std::vector<uint8_t>> WolfVfs::readFile(const std::string& normV
   if (r.kind == Impl::RouteKind::Data0Root) return nullptr;
 
   if (r.kind == Impl::RouteKind::PersistSave) {
-    std::string hp = impl_->persistHostPath(r);
+    bool knownExists = true;
+    std::string hp = impl_->persistHostPath(r, &knownExists);
+    if (!knownExists) return nullptr;
     auto v = std::make_shared<std::vector<uint8_t>>();
     return readWholeHostFile(hp, *v) ? v : nullptr;
   }
@@ -1937,6 +2072,7 @@ bool WolfVfs::removePath(const std::string& normVPath, bool isDirFlag) {
     std::string hp = impl_->persistHostPath(r);
     if (hp == impl_->saveDir) return true;  // the folder itself stays
     int rc = isDirFlag ? rmdir(hp.c_str()) : unlink(hp.c_str());
+    noteHostWrite();
     if (rc == 0 && !isDirFlag) {  // and the copy an older version may have left
       const std::string again = impl_->persistHostPath(r);
       if (isHostFile(again)) unlink(again.c_str());
@@ -1962,6 +2098,7 @@ bool WolfVfs::renamePath(const std::string& oldNormVPath, const std::string& new
     if (from.kind == Impl::RouteKind::PersistSave && to.kind == Impl::RouteKind::PersistSave) {
       const std::string a = impl_->persistHostPath(from), b = impl_->persistHostPath(to);
       if (a == impl_->saveDir || b == impl_->saveDir) return false;
+      noteHostWrite();
       return rename(a.c_str(), b.c_str()) == 0;
     }
     if (from.kind == Impl::RouteKind::PersistSave || to.kind == Impl::RouteKind::PersistSave || from.rel.empty() ||

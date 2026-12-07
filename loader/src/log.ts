@@ -14,7 +14,7 @@ export function errorText(err: unknown): string {
   return err.message && stack.includes(err.message) ? stack : `${head}\n${stack}`;
 }
 
-export const SW2RPGMGL_VERSION = '0.3.8';
+export const SW2RPGMGL_VERSION = '0.3.9';
 
 export interface SwitchApi {
   argv?: string[];
@@ -572,7 +572,9 @@ export function collectGameDiagnostics(
     `[diag] Paths:        game=${cleanGameDir}  |  www=${cleanWww}  |  save=${cleanSave}`,
     `[diag] Saves/Config: ${saveSummary}  |  sw2rpgmgl.json=${configOverrides}`,
     `[diag] Plugins:      ${parsedPlugins.enabled.length} enabled / ${parsedPlugins.total} total`,
-    ...wrapListLines('[diag]   Enabled:    ', '[diag]               ', parsedPlugins.enabled, 108),
+    // "----------" / "=== Battle ===" entries only group the list in the editor
+    ...wrapListLines('[diag]   Enabled:    ', '[diag]               ',
+      parsedPlugins.enabled.filter((n) => !/^\s*(?:[-=_*#~]{3}|[-=_*#~\s]*$)/.test(n)), 180),
     `[diag] =========================================================`,
   ];
 

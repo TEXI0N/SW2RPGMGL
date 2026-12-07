@@ -8,7 +8,7 @@
 import { installAsmNative } from './asm-native';
 import { installMzTilemapTrampoline } from './mz-tilemap';
 import { createAssetReader } from './assets';
-import { createBrowserHost } from './browser-host';
+import { createBrowserHost, setNativeScripts } from './browser-host';
 import { discoverGames, inspectSingleMzGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
 import { installButtonMap } from './button-map';
@@ -60,6 +60,7 @@ async function launchMzGame(
   setAdvancedLog(game.config.log === 'advanced');
   const assets = createAssetReader(game.wwwRoot, sw);
   installAsmNative(globalThis);
+  setNativeScripts(game.config.nativeScripts !== false, log);
   const scriptPreparer = createMzScriptPreparer(game.config.skipPlugins);
   const host = createBrowserHost(assets, scriptPreparer, screen, {
     gameTitle: game.title,

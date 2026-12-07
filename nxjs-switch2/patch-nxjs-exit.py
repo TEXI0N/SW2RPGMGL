@@ -277,14 +277,41 @@ if "text-switch.h" not in s:
         assert s.count(old) == count, (s.count(old), old[:120])
         s = s.replace(old, new)
     # measureTextWidth: 1/64 pixels were added up as integers, the same as adding the exact doubles
-    i = s.index("void nx_canvas_context_2d_measure_text_width(")
-    a = s.index("			hb_buffer_t *buf = hb_buffer_create();", i)
-    e = s.index("			hb_buffer_destroy(buf);\n", a) + len("			hb_buffer_destroy(buf);\n")
-    s = s[:a] + "			width = nx_text::shape(context->state->hb_font, str).x;\n" + s[e:]
+    if "void nx_canvas_context_2d_measure_text_width(" in s:
+        i = s.index("void nx_canvas_context_2d_measure_text_width(")
+        if "hb_buffer_t *buf = hb_buffer_create();" in s[i:i + 1200]:
+            a = s.index("			hb_buffer_t *buf = hb_buffer_create();", i)
+            e = s.index("			hb_buffer_destroy(buf);\n", a) + len("			hb_buffer_destroy(buf);\n")
+            s = s[:a] + "			width = nx_text::shape(context->state->hb_font, str).x;\n" + s[e:]
+    else:
+        mt_end = "	info.GetReturnValue().Set(metrics);\n}\n"
+        assert s.count(mt_end) == 1, ("canvas.cc measure_text_width insert", s.count(mt_end))
+        s = s.replace(mt_end, mt_end + """
+void nx_canvas_context_2d_measure_text_width(
+    const FunctionCallbackInfo<Value> &info) {
+	ENTER_ARGV0;
+	double width = 0;
+	if (context->state->hb_font && context->state->ft_face &&
+	    info.Length() > 1 && !info[1]->IsNullOrUndefined()) {
+		set_font_size(context, context->state->font_size);
+		String::Utf8Value text(iso, info[1]);
+		const char *str = *text ? *text : "";
+		if (str[0] != '\\0') {
+			width = nx_text::shape(context->state->hb_font, str).x;
+		}
+	}
+	info.GetReturnValue().Set(Number::New(iso, width));
+}
+""")
+        reg_anchor = '	NX_SET_FUNC(init_obj, "canvasContext2dGetImageData",\n	            nx_canvas_context_2d_get_image_data);\n'
+        assert s.count(reg_anchor) == 1, ("canvas.cc measure_text_width reg", s.count(reg_anchor))
+        s = s.replace(reg_anchor, reg_anchor + '	NX_SET_FUNC(init_obj, "canvasContext2dMeasureTextWidth",\n	            nx_canvas_context_2d_measure_text_width);\n')
     s = s.rstrip("\n") + """
 
 // [switch2] For font.cc (a font is freed) and pixels-switch.cc (numbers for the log)
-void nx_text_font_gone() { nx_text::font_gone(); }
+void nx_text_font_gone(hb_font_t *hb, uint32_t typeface_id) {
+	nx_text::font_gone(hb, typeface_id);
+}
 size_t nx_text_stats(double *out, size_t n) {
 	const nx_text::Stats &t = nx_text::stats;
 	const auto ms = [](uint64_t ticks) { return (double)armTicksToNs(ticks) / 1e6; };
@@ -303,10 +330,19 @@ size_t nx_text_stats(double *out, size_t n) {
 
 p = SRC / "font.cc"
 s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
-if "nx_text_font_gone" not in s:
-    old = "\nnamespace {\n\nvoid free_font_face(nx_font_face_t *context) {\n"
-    assert s.count(old) == 1, s.count(old)
-    s = s.replace(old, "\nvoid nx_text_font_gone();\n" + old + "	nx_text_font_gone();\n")
+if "nx_text_font_gone(hb_font_t *hb, uint32_t typeface_id)" not in s:
+    if "void nx_text_font_gone();" in s:
+        s = s.replace("void nx_text_font_gone();", "void nx_text_font_gone(hb_font_t *hb, uint32_t typeface_id);")
+        s = s.replace("\tnx_text_font_gone();\n",
+                      "\tnx_text_font_gone(context->hb_font,\n"
+                      "\t                  context->sk_typeface ? context->sk_typeface->uniqueID() : 0);\n")
+    else:
+        old = "\nnamespace {\n\nvoid free_font_face(nx_font_face_t *context) {\n"
+        assert s.count(old) == 1, s.count(old)
+        s = s.replace(old,
+                      "\nvoid nx_text_font_gone(hb_font_t *hb, uint32_t typeface_id);\n" + old +
+                      "\tnx_text_font_gone(context->hb_font,\n"
+                      "\t                  context->sk_typeface ? context->sk_typeface->uniqueID() : 0);\n")
     p.write_text(s, encoding="utf-8", newline="\n")
     print("[patched] font.cc (text)")
 
@@ -539,3 +575,428 @@ s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
 if '#include "canvas.h"' not in s:
     i = s.index('#include "')
     p.write_text(s[:i] + '#include "canvas.h"' + chr(10) + s[i:], encoding="utf-8", newline=chr(10))
+
+# [switch2-frame-pacing] A frame with nothing new to show slept a whole 16.7 ms after the frame's own work,
+# so the next frame started late and missed its vblank (MZ title at 48 FPS). It waits for the rest of the
+# frame only, counted from the last present.
+p = SRC / "webgl.cc"
+s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+if "[switch2-frame-pacing]" not in s:
+    old = """void nx_webgl_present(void) {
+	if (!st || !st->active)
+		return;
+	if (st->dirty) {
+		eglSwapBuffers(st->dpy, st->surf);
+		st->dirty = false;
+	} else {
+		// Nothing new to present: sleep ~1 vblank so the main loop doesn't
+		// spin hot (eglSwapBuffers would otherwise provide the pacing).
+		svcSleepThread(16666667ULL);
+	}
+}"""
+    new = """static u64 g_frame_tick = 0; // [switch2-frame-pacing] end of the last present
+
+void nx_webgl_present(void) {
+	if (!st || !st->active)
+		return;
+	if (st->dirty) {
+		eglSwapBuffers(st->dpy, st->surf);
+		st->dirty = false;
+	} else {
+		// Nothing new to present: wait for the rest of this frame only (eglSwapBuffers would otherwise
+		// provide the pacing), so the main loop neither spins hot nor falls behind the vblanks.
+		const u64 frame = armNsToTicks(16666667ULL);
+		const u64 now = armGetSystemTick();
+		if (!g_frame_tick)
+			svcSleepThread(16666667ULL);
+		else if (now - g_frame_tick < frame)
+			svcSleepThread(armTicksToNs(frame - (now - g_frame_tick)));
+	}
+	g_frame_tick = armGetSystemTick();
+}"""
+    assert s.count(old) == 1, ("webgl.cc", s.count(old))
+    p.write_text(s.replace(old, new), encoding="utf-8", newline="\n")
+    print("[patched] webgl.cc (frame pacing)")
+
+# ---------------------------------------------------------------------------
+# [switch2-perf-v039] Performance & GC stability patches for canvas, image, webgl:
+#   - canvas.h / canvas.cc: pooled save()/restore() states, shared_ptr font_string,
+#     conditional set_font_size(), 2x Hi-Res subpixel off, single-shape measureText,
+#     nx_canvas_fill_rect_rgba, nx_canvas_rotate_hue, 1/8th canvas external memory
+#   - image.cc: avoid V8 external-memory GC thrashing on cached decoded images
+#   - webgl.cc: raw realloc scratch_buf (no 110 MB zero-fill) + shrink hysteresis +
+#     vectorized AArch64 NEON unpremultiply
+# ---------------------------------------------------------------------------
+def patch_perf_v039():
+    # 1. canvas.h
+    p = SRC / "canvas.h"
+    s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    if "state_pool;" not in s:
+        reps = [
+            ("#include <vector>\n", "#include <memory>\n#include <string>\n#include <vector>\n"),
+            ("\tconst char *font_string;\n", "\tstd::shared_ptr<const std::string> font_string;\n"),
+            ("\tnx_canvas_context_2d_state_t *state;\n",
+             "\tnx_canvas_context_2d_state_t *state;\n"
+             "\tnx_canvas_context_2d_state_t *state_pool; // reusable nodes for save()/restore()\n"),
+        ]
+        for old, new in reps:
+            assert s.count(old) == 1, ("canvas.h", s.count(old), old[:80])
+            s = s.replace(old, new)
+        p.write_text(s, encoding="utf-8", newline="\n")
+        print("[patched] canvas.h (state pool + shared_ptr font_string)")
+
+    # 2. canvas.cc
+    p = SRC / "canvas.cc"
+    s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    changed = False
+
+    if "void nx_text_font_gone() { nx_text::font_gone(); }" in s:
+        s = s.replace(
+            "void nx_text_font_gone() { nx_text::font_gone(); }",
+            "void nx_text_font_gone(hb_font_t *hb, uint32_t typeface_id) {\n"
+            "\tnx_text::font_gone(hb, typeface_id);\n}",
+        )
+        changed = True
+
+    if "context->state_pool" not in s:
+        reps = [
+            ("\tstate->font_string = nullptr;\n", "\tstate->font_string.reset();\n"),
+            ("\tif (s->font_string)\n\t\tfree((void *)s->font_string);\n\tdelete s;  // runs sk_sp / std::vector destructors\n",
+             "\tdelete s;  // runs shared_ptr / sk_sp / std::vector destructors\n"),
+            ("\tif (context->default_font_face) {\n\t\tnx_font_face_t *face = context->default_font_face;\n"
+             "\t\tstate->font_face = face;\n\t\tstate->ft_face = face->ft_face;\n\t\tstate->hb_font = face->hb_font;\n"
+             "\t\tstate->font_string = strdup(\"10px sans-serif\");\n",
+             "\tif (context->default_font_face) {\n"
+             "\t\tstatic const auto kDefaultFont =\n"
+             "\t\t    std::make_shared<const std::string>(\"10px sans-serif\");\n"
+             "\t\tnx_font_face_t *face = context->default_font_face;\n"
+             "\t\tstate->font_face = face;\n\t\tstate->ft_face = face->ft_face;\n\t\tstate->hb_font = face->hb_font;\n"
+             "\t\tstate->font_string = kDefaultFont;\n"),
+            ("\t    iso, context->state->font_string ? context->state->font_string : \"\"));\n",
+             "\t    iso, context->state->font_string ? context->state->font_string->c_str()\n"
+             "\t                                     : \"\"));\n"),
+            ("\tif (context->state->font_string)\n\t\tfree((void *)context->state->font_string);\n"
+             "\tcontext->state->font_string = strdup(*font_string);\n",
+             "\tif (!context->state->font_string ||\n"
+             "\t    *context->state->font_string != *font_string) {\n"
+             "\t\tcontext->state->font_string =\n"
+             "\t\t    std::make_shared<const std::string>(*font_string);\n\t}\n"),
+            ("\tnx_canvas_context_2d_state_t *state =\n"
+             "\t    new nx_canvas_context_2d_state_t(*context->state);  // copy ctor\n"
+             "\t// Deep-copy the heap-owned font string; sk_sp/std::vector copy via ctor.\n"
+             "\tif (context->state->font_string)\n"
+             "\t\tstate->font_string = strdup(context->state->font_string);\n",
+             "\tnx_canvas_context_2d_state_t *state = context->state_pool;\n"
+             "\tif (state) {\n"
+             "\t\tcontext->state_pool = state->next;\n"
+             "\t\t*state = *context->state;\n"
+             "\t} else {\n"
+             "\t\tstate = new nx_canvas_context_2d_state_t(*context->state);\n\t}\n"),
+            ("\t\tfree_state_node(prev);\n\t\tset_font_size(context, context->state->font_size);\n",
+             "\t\tbool font_changed =\n"
+             "\t\t    prev->font_size != context->state->font_size ||\n"
+             "\t\t    prev->ft_face != context->state->ft_face ||\n"
+             "\t\t    prev->hb_font != context->state->hb_font;\n"
+             "\t\tprev->font_string.reset();\n"
+             "\t\tprev->line_dash.clear();\n"
+             "\t\tprev->next = context->state_pool;\n"
+             "\t\tcontext->state_pool = prev;\n"
+             "\t\tif (font_changed)\n"
+             "\t\t\tset_font_size(context, context->state->font_size);\n"),
+            ("void free_context_2d(nx_canvas_context_2d_t *context) {\n\tfree_context_state(context->state);\n",
+             "void free_context_2d(nx_canvas_context_2d_t *context) {\n"
+             "\tfree_context_state(context->state);\n\tfree_context_state(context->state_pool);\n"),
+        ]
+        for old, new in reps:
+            assert s.count(old) == 1, ("canvas.cc state_pool", s.count(old), old[:80])
+            s = s.replace(old, new)
+        changed = True
+
+    if "getTotalMatrix().getScaleX() >= 1.75f" not in s:
+        old = "\tf.setSubpixel(true);\n\tf.setEdging(SkFont::Edging::kAntiAlias);\n"
+        new = (
+            "\t// 2x Hi-Res text canvases already render at double resolution; disabling\n"
+            "\t// subpixel glyph positioning avoids 4x FreeType strike cache misses.\n"
+            "\tbool hi_res =\n"
+            "\t    context->ctx && context->ctx->getTotalMatrix().getScaleX() >= 1.75f;\n"
+            "\tf.setSubpixel(!hi_res);\n"
+            "\tf.setEdging(SkFont::Edging::kAntiAlias);\n"
+        )
+        assert s.count(old) == 1, ("canvas.cc subpixel", s.count(old))
+        s = s.replace(old, new)
+        changed = True
+
+    old_mt = (
+        "\t\t// The advance width is unaffected by alignment; sum it directly.\n"
+        "\t\thb_buffer_t *buf = hb_buffer_create();\n"
+        "\t\thb_buffer_set_direction(buf, HB_DIRECTION_LTR);\n"
+        "\t\thb_buffer_set_script(buf, HB_SCRIPT_COMMON);\n"
+        "\t\thb_buffer_set_language(buf, hb_language_get_default());\n"
+        "\t\thb_buffer_add_utf8(buf, str, -1, 0, -1);\n"
+        "\t\thb_shape(context->state->hb_font, buf, NULL, 0);\n"
+        "\t\tunsigned int glyph_count = hb_buffer_get_length(buf);\n"
+        "\t\thb_glyph_position_t *gp = hb_buffer_get_glyph_positions(buf, NULL);\n"
+        "\t\tfor (unsigned int i = 0; i < glyph_count; ++i)\n"
+        "\t\t\twidth += gp[i].x_advance / 64.0;\n"
+        "\t\thb_buffer_destroy(buf);\n"
+    )
+    if old_mt in s:
+        s = s.replace(
+            old_mt,
+            "\t\t// The advance width is unaffected by alignment; reuse cached shaping.\n"
+            "\t\tif (str[0] != '\\0')\n"
+            "\t\t\twidth = nx_text::shape(context->state->hb_font, str).x;\n",
+        )
+        changed = True
+
+    if "void nx_canvas_fill_rect_rgba(" not in s:
+        anchor = "size_t nx_text_stats(double *out, size_t n) {"
+        assert s.count(anchor) == 1, ("canvas.cc fill_rect_rgba", s.count(anchor))
+        helpers = """// Fast single-call fillRect with explicit RGBA (0..255 r,g,b, 0..1 a),
+// bypassing save()/restore() and CSS fillStyle mutation.
+void nx_canvas_fill_rect_rgba(const FunctionCallbackInfo<Value> &info) {
+	ENTER_ARGV0;
+	double args[8];
+	if (!get_doubles(info, args, 8, 1))
+		return;
+	double w = args[2], h = args[3];
+	if (w == 0 || h == 0)
+		return;
+	nx_canvas_context_2d_state_t *s = context->state;
+	nx_rgba_t col = {args[4] / 255.0, args[5] / 255.0, args[6] / 255.0, args[7]};
+	SkPaint p;
+	p.setAntiAlias(true);
+	p.setStyle(SkPaint::kFill_Style);
+	p.setBlendMode(s->blend_mode);
+	p.setColor(rgba_to_color(col, s->global_alpha));
+	p.setImageFilter(shadow_filter(context));
+	cr->drawRect(SkRect::MakeXYWH((SkScalar)args[0], (SkScalar)args[1],
+	                              (SkScalar)w, (SkScalar)h),
+	             p);
+}
+
+// Fast in-place hue rotation directly on a raster canvas's premultiplied BGRA8 buffer.
+// Because hue rotation is homogeneous of degree 1 in (R,G,B), applying it directly to
+// premultiplied channels produces the exact same result without unpremul/ImageData copies.
+void nx_canvas_rotate_hue(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	nx_canvas_t *c = nx_get_canvas(iso, info[0]);
+	double deg = 0;
+	if (!c || c->gpu || c->surface_dirty || !c->data || c->width == 0 || c->height == 0 ||
+	    !info[1]->NumberValue(iso->GetCurrentContext()).To(&deg)) {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+	double off = fmod(fmod(deg, 360.0) + 360.0, 360.0);
+	if (off == 0.0) {
+		info.GetReturnValue().Set(true);
+		return;
+	}
+	const float offset6 = (float)(off / 60.0);
+	uint8_t *px = c->data;
+	const size_t n = (size_t)c->width * (size_t)c->height;
+	for (size_t i = 0; i < n; ++i) {
+		uint8_t *p = px + i * 4;
+		if (p[3] == 0) continue;
+		const uint8_t b = p[0], g = p[1], r = p[2];
+		const uint8_t cmax = r >= g ? (r >= b ? r : b) : (g >= b ? g : b);
+		const uint8_t cmin = r <= g ? (r <= b ? r : b) : (g <= b ? g : b);
+		const int delta = cmax - cmin;
+		if (delta == 0) continue;
+		const float inv_d = 1.0f / (float)delta;
+		float h6;
+		if (r == cmax) {
+			h6 = (float)(g - b) * inv_d;
+			if (h6 < 0.0f) h6 += 6.0f;
+		} else if (g == cmax) {
+			h6 = (float)(b - r) * inv_d + 2.0f;
+		} else {
+			h6 = (float)(r - g) * inv_d + 4.0f;
+		}
+		h6 += offset6;
+		if (h6 >= 6.0f) h6 -= 6.0f;
+		const int sector = (int)h6;
+		const float frac = h6 - (float)sector;
+		const float xm_f = (float)cmin + ((sector & 1) ? (float)delta * (1.0f - frac) : (float)delta * frac);
+		const uint8_t xm = (uint8_t)(xm_f + 0.5f);
+		switch (sector) {
+			case 0: p[2] = cmax; p[1] = xm;   p[0] = cmin; break;
+			case 1: p[2] = xm;   p[1] = cmax; p[0] = cmin; break;
+			case 2: p[2] = cmin; p[1] = cmax; p[0] = xm;   break;
+			case 3: p[2] = cmin; p[1] = xm;   p[0] = cmax; break;
+			case 4: p[2] = xm;   p[1] = cmin; p[0] = cmax; break;
+			default: p[2] = cmax; p[1] = cmin; p[0] = xm;  break;
+		}
+	}
+	info.GetReturnValue().Set(true);
+}
+"""
+        s = s.replace(anchor, helpers + anchor)
+        changed = True
+
+    # Scale canvas external-memory reporting to 1/8th if full buf_size was reported
+    old_c_ext = "\tcanvas->ext_bytes = buf_size;\n\tiso->AdjustAmountOfExternalAllocatedMemory((int64_t)buf_size);\n"
+    if old_c_ext in s:
+        s = s.replace(
+            old_c_ext,
+            "\tsize_t reported = buf_size >> 3;\n"
+            "\tcanvas->ext_bytes = reported;\n"
+            "\tif (reported > 0)\n"
+            "\t\tiso->AdjustAmountOfExternalAllocatedMemory((int64_t)reported);\n",
+        )
+        changed = True
+
+    if changed:
+        p.write_text(s, encoding="utf-8", newline="\n")
+        print("[patched] canvas.cc (perf v0.3.9)")
+
+    # 3. webgl.cc: raw realloc scratch_buf (avoid 110 MB zero-fill) + NEON unpremultiply
+    p = SRC / "webgl.cc"
+    s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    w_changed = False
+    if "ensure_scratch(" not in s:
+        if "\tstd::vector<uint8_t> scratch_buf;\n" in s:
+            s = s.replace(
+                "\tstd::vector<uint8_t> scratch_buf;\n",
+                "\tuint8_t *scratch_buf = nullptr;\n"
+                "\tsize_t scratch_cap = 0;\n"
+                "\tuint32_t scratch_small_uploads = 0;\n",
+            )
+            s = s.replace(
+                "\tGlobal<Object> protos[K_COUNT];\n};",
+                """\tGlobal<Object> protos[K_COUNT];
+
+\t~WebGLState() {
+\t\tif (scratch_buf) {
+\t\t\tfree(scratch_buf);
+\t\t\tscratch_buf = nullptr;
+\t\t\tscratch_cap = 0;
+\t\t}
+\t}
+
+\tuint8_t *ensure_scratch(size_t needed) {
+\t\tif (needed == 0)
+\t\t\treturn scratch_buf;
+\t\tif (scratch_cap > 32 * 1024 * 1024 && needed <= 4 * 1024 * 1024) {
+\t\t\tif (++scratch_small_uploads >= 64) {
+\t\t\t\tfree(scratch_buf);
+\t\t\t\tscratch_buf = nullptr;
+\t\t\t\tscratch_cap = 0;
+\t\t\t\tscratch_small_uploads = 0;
+\t\t\t}
+\t\t} else if (needed > 4 * 1024 * 1024) {
+\t\t\tscratch_small_uploads = 0;
+\t\t}
+\t\tif (needed > scratch_cap) {
+\t\t\tuint8_t *next = (uint8_t *)realloc(scratch_buf, needed);
+\t\t\tif (!next)
+\t\t\t\treturn nullptr;
+\t\t\tscratch_buf = next;
+\t\t\tscratch_cap = needed;
+\t\t}
+\t\treturn scratch_buf;
+\t}
+};""",
+            )
+            w_changed = True
+    if "st->scratch_buf" in s and "st->scratch_small_uploads = 0;" not in s.split("nx_webgl_exit")[1]:
+        s = s.replace(
+            "void nx_webgl_exit(void) {\n\tif (!st)\n\t\treturn;\n\twebgl_teardown_egl();\n",
+            "void nx_webgl_exit(void) {\n\tif (!st)\n\t\treturn;\n\twebgl_teardown_egl();\n"
+            "\tif (st->scratch_buf) {\n"
+            "\t\tfree(st->scratch_buf);\n"
+            "\t\tst->scratch_buf = nullptr;\n"
+            "\t\tst->scratch_cap = 0;\n"
+            "\t\tst->scratch_small_uploads = 0;\n"
+            "\t}\n",
+        )
+        w_changed = True
+    if w_changed:
+        # Also switch apply_unpack_emulation / tex_image_2d_common / tex_image_2d_source_common
+        # from std::vector::resize (zero-fill) to st->ensure_scratch().
+        s = s.replace(
+            "                                      GLenum format, GLenum type,\n"
+            "                                      std::vector<uint8_t> &tmp) {",
+            "                                      GLenum format, GLenum type) {",
+        )
+        s = s.replace(
+            "\ttmp.resize(stride * height);\n",
+            "\tsize_t total_bytes = stride * height;\n"
+            "\tuint8_t *tmp = st->ensure_scratch(total_bytes);\n"
+            "\tif (!tmp)\n\t\treturn src;\n",
+        )
+        s = s.replace("tmp.data()", "tmp")
+        s = s.replace("\tstd::vector<uint8_t> tmp;\n", "")
+        s = s.replace("bpp, format, type, tmp);", "bpp, format, type);")
+        s = s.replace(
+            "\tst->scratch_buf.resize(total);\n",
+            "\tuint8_t *scratch = st->ensure_scratch(total);\n"
+            "\tif (!scratch) {\n\t\tinfo.GetReturnValue().Set(false);\n\t\treturn;\n\t}\n",
+        )
+        s = s.replace("st->scratch_buf.data()", "scratch")
+
+    if "vdivq_f32(v255, af)" not in s and "convert_bgra_premul_to_gl" in s:
+        old_neon = (
+            "\t\t\t\tif (vmaxvq_u8(px.val[3]) == 0) {\n"
+            "\t\t\t\t\tmemset(out + x * 4, 0, 64);\n"
+            "\t\t\t\t\tcontinue;\n"
+            "\t\t\t\t}\n"
+            "\t\t\t\tfor (size_t k = 0; k < 16; k++) {"
+        )
+        if old_neon in s:
+            end_marker = "\t\t\t\t}\n\t\t\t}\n#endif\n"
+            idx0 = s.index(old_neon)
+            idx1 = s.index(end_marker, idx0) + len("\t\t\t\t}\n")
+            new_neon = """\t\t\t\tif (vmaxvq_u8(px.val[3]) == 0) {
+\t\t\t\t\tmemset(out + x * 4, 0, 64);
+\t\t\t\t\tcontinue;
+\t\t\t\t}
+\t\t\t\t// Vectorized AArch64 NEON unpremultiply + BGRA->RGBA swap for mixed-alpha blocks
+\t\t\t\tconst float32x4_t v255 = vdupq_n_f32(255.0f);
+\t\t\t\tconst float32x4_t v1 = vdupq_n_f32(1.0f);
+\t\t\t\tconst float32x4_t vhalf = vdupq_n_f32(0.5f);
+\t\t\t\tauto unpremul_lane = [&](uint8x16_t ch, uint8x16_t al) -> uint8x16_t {
+\t\t\t\t\tuint16x8_t c_lo = vmovl_u8(vget_low_u8(ch));
+\t\t\t\t\tuint16x8_t c_hi = vmovl_u8(vget_high_u8(ch));
+\t\t\t\t\tuint16x8_t a_lo = vmovl_u8(vget_low_u8(al));
+\t\t\t\t\tuint16x8_t a_hi = vmovl_u8(vget_high_u8(al));
+\t\t\t\t\tauto do4 = [&](uint32x4_t cv, uint32x4_t av) -> uint16x4_t {
+\t\t\t\t\t\tuint32x4_t nz = vcgtq_u32(av, vdupq_n_u32(0));
+\t\t\t\t\t\tfloat32x4_t af = vcvtq_f32_u32(vbslq_u32(nz, av, vdupq_n_u32(1)));
+\t\t\t\t\t\tfloat32x4_t scale = vbslq_f32(nz, vdivq_f32(v255, af), v1);
+\t\t\t\t\t\tfloat32x4_t cf = vmlaq_f32(vhalf, vcvtq_f32_u32(cv), scale);
+\t\t\t\t\t\tcf = vminq_f32(cf, v255);
+\t\t\t\t\t\treturn vqmovn_u32(vcvtq_u32_f32(cf));
+\t\t\t\t\t};
+\t\t\t\t\tuint16x8_t r_lo = vcombine_u16(do4(vmovl_u16(vget_low_u16(c_lo)), vmovl_u16(vget_low_u16(a_lo))),
+\t\t\t\t\t                               do4(vmovl_u16(vget_high_u16(c_lo)), vmovl_u16(vget_high_u16(a_lo))));
+\t\t\t\t\tuint16x8_t r_hi = vcombine_u16(do4(vmovl_u16(vget_low_u16(c_hi)), vmovl_u16(vget_low_u16(a_hi))),
+\t\t\t\t\t                               do4(vmovl_u16(vget_high_u16(c_hi)), vmovl_u16(vget_high_u16(a_hi))));
+\t\t\t\t\treturn vcombine_u8(vqmovn_u16(r_lo), vqmovn_u16(r_hi));
+\t\t\t\t};
+\t\t\t\tuint8x16x4_t res;
+\t\t\t\tres.val[0] = unpremul_lane(px.val[2], px.val[3]);
+\t\t\t\tres.val[1] = unpremul_lane(px.val[1], px.val[3]);
+\t\t\t\tres.val[2] = unpremul_lane(px.val[0], px.val[3]);
+\t\t\t\tres.val[3] = px.val[3];
+\t\t\t\tvst4q_u8(out + x * 4, res);
+"""
+            s = s[:idx0] + new_neon + s[idx1:]
+            w_changed = True
+
+    if w_changed:
+        p.write_text(s, encoding="utf-8", newline="\n")
+        print("[patched] webgl.cc (perf v0.3.9)")
+
+    # 4. image.cc: avoid reporting full decoded RGBA bytes to V8 external memory
+    p = SRC / "image.cc"
+    s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    if "AdjustAmountOfExternalAllocatedMemory" in s:
+        import re
+        s2 = re.sub(r"\t+[^\n]*AdjustAmountOfExternalAllocatedMemory[^\n]*\n", "", s)
+        if s2 != s:
+            p.write_text(s2, encoding="utf-8", newline="\n")
+            print("[patched] image.cc (removed V8 external memory thrashing)")
+
+
+patch_perf_v039()

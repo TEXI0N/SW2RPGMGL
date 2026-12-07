@@ -343,7 +343,9 @@ export function createMzScriptPreparer(extraSkipPlugins?: string[]): ScriptFilte
       if (clean) skipSet.add(clean);
     }
   }
-  return (path: string, source: string): string | null => {
+  return (path: string, source: string, opts?: { nativeGlobal?: boolean }): string | null => {
+    // a native classic script (runGameScript) already has <script> scoping: no hoisting or 'use strict' removal
+    const nativeGlobal = Boolean(opts?.nativeGlobal);
     const lower = path.replace(/\\/g, '/').toLowerCase();
     // Skip effekseer.min.js & vorbisdecoder.js because we shim Effekseer (wasm=off)
     // and use nx.js's native C++ FFmpeg WebAudio decoder for .ogg/.ogg_.
@@ -357,14 +359,15 @@ export function createMzScriptPreparer(extraSkipPlugins?: string[]): ScriptFilte
       }
       // a strict-mode script run through eval keeps its top-level vars to itself; as a <script> tag in
       // a browser they are globals other plugins use (DotMoveSystem.js -> DotMoveSystem_FunctionEx.js)
-      let out = stripTopLevelUseStrict(rewriteUnsupportedUnicodeProps(source));
+      let out = rewriteUnsupportedUnicodeProps(source);
+      if (!nativeGlobal) out = stripTopLevelUseStrict(out);
       out = wrapAsmFactory(foldObfuscatedStringTable(out, path));
       out = disableHtmlChoiceOverlay(out, path);
-      out = hoistTopLevelLexicals(out);
+      if (!nativeGlobal) out = hoistTopLevelLexicals(out);
       return out;
     }
     if (lower.endsWith('/js/plugins.js') || lower === 'js/plugins.js') {
-      return hoistTopLevelLexicals(source);
+      return nativeGlobal ? source : hoistTopLevelLexicals(source);
     }
     return source;
   };
@@ -699,9 +702,14 @@ export function installFastScreenSnap(runtime: Record<string, any>): void {
     const renderer = runtime.Graphics?.app?.renderer;
     const width = runtime.Graphics?.width;
     const height = runtime.Graphics?.height;
-    if (!renderer?.extract?.canvas || !PIXI?.RenderTexture?.create || !(width > 0) || !(height > 0)) return null;
-    const rt = PIXI.RenderTexture.create(width, height);
-    renderer.render(stage, rt);
+    // PIXI v6: reading renderer.extract prints a deprecation stack; plugins.extract is the same object
+    const extract = renderer?.plugins?.extract ?? renderer?.extract;
+    if (!extract?.canvas || !PIXI?.RenderTexture?.create || !(width > 0) || !(height > 0)) return null;
+    // PIXI v5+ takes an options object; v6 prints a deprecation stack for the positional forms on every snap
+    const pixiMajor = parseInt(String(PIXI.VERSION ?? '5'), 10) || 5;
+    const rt = pixiMajor >= 5 ? PIXI.RenderTexture.create({ width, height }) : PIXI.RenderTexture.create(width, height);
+    if (pixiMajor >= 6) renderer.render(stage, { renderTexture: rt });
+    else renderer.render(stage, rt);
     stage.worldTransform.identity();
 
     const bitmap = Object.create(Bitmap.prototype);
@@ -722,7 +730,7 @@ export function installFastScreenSnap(runtime: Record<string, any>): void {
       dropAccessors();
       if (released) return;
       const t0 = performance.now();
-      const canvas = renderer.extract.canvas(rt);
+      const canvas = extract.canvas(rt);
       bitmap._createCanvas(width, height);
       bitmap._context.drawImage(canvas, 0, 0);
       canvas.width = 0;
@@ -1026,6 +1034,9 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
       if (insideRender) return null;
       const renderer = runtime.Graphics?._app?.renderer;
       if (!renderer || !PIXI?.RenderTexture?.create || !PIXI?.Sprite || !PIXI?.Texture || !ColorFilter) return null;
+      // Never bake into a secondary RenderTexture while another RenderTexture pass is active.
+      if (renderer.renderTexture?.current) return null;
+      let tmpTex: any = null;
       try {
         const rt = PIXI.RenderTexture.create({ width: w, height: h });
         if (!sharedHueSpr) {
@@ -1033,18 +1044,41 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
           sharedHueFilter = new ColorFilter();
           sharedHueSpr.filters = [sharedHueFilter];
         }
-        sharedHueSpr.texture = new PIXI.Texture(bmp.baseTexture);
+        tmpTex = new PIXI.Texture(bmp.baseTexture);
+        sharedHueSpr.texture = tmpTex;
         sharedHueFilter.setHue(hKey);
         sharedHueFilter.enabled = true;
-        renderer.render(sharedHueSpr, rt, true);
+        // PIXI v6 prints a deprecation stack for the positional (object, renderTexture, clear) form
+        if ((parseInt(String(PIXI.VERSION ?? '5'), 10) || 5) >= 6) renderer.render(sharedHueSpr, { renderTexture: rt, clear: true });
+        else renderer.render(sharedHueSpr, rt, true);
         sharedHueSpr.texture = PIXI.Texture.EMPTY;
+        tmpTex.destroy(false);
+        tmpTex = null;
         if (!bmp._drHueRts) bmp._drHueRts = Object.create(null);
         bmp._drHueRts[hKey] = rt;
         return rt;
       } catch {
+        if (sharedHueSpr) sharedHueSpr.texture = PIXI.Texture.EMPTY;
+        try { tmpTex?.destroy?.(false); } catch { /* ignore */ }
         return null;
       }
     };
+
+    const BmpProto = runtime.Bitmap?.prototype;
+    if (BmpProto && typeof BmpProto.destroy === 'function' && !BmpProto.__drHueDestroyHooked) {
+      BmpProto.__drHueDestroyHooked = true;
+      const origBmpDestroy = BmpProto.destroy;
+      BmpProto.destroy = function () {
+        const rts = this?._drHueRts;
+        if (rts) {
+          this._drHueRts = null;
+          for (const k in rts) {
+            try { rts[k]?.destroy?.(true); } catch { /* ignore */ }
+          }
+        }
+        return origBmpDestroy.apply(this, arguments);
+      };
+    }
 
     const origSprRefresh = SprProto._refresh;
     const origSprUpdCf = SprProto._updateColorFilter;
@@ -1150,7 +1184,8 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
               const savedAlpha = bg.alpha;
               bg.alpha = 1;
               bf.enabled = true;
-              renderer.render(bg, rt, true);
+              if ((parseInt(String(PIXI.VERSION ?? '5'), 10) || 5) >= 6) renderer.render(bg, { renderTexture: rt, clear: true });
+              else renderer.render(bg, rt, true);
               bg.alpha = savedAlpha;
               bg.filters = null;
               bg._bitmap = null;
@@ -1330,10 +1365,16 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
         const rects: Float32Array = this._drRects;
         // Rects that were only added since the last time (incremental map painting)
         const filled = Math.min(this._drFilled | 0, numElements);
-        let index = filled * 36;
-        for (let i = filled; i < numElements; i++) {
-          writeQuad(vertexArray, index, rects, i * 7);
-          index += 36;
+        const nativeBuild = (globalThis as any).__drNative?.buildTilemapQuads;
+        let index = numElements * 36;
+        if (filled < numElements) {
+          if (typeof nativeBuild !== 'function' || !nativeBuild(rects, vertexArray, filled, numElements)) {
+            let idx = filled * 36;
+            for (let i = filled; i < numElements; i++) {
+              writeQuad(vertexArray, idx, rects, i * 7);
+              idx += 36;
+            }
+          }
         }
         this._drFilled = numElements;
         this._vertexBuffer.update(vertexArray.subarray(0, index));
@@ -1519,6 +1560,195 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
           }
         }
       };
+    } else if (
+      typeof origSortChildren === 'function' &&
+      cmpSrc.includes('_drill_COEF_sort')
+    ) {
+      // Drill_CoreOfEventFrame overrides _compareChildOrder to sort by `_drill_COEF_sort` and
+      // allocates `this._compareChildOrder.bind(this)` + runs Array.prototype.sort every frame.
+      const fastDrillCmp = (a: any, b: any): number => {
+        const ds = (a._drill_COEF_sort || 0) - (b._drill_COEF_sort || 0);
+        if (ds !== 0) return ds;
+        return (a.spriteId || 0) - (b.spriteId || 0);
+      };
+      TmProto._sortChildren = function () {
+        if (typeof this.drill_COEF_refreshSortBefore === 'function') {
+          this.drill_COEF_refreshSortBefore();
+        }
+        const children = this.children;
+        const len = children ? children.length : 0;
+        if (len <= 1) return;
+        let prevS = children[0]._drill_COEF_sort || 0;
+        let prevId = children[0].spriteId || 0;
+        let sorted = true;
+        for (let i = 1; i < len; i++) {
+          const cur = children[i];
+          const cs = cur._drill_COEF_sort || 0;
+          const cid = cur.spriteId || 0;
+          if (cs < prevS || (cs === prevS && cid < prevId)) {
+            sorted = false;
+            break;
+          }
+          prevS = cs;
+          prevId = cid;
+        }
+        if (sorted) return;
+        let shifts = 0;
+        const maxShifts = len * 4;
+        for (let i = 1; i < len; i++) {
+          const item = children[i];
+          const is = item._drill_COEF_sort || 0;
+          const iid = item.spriteId || 0;
+          let j = i - 1;
+          while (j >= 0) {
+            const c = children[j];
+            const cs = c._drill_COEF_sort || 0;
+            if (cs < is || (cs === is && (c.spriteId || 0) <= iid)) break;
+            j--;
+          }
+          if (j < i - 1) {
+            shifts += i - 1 - j;
+            if (shifts > maxShifts) {
+              children.sort(fastDrillCmp);
+              return;
+            }
+            for (let k = i; k > j + 1; k--) children[k] = children[k - 1];
+            children[j + 1] = item;
+          }
+        }
+      };
+      log('[mz-compat] Drill_CoreOfEventFrame: fast O(N) Tilemap._sortChildren enabled');
+    }
+
+    // Per-frame cache for Game_Map.prototype.events() (Drill_CoreOfEventManager copies the array on
+    // every call, and Community_Lighting_MZ / DotMoveSystem call $gameMap.events() 20-100x per frame).
+    const GmProto = runtime.Game_Map?.prototype;
+    if (GmProto && typeof GmProto.events === 'function' && !GmProto.__drEventsCached) {
+      GmProto.__drEventsCached = true;
+      const origEvents = GmProto.events;
+      GmProto.events = function () {
+        const fc = runtime.Graphics?.frameCount ?? -1;
+        const evLen = this._events ? this._events.length : 0;
+        const tankLen = this._drill_COEM_availableEventTank ? this._drill_COEM_availableEventTank.length : -1;
+        if (
+          this._drEvCache &&
+          this._drEvCacheFc === fc &&
+          this._drEvCacheLen === evLen &&
+          this._drEvCacheTankLen === tankLen
+        ) {
+          return this._drEvCache;
+        }
+        const res = origEvents.call(this);
+        this._drEvCache = res;
+        this._drEvCacheFc = fc;
+        this._drEvCacheLen = evLen;
+        this._drEvCacheTankLen = tankLen;
+        return res;
+      };
+    }
+
+    // QJ-MapProjectileMZ: preloadImgQJ_toGPU() synchronously uploads multiple 4800x5760 (~110 MiB each)
+    // fullscreen effect sheets on EVERY map transfer (~350-400 ms stall + 550 MiB VRAM churn).
+    // Let PIXI upload them lazily on first actual draw instead.
+    const SmProto = runtime.Scene_Map?.prototype;
+    if (SmProto && typeof SmProto.preloadImgQJ_toGPU === 'function' && !SmProto.__drLazyQjGpu) {
+      SmProto.__drLazyQjGpu = true;
+      SmProto.preloadImgQJ_toGPU = function () {};
+      log('[mz-compat] QJ-MapProjectileMZ: deferred synchronous GPU texture preload to on-demand');
+    }
+
+    // Shiroin_TallGrass: per-character wading masks allocate Int32Array/Set/strings and attach
+    // multi-rect PIXI.Graphics stencil masks (breaking WebGL batching), while Core.step() triggers
+    // pixel-by-pixel JS strip redraws + putImageData uploads every frame. Disable wading stencil
+    // masks (grass strips already Z-sort in front of characters) and run grass physics at 20 Hz.
+    const tg = (globalThis as any).ShiroinTallGrass;
+    if (tg && typeof tg === 'object' && !tg.__drThrottled) {
+      tg.__drThrottled = true;
+      if (typeof tg.updateWading === 'function') {
+        tg.updateWading = function (st: any) {
+          if (st && st.wade && st.wade.size > 0 && typeof tg.clearMask === 'function') {
+            tg.clearMask(st);
+          }
+        };
+      }
+      if (typeof tg.tick === 'function') {
+        const origTgTick = tg.tick;
+        tg.tick = function (bullet: any) {
+          const st = tg._state;
+          if (st && st.ready && st.tilemap && st.bullet === bullet) {
+            const c = ((st._drTickCount || 0) + 1) | 0;
+            st._drTickCount = c;
+            if (c % 3 !== 0) return;
+            st.time = (st.time || 0) + 2 / 60;
+          }
+          return origTgTick.call(this, bullet);
+        };
+      }
+      if (typeof tg.updateSprites === 'function') {
+        const origTgUpdateSprites = tg.updateSprites;
+        tg.updateSprites = function (st: any) {
+          if (st && st.ready) {
+            const gm = (globalThis as any).$gameMap;
+            const gs = (globalThis as any).$gameScreen;
+            const dx = gm ? gm.displayX() : 0;
+            const dy = gm ? gm.displayY() : 0;
+            const zm = gs ? gs.zoomScale() || 1 : 1;
+            const fr = st.frame | 0;
+            const hasActive = (st.parts && st.parts.length > 0) || (st.flames && st.flames.length > 0);
+            if (
+              !hasActive &&
+              st._drSprDx === dx &&
+              st._drSprDy === dy &&
+              st._drSprZm === zm &&
+              st._drSprFr === fr
+            ) {
+              return;
+            }
+            st._drSprDx = dx;
+            st._drSprDy = dy;
+            st._drSprZm = zm;
+            st._drSprFr = fr;
+          }
+          return origTgUpdateSprites.call(this, st);
+        };
+      }
+      log('[mz-compat] Shiroin_TallGrass: disabled wading stencil masks & throttled grass tick to 20 Hz');
+    }
+
+    // Shiroin_GpuLighting: forces Community_Lighting_MZ._updateMask to run every frame (bypassing
+    // HalfResPatch's 2-frame interval) and executes renderer.render() inside update(). Restore a
+    // 2-frame update cadence while always rendering immediately on map entry.
+    const gpuLight = (globalThis as any).ShiroinGpuLighting;
+    const SsmProto = runtime.Spriteset_Map?.prototype;
+    if (gpuLight && SsmProto && typeof SsmProto.createLightmask === 'function' && !SsmProto.__drGpuLightThrottled) {
+      SsmProto.__drGpuLightThrottled = true;
+      const origCreateLightmask = SsmProto.createLightmask;
+      SsmProto.createLightmask = function () {
+        const r = origCreateLightmask.apply(this, arguments);
+        const lm = this._lightmask;
+        if (lm) {
+          const lmProto = Object.getPrototypeOf(lm);
+          if (lmProto && typeof lmProto._updateMask === 'function' && !lmProto.__drThrottledUpdateMask) {
+            lmProto.__drThrottledUpdateMask = true;
+            const origUpdateMask = lmProto._updateMask;
+            lmProto._updateMask = function () {
+              const mapId = (globalThis as any).$gameMap ? (globalThis as any).$gameMap.mapId() : -1;
+              if (this._drLastLightMapId !== mapId) {
+                this._drLastLightMapId = mapId;
+                this._drLightTick = 0;
+              }
+              const tick = ((this._drLightTick || 0) + 1) | 0;
+              this._drLightTick = tick;
+              if (tick > 2 && (tick & 1) === 0 && this._gpuMask) {
+                return;
+              }
+              return origUpdateMask.apply(this, arguments);
+            };
+          }
+        }
+        return r;
+      };
+      log('[mz-compat] Shiroin_GpuLighting: restored 2-frame lighting update cadence');
     }
   }
 
@@ -2786,6 +3016,32 @@ export function installMzCompat(
   };
   let hitchDetailsThisWindow = 0;
   let perfLogCount = 0;
+  // Lightweight per-tick update sub-phase profiler for [mz-hitch] diagnosis (active only while
+  // hitch details are still being logged, zero work after 60 hitches).
+  const updProf = { map: 0, ev: 0, qj: 0, pl: 0, ss: 0, tm: 0, ch: 0 };
+  let updProfInstalled = false;
+  const installUpdProf = () => {
+    if (updProfInstalled) return;
+    updProfInstalled = true;
+    const wrap = (proto: any, method: string, key: keyof typeof updProf) => {
+      if (!proto || typeof proto[method] !== 'function') return;
+      const orig = proto[method];
+      proto[method] = function () {
+        if (hitchDetailsLogged >= 60) return orig.apply(this, arguments);
+        const t = performance.now();
+        const r = orig.apply(this, arguments);
+        updProf[key] += performance.now() - t;
+        return r;
+      };
+    };
+    wrap(runtime.Game_Map?.prototype, 'update', 'map');
+    wrap(runtime.Game_Map?.prototype, 'updateEvents', 'ev');
+    wrap(runtime.Game_Map?.prototype, 'updateProjectilesQJ', 'qj');
+    wrap(runtime.Game_Player?.prototype, 'update', 'pl');
+    wrap(runtime.Spriteset_Map?.prototype, 'update', 'ss');
+    wrap(runtime.Tilemap?.prototype, 'update', 'tm');
+    wrap(runtime.Scene_Base?.prototype, 'updateChildren', 'ch');
+  };
 
   // Live PRO HUD rolling metrics & 48-frame sparkline ring buffer for MZ
   let mzHudFrames = 0;
@@ -3189,6 +3445,10 @@ export function installMzCompat(
         return;
       }
 
+      if (hitchDetailsLogged < 60) {
+        if (!updProfInstalled) installUpdProf();
+        updProf.map = updProf.ev = updProf.qj = updProf.pl = updProf.ss = updProf.tm = updProf.ch = 0;
+      }
       const tc0 = gl?.__drTexCounters?.();
       if (tc0) gl.__drResetTexMax?.();
       const upd0 = perfUpdMs;
@@ -3208,19 +3468,32 @@ export function installMzCompat(
         perfHitches++;
         if (tickDt > perfHitchMax) perfHitchMax = tickDt;
         // Explain the first few stalls of each 10 s window: game update vs drawing vs texture uploads
-        if (hitchDetailsLogged < 60 && hitchDetailsThisWindow < 4) {
+        const hitchScene = SceneManager?._scene?.constructor?.name || 'none';
+        if (hitchDetailsLogged < 60 && hitchDetailsThisWindow < 4 && hitchScene !== 'Scene_Boot' && hitchScene !== 'none') {
           hitchDetailsLogged++;
           hitchDetailsThisWindow++;
-          const texInfo = tc0 && tc1
+          const texInfo = tc0 && tc1 && tc1[0] > tc0[0]
             ? ` texUploads=${tc1[0] - tc0[0]} (${texDt.toFixed(1)}ms, largest ${tc1[2].toFixed(1)}ms ${Math.round(Math.sqrt(tc1[3]))}^2px)`
             : '';
           const heap1 = heap0 >= 0 ? heapUsedMiB() : -1;
           const heapInfo = heap0 >= 0 && heap1 >= 0
             ? ` heap=${heap0.toFixed(1)}->${heap1.toFixed(1)}MiB${heap1 < heap0 - 1 ? ' (GC)' : ''}`
             : '';
+          let updSub = '';
+          if (updDt > 15) {
+            const parts: string[] = [];
+            if (updProf.map >= 0.5) parts.push(`map=${updProf.map.toFixed(1)}`);
+            if (updProf.ev >= 0.5) parts.push(`ev=${updProf.ev.toFixed(1)}`);
+            if (updProf.qj >= 0.5) parts.push(`qj=${updProf.qj.toFixed(1)}`);
+            if (updProf.pl >= 0.5) parts.push(`pl=${updProf.pl.toFixed(1)}`);
+            if (updProf.ss >= 0.5) parts.push(`ss=${updProf.ss.toFixed(1)}`);
+            if (updProf.tm >= 0.5) parts.push(`tm=${updProf.tm.toFixed(1)}`);
+            if (updProf.ch >= 0.5) parts.push(`ch=${updProf.ch.toFixed(1)}`);
+            if (parts.length > 0) updSub = ` upd[${parts.join(' ')}]`;
+          }
           log(
             `[mz-hitch] ${tickDt.toFixed(0)}ms: update=${updDt.toFixed(1)}ms render=${Math.max(0, tickDt - updDt).toFixed(1)}ms` +
-            `${texInfo}${heapInfo}${textInfo} scene=${SceneManager?._scene?.constructor?.name || 'none'}`,
+            `${updSub}${texInfo}${heapInfo}${textInfo} scene=${hitchScene}`,
           );
         }
       }
@@ -3276,14 +3549,15 @@ export function installMzCompat(
           perfLogCount++;
           const st = gl?.__drGetStats?.();
           const extra = st
-            ? ` draws=${st.draws} tex=${st.texUploads} rbFix=${st.rbFixes} glErr=0x${(st.err >>> 0).toString(16)}`
+            ? ` draws=${st.draws} tex=${st.texUploads}${st.rbFixes ? ` rbFix=${st.rbFixes}` : ''}` +
+              `${st.err ? ` glErr=0x${(st.err >>> 0).toString(16)}` : ''}`
             : '';
           const split = perfFrames > 0
             ? ` update=${(perfUpdMs / perfFrames).toFixed(1)}ms render=${(perfRenMs / perfFrames).toFixed(1)}ms` +
               ` texUpload=${(perfTexMs / perfFrames).toFixed(1)}ms` +
               ` hitch=${perfHitches}(max ${Math.round(perfHitchMax)}ms)`
             : '';
-          log(`[mz-perf] fps=${fps.toFixed(1)}${split} scene=${sceneName} size=${Graphics.width}x${Graphics.height} webgl2=true${extra}`);
+          log(`[mz-perf] fps=${fps.toFixed(1)}${split} scene=${sceneName}${extra}`);
         }
         perfFrames = 0;
         perfLastLog = now;
@@ -3301,6 +3575,19 @@ export function installMzCompat(
   if (SceneManager && !SceneManager.__drMzErrHooked) {
     SceneManager.__drMzErrHooked = true;
     const origChangeScene = SceneManager.changeScene;
+    let extAfterGcMiB = -1;
+    let heapAfterGcMiB = -1;
+    const readMemMiB = () => {
+      try {
+        const m = (globalThis as any).Switch?.memoryUsage?.();
+        return {
+          ext: typeof m?.externalMemory === 'number' ? m.externalMemory / (1024 * 1024) : -1,
+          heap: typeof m?.heapUsed === 'number' ? m.heapUsed / (1024 * 1024) : -1,
+        };
+      } catch {
+        return { ext: -1, heap: -1 };
+      }
+    };
     if (typeof origChangeScene === 'function') {
       SceneManager.changeScene = function () {
         const prevScene = this._scene;
@@ -3309,18 +3596,30 @@ export function installMzCompat(
           const MenuBase = runtime.Scene_MenuBase;
           const isMenu = typeof MenuBase === 'function' && (prevScene instanceof MenuBase || this._scene instanceof MenuBase);
           const now = performance.now();
-          // Only while the outgoing scene is faded to black (see isSceneHiddenForGc): battle-start effects
-          // without a fade-out would otherwise freeze for 100+ ms and drift from their sound.
+          // Only while the outgoing scene is faded to black (see isSceneHiddenForGc) AND memory actually grew:
+          // avoids unnecessary 100-155 ms STW pauses on map transfers when V8's incremental GC is keeping up.
           if (!isMenu && now - lastAutoGcMs >= 30000 && isSceneHiddenForGc(prevScene, runtime)) {
-            try {
-              const t0 = performance.now();
-              runtime.gc();
-              lastAutoGcMs = performance.now();
-              const dt = lastAutoGcMs - t0;
-              if (dt >= 25) {
-                log(`[mz-gc] scene gc (${prevScene.constructor?.name || '?'}->${this._scene?.constructor?.name || '?'}) took ${dt.toFixed(1)}ms`);
-              }
-            } catch { /* ignore */ }
+            const mem = readMemMiB();
+            const extGrowth = extAfterGcMiB >= 0 && mem.ext >= 0 ? mem.ext - extAfterGcMiB : 0;
+            const heapGrowth = heapAfterGcMiB >= 0 && mem.heap >= 0 ? mem.heap - heapAfterGcMiB : 0;
+            const highWater = (mem.ext >= 192) || (mem.heap >= 256);
+            if (extAfterGcMiB < 0 && heapAfterGcMiB < 0) {
+              extAfterGcMiB = mem.ext;
+              heapAfterGcMiB = mem.heap;
+            } else if (extGrowth >= 48 || heapGrowth >= 64 || highWater) {
+              try {
+                const t0 = performance.now();
+                runtime.gc();
+                lastAutoGcMs = performance.now();
+                const after = readMemMiB();
+                extAfterGcMiB = after.ext;
+                heapAfterGcMiB = after.heap;
+                const dt = lastAutoGcMs - t0;
+                if (dt >= 25) {
+                  log(`[mz-gc] scene gc (${prevScene.constructor?.name || '?'}->${this._scene?.constructor?.name || '?'}) took ${dt.toFixed(1)}ms`);
+                }
+              } catch { /* ignore */ }
+            }
           }
         }
         return res;

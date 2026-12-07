@@ -55,7 +55,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.8"
+#define SW2RPGMGL_VERSION "0.3.9"
 #endif
 
 namespace {
@@ -176,13 +176,22 @@ u32 writeWasmCStr(const std::string& s, u32 ptr, u32 maxBytes) {
   return static_cast<u32>(copyLen);
 }
 
-inline void writeWasmU16(u32 ptr, uint16_t v) { memcpy(wasmPtr(ptr), &v, 2); }
-inline void writeWasmU32(u32 ptr, uint32_t v) { memcpy(wasmPtr(ptr), &v, 4); }
-inline void writeWasmI32(u32 ptr, int32_t v) { memcpy(wasmPtr(ptr), &v, 4); }
-inline void writeWasmU64(u32 ptr, uint64_t v) { memcpy(wasmPtr(ptr), &v, 8); }
-inline void writeWasmI64(u32 ptr, int64_t v) { memcpy(wasmPtr(ptr), &v, 8); }
-inline void writeWasmF64(u32 ptr, double v) { memcpy(wasmPtr(ptr), &v, 8); }
-inline uint32_t readWasmU32(u32 ptr) { uint32_t v; memcpy(&v, wasmPtr(ptr), 4); return v; }
+// Whether [ptr, ptr + n) lies in the wasm memory: a bad pointer from the game is ignored instead of writing
+// outside it (the host side has no bounds checks of its own)
+inline bool wasmRange(u32 ptr, uint64_t n) {
+  return g_inst.w2c_memory.data && static_cast<uint64_t>(ptr) + n <= g_inst.w2c_memory.size;
+}
+inline void writeWasmU16(u32 ptr, uint16_t v) { if (wasmRange(ptr, 2)) memcpy(wasmPtr(ptr), &v, 2); }
+inline void writeWasmU32(u32 ptr, uint32_t v) { if (wasmRange(ptr, 4)) memcpy(wasmPtr(ptr), &v, 4); }
+inline void writeWasmI32(u32 ptr, int32_t v) { if (wasmRange(ptr, 4)) memcpy(wasmPtr(ptr), &v, 4); }
+inline void writeWasmU64(u32 ptr, uint64_t v) { if (wasmRange(ptr, 8)) memcpy(wasmPtr(ptr), &v, 8); }
+inline void writeWasmI64(u32 ptr, int64_t v) { if (wasmRange(ptr, 8)) memcpy(wasmPtr(ptr), &v, 8); }
+inline void writeWasmF64(u32 ptr, double v) { if (wasmRange(ptr, 8)) memcpy(wasmPtr(ptr), &v, 8); }
+inline uint32_t readWasmU32(u32 ptr) {
+  uint32_t v = 0;
+  if (wasmRange(ptr, 4)) memcpy(&v, wasmPtr(ptr), 4);
+  return v;
+}
 
 std::unordered_map<std::string, u32> g_staticStrCache;
 u32 staticWasmStr(const char* s) {
@@ -384,8 +393,9 @@ int g_minusTapFrames = 0;  // gamepad mode: a short tap presses gamepad button 8
 // (some show "controller not supported" when one is there).
 //   Right stick: R left click, ZL right click, ZR fast/precise, R3 shows/hides the pointer
 //   Left stick:  L left click, ZR right click, ZL fast/precise, L3 shows/hides the pointer
-enum class InputMode { Keyboard = 0, Gamepad = 1, Mouse = 2, MouseLeft = 3 };
-bool isMouseMode(int m) { return m == 2 || m == 3; }
+// MouseJoyCon: the Joy-Con 2 mouse sensor moves the pointer (libounce Nmouse)
+enum class InputMode { Keyboard = 0, Gamepad = 1, Mouse = 2, MouseLeft = 3, MouseJoyCon = 4 };
+bool isMouseMode(int m) { return m == 2 || m == 3 || m == 4; }
 InputMode g_inputMode = InputMode::Keyboard;
 bool g_cursorHidden = false;  // mouse modes: the game draws its own pointer ("pointer": "hidden")
 // Once the game has seen the gamepad it stays connected (neutral in keyboard mode): the runtime keeps the
@@ -1023,8 +1033,10 @@ void presentGameAndOverlay() {
   int glY1 = g_screenH - vr.y;
 
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-  glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-  glClear(GL_COLOR_BUFFER_BIT);
+  if (vr.x != 0 || vr.y != 0 || vr.w != g_screenW || vr.h != g_screenH) {
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+  }
 
   glBindFramebuffer(GL_READ_FRAMEBUFFER, g_gameFbo);
   const bool whole = vr.w % g_gameW == 0 && vr.h % g_gameH == 0;
@@ -1120,7 +1132,8 @@ void presentGameAndOverlay() {
         : (g_filterMode == FilterMode::Smooth ? "Scaling Filter: Smooth (Bilinear)" : "Scaling Filter: Crisp (Nearest)");
     const char* inputLabel = g_inputMode == InputMode::Gamepad ? "Input: Gamepad"
         : g_inputMode == InputMode::Mouse ? "Input: Mouse (Right Stick)"
-        : g_inputMode == InputMode::MouseLeft ? "Input: Mouse (Left Stick)" : "Input: Keyboard";
+        : g_inputMode == InputMode::MouseLeft ? "Input: Mouse (Left Stick)"
+        : g_inputMode == InputMode::MouseJoyCon ? "Input: Mouse (Joy-Con)" : "Input: Keyboard";
     const std::string hudLabelText = std::string("Performance HUD: ") + hudModeLabel();
     const char* hudLabel = hudLabelText.c_str();
 
@@ -1338,13 +1351,124 @@ void releaseMouseButtons() {
 
 void saveInputMode();
 
-// leftStick: the left stick mode (L / ZR / ZL / L3) instead of the right one (R / ZL / ZR / R3)
-void updateMouseCursor(const HidAnalogStickState& r, u64 held, bool leftStick) {
+// ---- Joy-Con 2 mouse (libounce Nmouse): the merged pointer of either Joy-Con (sensor side down on a surface) or a
+// USB mouse. Its range is the game size, so samples are game coordinates. Opened on first use. ----
+struct {
+  bool tried = false, open = false, haveHandle = false;
+  HidNmouseHandle handle {};
+  s32 w = 0, h = 0;
+  u64 lastSample = 0;
+  u64 nextTry = 0;
+} g_nmouse;
+
+// The newest sensor position (game coordinates), or false (no sensor / Joy-Con / sample yet).
+bool readJoyConMouse(int gw, int gh, int& x, int& y, int& fresh) {
+  if (!g_nmouse.tried) {
+    g_nmouse.tried = true;
+    const Result rc = hidInitializeNmouse(nullptr, 0, gw, gh, HidNmousePointerType_Default);
+    g_nmouse.open = R_SUCCEEDED(rc);
+    if (g_nmouse.open) {
+      g_nmouse.w = gw;
+      g_nmouse.h = gh;
+      hidSetMergedNmouseSourceTypes(HidNmouseType_JoyLeft | HidNmouseType_JoyRight | HidNmouseType_StandardMouse);
+      logMsg("[input] Joy-Con mouse: ready");
+    } else {
+      logMsg("[input] Joy-Con mouse: could not start (0x%x)", rc);
+    }
+  }
+  if (!g_nmouse.open) return false;
+  if ((gw != g_nmouse.w || gh != g_nmouse.h) && R_SUCCEEDED(hidSetNmousePointerRanges(gw, gh))) {
+    g_nmouse.w = gw;
+    g_nmouse.h = gh;
+  }
+  if (!g_nmouse.haveHandle) {
+    // no Joy-Con mouse (Joy-Cons attached, or none): look again at most once a second, the lookup is slow
+    const u64 now = armGetSystemTick();
+    if (now < g_nmouse.nextTry) return false;
+    g_nmouse.nextTry = now + armNsToTicks(1000000000ULL);
+    Result rc = hidGetMergedNmouseHandle(&g_nmouse.handle);
+    if (R_FAILED(rc)) {
+      HidNmouseHandle first[1];
+      s32 n = 0;
+      if (R_SUCCEEDED(hidGetAllNmouseHandles(first, 1, &n)) && n > 0) {
+        g_nmouse.handle = first[0];
+        rc = 0;
+      }
+    }
+    if (R_FAILED(rc)) return false;
+    g_nmouse.haveHandle = true;
+    hidEnableNmousePointer(g_nmouse.handle, true);
+    hidSetNmousePointerPosition(g_nmouse.handle, gw / 2, gh / 2);
+  }
+  HidNmouseState st[16];
+  size_t n = 0;
+  const Result rc = hidGetNmouseStates(g_nmouse.handle, st, 16, &n);
+  if (rc == HID_NMOUSE_RESULT_INVALID_HANDLE) g_nmouse.haveHandle = false;  // the Joy-Con went away
+  if (R_FAILED(rc) || n == 0) return false;
+  x = std::clamp(st[0].x, 0, gw - 1);
+  y = std::clamp(st[0].y, 0, gh - 1);
+  fresh = 0;
+  for (size_t i = 0; i < n && st[i].sampling_number > g_nmouse.lastSample; i++) fresh++;  // newest first
+  g_nmouse.lastSample = st[0].sampling_number;
+  return true;
+}
+
+// The sensor pointer trails the hand by the Joy-Con's report interval plus the frames the picture takes to reach the
+// screen (and, with the game's own cursor, the game's frame). Like PC cursors it goes a little ahead along its current
+// motion (kPredictMs); when the hand stops, the speed falls to 0 and it settles on the real position. The first
+// seconds of movement are measured once for the log (sensor samples / s against frames / s).
+// The Joy-Con sends ~200 samples / s, so the lag left is the picture's way to the screen; more lead than this
+// overshot when the hand stopped (33 and 20 ms did, tested on the Switch). The lead is at most kPredictMax of the
+// game's width / height; slower than kPredictMinSpeed (game pixels / ms, aiming at a button) gets none.
+constexpr float kPredictMs = 12.0f;
+constexpr float kPredictMax = 0.025f;
+constexpr float kPredictMinSpeed = 0.15f;
+struct {
+  float px = -1.0f, py = -1.0f, vx = 0.0f, vy = 0.0f;
+  double t = 0.0;
+} g_jcMotion;
+
+void predictJoyCon(int rx, int ry, int fresh, int gw, int gh, float& outX, float& outY) {
+  auto& m = g_jcMotion;
+  const double now = armTicksToNs(armGetSystemTick()) / 1e6;
+  if (m.px < 0.0f || now - m.t > 250.0) {
+    m.vx = m.vy = 0.0f;
+  } else if (fresh > 0) {
+    const float dt = static_cast<float>(std::max(1.0, now - m.t));
+    const float vx = (rx - m.px) / dt, vy = (ry - m.py) / dt;
+    // slowing down (or turning) takes effect at once, speeding up is smoothed: no overshoot when the hand stops
+    if (std::hypot(vx, vy) < std::hypot(m.vx, m.vy) || vx * m.vx + vy * m.vy < 0.0f) {
+      m.vx = vx;
+      m.vy = vy;
+    } else {
+      m.vx = 0.5f * m.vx + 0.5f * vx;
+      m.vy = 0.5f * m.vy + 0.5f * vy;
+    }
+  } else {
+    m.vx = m.vy = 0.0f;  // no new sample at ~200 / s: the hand is not moving
+  }
+  if (m.px < 0.0f || fresh > 0) {
+    m.px = static_cast<float>(rx);
+    m.py = static_cast<float>(ry);
+    m.t = now;
+  }
+  const bool slow = std::hypot(m.vx, m.vy) < kPredictMinSpeed;
+  auto lead = [slow](float v, int size) {
+    return slow ? 0.0f : std::clamp(v * kPredictMs, -size * kPredictMax, size * kPredictMax);
+  };
+  outX = std::clamp(rx + lead(m.vx, gw), 0.0f, static_cast<float>(gw - 1));
+  outY = std::clamp(ry + lead(m.vy, gh), 0.0f, static_cast<float>(gh - 1));
+}
+
+// leftStick: the left stick mode (L / ZR / ZL / L3) instead of the right one (R / ZL / ZR / R3);
+// joycon: the Joy-Con mouse sensor moves the pointer (L / R click, ZL / ZR right-click, L3 / R3 hide)
+void updateMouseCursor(const HidAnalogStickState& r, u64 held, bool leftStick, bool joycon = false) {
   if (g_gameW <= 0 || g_gameH <= 0) return;
-  const u64 clickBtn = leftStick ? HidNpadButton_L : HidNpadButton_R;
-  const u64 rightBtn = leftStick ? HidNpadButton_ZR : HidNpadButton_ZL;
-  const u64 speedBtn = leftStick ? HidNpadButton_ZL : HidNpadButton_ZR;
-  const u64 hideBtn = leftStick ? HidNpadButton_StickL : HidNpadButton_StickR;
+  const u64 clickBtn = joycon ? (HidNpadButton_L | HidNpadButton_R) : leftStick ? HidNpadButton_L : HidNpadButton_R;
+  const u64 rightBtn = joycon ? (HidNpadButton_ZL | HidNpadButton_ZR) : leftStick ? HidNpadButton_ZR : HidNpadButton_ZL;
+  const u64 speedBtn = joycon ? u64{0} : static_cast<u64>(leftStick ? HidNpadButton_ZL : HidNpadButton_ZR);
+  const u64 hideBtn = joycon ? (HidNpadButton_StickL | HidNpadButton_StickR)
+                             : leftStick ? HidNpadButton_StickL : HidNpadButton_StickR;
   const u64 pressed = held & ~g_cursorPrevHeld;
   g_cursorPrevHeld = held;
   if (pressed & speedBtn) {
@@ -1359,10 +1483,17 @@ void updateMouseCursor(const HidAnalogStickState& r, u64 held, bool leftStick) {
   }
   if (g_cursorX < 0.0f) { g_cursorX = g_gameW * 0.5f; g_cursorY = g_gameH * 0.5f; }
   const float fx = r.x / 32767.0f, fy = -r.y / 32767.0f;
-  const float mag = std::sqrt(fx * fx + fy * fy);
+  const float mag = joycon ? 0.0f : std::sqrt(fx * fx + fy * fy);
   const float dz = 0.15f;
   bool moved = false;
-  if (mag > dz) {
+  int jx = 0, jy = 0, fresh = 0;
+  if (joycon && readJoyConMouse(g_gameW, g_gameH, jx, jy, fresh)) {
+    float px = 0.0f, py = 0.0f;
+    predictJoyCon(jx, jy, fresh, g_gameW, g_gameH, px, py);
+    moved = static_cast<int>(px) != static_cast<int>(g_cursorX) || static_cast<int>(py) != static_cast<int>(g_cursorY);
+    g_cursorX = px;
+    g_cursorY = py;
+  } else if (mag > dz) {
     // slow near the centre for aiming, fast at full tilt (about 0.7 s across the screen)
     const float t = std::min(1.0f, (mag - dz) / (1.0f - dz));
     const float speed = (0.12f + 0.88f * t * t) * std::max(g_gameW, g_gameH) / 42.0f * (g_cursorPrecise ? 0.3f : 1.0f);
@@ -1447,7 +1578,7 @@ void saveInputMode();
 
 const char* inputModeName(InputMode m) {
   return m == InputMode::Gamepad ? "gamepad" : m == InputMode::Mouse ? "mouse"
-      : m == InputMode::MouseLeft ? "mouse-left" : "keyboard";
+      : m == InputMode::MouseLeft ? "mouse-left" : m == InputMode::MouseJoyCon ? "mouse-joycon" : "keyboard";
 }
 
 void loadInputMode() {
@@ -1458,6 +1589,7 @@ void loadInputMode() {
     if (v->s == "gamepad") g_inputMode = InputMode::Gamepad;
     else if (v->s == "mouse") g_inputMode = InputMode::Mouse;
     else if (v->s == "mouse-left") g_inputMode = InputMode::MouseLeft;
+    else if (v->s == "mouse-joycon") g_inputMode = InputMode::MouseJoyCon;
   } else {
     const std::string legacy = legacyInputConfigPath();
     FILE* f = fopen(legacy.c_str(), "rb");
@@ -1512,10 +1644,11 @@ void toggleInputMode() {
   g_gamepad = {};
   g_minusTapFrames = 0;
   releaseMouseButtons();
-  // Keyboard -> Gamepad -> Mouse (right stick) -> Mouse (left stick) -> Keyboard
+  // Keyboard -> Gamepad -> Mouse (right stick) -> Mouse (left stick) -> Mouse (Joy-Con) -> Keyboard
   g_inputMode = g_inputMode == InputMode::Keyboard ? InputMode::Gamepad
       : g_inputMode == InputMode::Gamepad ? InputMode::Mouse
-      : g_inputMode == InputMode::Mouse ? InputMode::MouseLeft : InputMode::Keyboard;
+      : g_inputMode == InputMode::Mouse ? InputMode::MouseLeft
+      : g_inputMode == InputMode::MouseLeft ? InputMode::MouseJoyCon : InputMode::Keyboard;
   if (g_inputMode == InputMode::Gamepad) g_gamepadExposed = true;
   const char* name = inputModeName(g_inputMode);
   saveInputMode();
@@ -2035,10 +2168,12 @@ void pollSwitchInput() {
 
   if (isMouseMode(static_cast<int>(g_inputMode))) {
     const bool leftStick = g_inputMode == InputMode::MouseLeft;
-    updateMouseCursor(leftStick ? stickL : stickR, kHeld, leftStick);
+    const bool joycon = g_inputMode == InputMode::MouseJoyCon;
+    updateMouseCursor(leftStick ? stickL : stickR, kHeld, leftStick, joycon);
     // the pointer's buttons are not keyboard keys
     kHeld &= ~static_cast<u64>(HidNpadButton_ZR | HidNpadButton_ZL | HidNpadButton_StickL | HidNpadButton_StickR |
-                               (leftStick ? HidNpadButton_L : HidNpadButton_R));
+                               (joycon ? (HidNpadButton_L | HidNpadButton_R)
+                                       : leftStick ? HidNpadButton_L : HidNpadButton_R));
     if (leftStick) stickL = {0, 0};  // the left stick moves the pointer, not the arrow keys
   }
 
@@ -2368,14 +2503,22 @@ static void flushOpenFd(OpenFd& f, bool close = false) {
   }
 }
 
+// The bytes of an open file: its write buffer, its read-only data, or nothing (a read-only fd without data)
+const std::vector<uint8_t>& fdBytes(const OpenFd& f) {
+  static const std::vector<uint8_t> kNone;
+  if (f.writable) return f.rwBuf;
+  return f.roBuf ? *f.roBuf : kNone;
+}
+
 u32 w2c_env_0x5Fmmap_js(struct w2c_env*, u32 len, u32, u32, u32 fd,
                         u64 offset, u32 allocatedPtr, u32 addrPtr) {
   auto it = g_fds.find(static_cast<int>(fd));
   if (it == g_fds.end() || it->second.isDir) return static_cast<u32>(-8);
   u32 ptr = w2c_woditor_emscripten_builtin_memalign(&g_inst, 65536u, len);
   if (!ptr) return static_cast<u32>(-48);
+  if (!wasmRange(ptr, len)) return static_cast<u32>(-48);
   memset(wasmPtr(ptr), 0, len);
-  const auto& src = it->second.writable ? it->second.rwBuf : *it->second.roBuf;
+  const auto& src = fdBytes(it->second);
   if (offset < src.size()) {
     size_t avail = std::min<size_t>(len, src.size() - static_cast<size_t>(offset));
     memcpy(wasmPtr(ptr), src.data() + offset, avail);
@@ -2388,7 +2531,7 @@ u32 w2c_env_0x5Fmmap_js(struct w2c_env*, u32 len, u32, u32, u32 fd,
 u32 w2c_env_0x5Fmunmap_js(struct w2c_env*, u32 addr, u32 len, u32 prot, u32, u32 fd, u64 offset) {
   if (prot & 2u) {
     auto it = g_fds.find(static_cast<int>(fd));
-    if (it != g_fds.end() && !it->second.isDir && it->second.writable) {
+    if (it != g_fds.end() && !it->second.isDir && it->second.writable && wasmRange(addr, len)) {
       size_t end = static_cast<size_t>(offset) + len;
       if (it->second.rwBuf.size() < end) it->second.rwBuf.resize(end, 0);
       memcpy(it->second.rwBuf.data() + offset, wasmPtr(addr), len);
@@ -2471,7 +2614,7 @@ u32 w2c_env_0x5F_syscall_openat(struct w2c_env*, u32 dirfd, u32 pathP, u32 flags
 
   if (!wantWrite) {
     noteGameFileOpen(vpath);
-    auto bytes = g_vfs.readFile(vpath);
+    auto bytes = exists ? g_vfs.readFile(vpath) : nullptr;
     if (!bytes) {
       // Missing game files are the usual cause of in-game "file not found" errors; log the first few
       static int missLogged = 0;
@@ -2643,6 +2786,7 @@ u32 w2c_wasi__snapshot__preview1_fd_write(struct w2c_wasi__snapshot__preview1*,
     u32 ptr = readWasmU32(iovs + i * 8);
     u32 len = readWasmU32(iovs + i * 8 + 4);
     if (len == 0) continue;
+    if (!wasmRange(ptr, len)) break;  // a bad buffer: stop here, like a short write
     if (fd == 1 || fd == 2) {
       consoleLine.append(reinterpret_cast<const char*>(wasmPtr(ptr)), len);
     } else if (it != g_fds.end() && !it->second.isDir && it->second.writable) {
@@ -2669,12 +2813,13 @@ u32 w2c_wasi__snapshot__preview1_fd_read(struct w2c_wasi__snapshot__preview1*,
                                          u32 fd, u32 iovs, u32 iovsLen, u32 nreadP) {
   auto it = g_fds.find(static_cast<int>(fd));
   if (it == g_fds.end() || it->second.isDir) return 8;
-  const auto& src = it->second.writable ? it->second.rwBuf : *it->second.roBuf;
+  const auto& src = fdBytes(it->second);
   u32 total = 0;
   for (u32 i = 0; i < iovsLen; i++) {
     u32 ptr = readWasmU32(iovs + i * 8);
     u32 len = readWasmU32(iovs + i * 8 + 4);
     if (len == 0) continue;
+    if (!wasmRange(ptr, len)) break;  // a bad buffer: stop here, like a short read
     size_t pos = static_cast<size_t>(std::max<int64_t>(0, it->second.pos));
     size_t avail = (pos < src.size()) ? std::min<size_t>(len, src.size() - pos) : 0;
     if (avail > 0) memcpy(wasmPtr(ptr), src.data() + pos, avail);
@@ -2697,7 +2842,7 @@ u32 w2c_wasi__snapshot__preview1_fd_seek(struct w2c_wasi__snapshot__preview1*,
     writeWasmU64(newOffP, static_cast<uint64_t>(std::max<int64_t>(0, it->second.pos)));
     return 0;
   }
-  const size_t fsz = it->second.writable ? it->second.rwBuf.size() : it->second.roBuf->size();
+  const size_t fsz = fdBytes(it->second).size();
   if (whence == 0) it->second.pos = delta;
   else if (whence == 1) it->second.pos += delta;
   else if (whence == 2) it->second.pos = static_cast<int64_t>(fsz) + delta;
@@ -2861,10 +3006,19 @@ u32 w2c_env_glCreateProgram(struct w2c_env*) { return glCreateProgram(); }
 u32 w2c_env_glCreateShader(struct w2c_env*, u32 type) { return glCreateShader(type); }
 void w2c_env_glCullFace(struct w2c_env*, u32 mode) { glCullFace(mode); }
 void w2c_env_glDeleteBuffers(struct w2c_env*, u32 n, u32 ptr) {
-  glDeleteBuffers(static_cast<GLsizei>(n), reinterpret_cast<const GLuint*>(wasmPtr(ptr)));
+  const auto* ids = reinterpret_cast<const GLuint*>(wasmPtr(ptr));
+  for (u32 i = 0; i < n; i++) {
+    if (ids[i] == g_wasmArrayBuf) g_wasmArrayBuf = 0;
+    if (ids[i] == g_wasmElemBuf) g_wasmElemBuf = 0;
+  }
+  glDeleteBuffers(static_cast<GLsizei>(n), ids);
 }
 void w2c_env_glDeleteFramebuffers(struct w2c_env*, u32 n, u32 ptr) {
-  glDeleteFramebuffers(static_cast<GLsizei>(n), reinterpret_cast<const GLuint*>(wasmPtr(ptr)));
+  const auto* ids = reinterpret_cast<const GLuint*>(wasmPtr(ptr));
+  for (u32 i = 0; i < n; i++) {
+    if (ids[i] == g_wasmFbo) g_wasmFbo = 0;
+  }
+  glDeleteFramebuffers(static_cast<GLsizei>(n), ids);
 }
 void w2c_env_glDeleteProgram(struct w2c_env*, u32 p) { glDeleteProgram(p); }
 void w2c_env_glDeleteRenderbuffers(struct w2c_env*, u32 n, u32 ptr) {

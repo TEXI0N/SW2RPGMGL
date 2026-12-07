@@ -117,6 +117,10 @@ void wasm_rt_allocate_funcref_table(wasm_rt_funcref_table_t* table,
   table->data = elements > 0
       ? (wasm_rt_funcref_t*)calloc(elements, sizeof(wasm_rt_funcref_t))
       : NULL;
+  if (elements > 0 && !table->data) {
+    table->size = 0;
+    wasm_rt_trap(WASM_RT_TRAP_OOB);
+  }
 }
 
 void wasm_rt_free_funcref_table(wasm_rt_funcref_table_t* table) {
@@ -157,6 +161,10 @@ void wasm_rt_allocate_externref_table(wasm_rt_externref_table_t* table,
   table->data = elements > 0
       ? (wasm_rt_externref_t*)calloc(elements, sizeof(wasm_rt_externref_t))
       : NULL;
+  if (elements > 0 && !table->data) {
+    table->size = 0;
+    wasm_rt_trap(WASM_RT_TRAP_OOB);
+  }
 }
 
 void wasm_rt_free_externref_table(wasm_rt_externref_table_t* table) {

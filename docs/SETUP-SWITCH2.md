@@ -8,7 +8,7 @@ This guide gets you from zero to playing your PC RPG Maker or WOLF RPG Editor ga
 
 - A **Switch 2 that can run homebrew** using [kaiHEN](https://github.com/ouncebrew/kaihen), with **hbmenu** working. (Setting that up is outside this guide; follow the kaiHEN instructions first.)
 - The Switch 2's **SD card** and a way to connect it to your PC (card reader), or an FTP app on the Switch.
-- The **SW2RPGMGL files**: download the latest version from the [Releases page](https://github.com/Texion-000/SW2RPGMGL/releases) and unzip it.
+- The **SW2RPGMGL files**: download the latest version from the [Releases page](https://github.com/TEXI0N/SW2RPGMGL/releases) and unzip it.
 - The **PC versions** of the games you want to play.
 
 ---
@@ -66,7 +66,7 @@ The first start of a big game can take a little while; a loading screen shows th
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
-| **ZR** | Game settings: name, controls, input, display options and log |
+| **ZR** | Game settings: name, controls, input, display, output and log |
 | **X** | Rescan the SD card (after adding games) |
 | **+ (Plus)** | Back to hbmenu |
 
@@ -82,7 +82,7 @@ In most games **A** confirms, **B** cancels, **X** opens the menu, **Y** dashes 
 
 - **Display** options: screen mode, scaling filter
 - **Controls:** change what each button does in this game (**Controller** view), or which keyboard key it presses (**Keyboard** view; switch views with **L / R**). **X** sets a button back to default. The short tap of − can be changed too
-- **Input:** gamepad (keyboard in WOLF games) or a stick as a mouse pointer
+- **Input:** gamepad (keyboard in WOLF games) or a mouse pointer moved by a stick or a Joy-Con
 - **Performance HUD:** Off, Basic (FPS) or Pro (more details)
 - **Soft Reset**, **Return to Game Select** and **Exit**
 
@@ -90,15 +90,15 @@ WOLF games can switch between keyboard and gamepad input there. Try it if a WOLF
 
 ### Games made for the mouse
 
-Set **Input** to **Mouse (Right Stick)** or **Mouse (Left Stick)** (Quick Menu, or **ZR** on the game list). A stick then moves a mouse pointer:
+Set **Input** to **Mouse (Right Stick)** or **Mouse (Left Stick)** (Quick Menu, or **ZR** on the game list) and a stick moves a mouse pointer. With **Mouse (Joy-Con)**, a Joy-Con 2 is the mouse: put it on a table with its sensor side down and move it.
 
-| | Mouse (Right Stick) | Mouse (Left Stick) |
-|---|---|---|
-| Move the pointer | Right stick | Left stick (the D-Pad still walks) |
-| Left click | **R** | **L** |
-| Right click | **ZL** | **ZR** |
-| Normal / precise speed | **ZR** | **ZL** |
-| Show / hide the pointer | **R3** (press the stick) | **L3** (press the stick) |
+| | Mouse (Right Stick) | Mouse (Left Stick) | Mouse (Joy-Con) |
+|---|---|---|---|
+| Move the pointer | Right stick | Left stick (the D-Pad still walks) | Move a Joy-Con, sensor side down on a table (or a USB mouse) |
+| Left click | **R** | **L** | **L** or **R** |
+| Right click | **ZL** | **ZR** | **ZL** or **ZR** |
+| Normal / precise speed | **ZR** | **ZL** | - |
+| Show / hide the pointer | **R3** (press the stick) | **L3** (press the stick) | **L3** or **R3** |
 
 Touch still works too. If the game draws its own pointer, hide the extra one with R3 / L3, or set **Mouse Pointer** to **Hidden** in the game's settings.
 

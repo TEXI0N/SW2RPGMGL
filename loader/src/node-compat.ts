@@ -12,6 +12,15 @@ const S_IFREG = 0o100000;
 export function encodeUtf8Safe(str: string): Uint8Array {
   if (!str) return new Uint8Array(0);
   const len = str.length;
+  if (len >= 64) {
+    const native = (globalThis as any).__drNative?.encodeUtf8;
+    if (typeof native === 'function') {
+      try {
+        const res = native(str);
+        if (res instanceof Uint8Array) return res;
+      } catch { /* fall back to JS */ }
+    }
+  }
   // Worst-case UTF-8 is 3 bytes per UTF-16 code unit (surrogate pairs use 2 units -> 4 bytes <= 6).
   // Note: nx.js's built-in TextEncoder only allocates 1.5x `len` and silently truncates binary strings
   // (such as RPG Maker MZ's `pako.deflate(..., { to: 'string' })` .rmmzsave streams)!
@@ -152,6 +161,15 @@ function decodeUtf8(bytes: Uint8Array): string {
 }
 
 function decodeBase64(b64: string): Uint8Array {
+  if (b64.length >= 64) {
+    const native = (globalThis as any).__drNative?.decodeBase64;
+    if (typeof native === 'function') {
+      try {
+        const res = native(b64);
+        if (res instanceof Uint8Array) return res;
+      } catch { /* fall back to JS */ }
+    }
+  }
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   const clean = b64.replace(/[^A-Za-z0-9+/]/g, '');
   const out: number[] = [];
@@ -168,6 +186,15 @@ function decodeBase64(b64: string): Uint8Array {
 }
 
 export function encodeBase64Bytes(bytes: Uint8Array): string {
+  if (bytes.length >= 64) {
+    const native = (globalThis as any).__drNative?.encodeBase64;
+    if (typeof native === 'function') {
+      try {
+        const res = native(bytes);
+        if (typeof res === 'string') return res;
+      } catch { /* fall back to JS */ }
+    }
+  }
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   let out = '';
   for (let i = 0; i < bytes.length; i += 3) {
@@ -309,6 +336,12 @@ export class MiniBuffer extends Uint8Array {
   }
   equals(other: Uint8Array): boolean {
     if (!other || this.byteLength !== other.byteLength) return false;
+    if (this.byteLength >= 32) {
+      const native = (globalThis as any).__drNative?.bytesEqual;
+      if (typeof native === 'function') {
+        try { return Boolean(native(this, other)); } catch { /* fall back to JS */ }
+      }
+    }
     for (let i = 0; i < this.byteLength; i++) {
       if (this[i] !== other[i]) return false;
     }
@@ -1501,15 +1534,40 @@ export function installNodeCompat(
       dirCache.delete(pathMod.dirname(src));
       dirCache.delete(pathMod.dirname(dst));
     },
-    readdirSync(raw: string): string[] {
+    // { withFileTypes: true } gives Node's Dirent objects (isFile / isDirectory): plugins that list folders with
+    // it failed with "item.isFile is not a function"
+    readdirSync(raw: string, options?: string | { withFileTypes?: boolean } | null): any[] {
       if (!sw) return [];
       const p = resolveReadPath(raw);
       if (!p) return [];
-      try { return sw.readDirSync(`${p.replace(/\/+$/, '')}/`) ?? []; } catch { return []; }
+      const dir = p.replace(/\/+$/, '');
+      let names: string[] = [];
+      try { names = sw.readDirSync(`${dir}/`) ?? []; } catch { return []; }
+      if (!(options && typeof options === 'object' && options.withFileTypes)) return names;
+      return names.map((name) => {
+        let mode = S_IFREG;
+        try { mode = sw.statSync(`${dir}/${name}`)?.mode ?? S_IFREG; } catch { /* keep: a file */ }
+        const type = mode & 0o170000;
+        return {
+          name,
+          parentPath: raw,
+          path: raw,
+          isFile: () => type === S_IFREG,
+          isDirectory: () => type === S_IFDIR,
+          isSymbolicLink: () => false,
+          isBlockDevice: () => false,
+          isCharacterDevice: () => false,
+          isFIFO: () => false,
+          isSocket: () => false,
+        };
+      });
     },
-    readdir(raw: string, cb: (err: Error | null, files: string[]) => void): void {
+    readdir(raw: string, optsOrCb: any, maybeCb?: (err: Error | null, files: any[]) => void): void {
+      const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+      const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+      if (typeof cb !== 'function') return;
       try {
-        const files = fsMod.readdirSync(raw);
+        const files = fsMod.readdirSync(raw, opts);
         setTimeout(() => cb(null, files), 0);
       } catch (e) {
         setTimeout(() => cb(e as Error, []), 0);
@@ -1753,6 +1811,73 @@ export function installNodeCompat(
   }
   const eventsMod = Object.assign(MiniEventEmitter, { EventEmitter: MiniEventEmitter });
 
+  // Minimal Node `stream` shim: plugins that only define or pipe streams (cloud saves, downloaders) load
+  // instead of failing at require('stream'). Data moves synchronously; there is no real I/O behind it.
+  class MiniStream extends MiniEventEmitter {
+    pipe(dest: any) {
+      this.on('data', (c: any) => dest?.write?.(c));
+      this.on('end', () => dest?.end?.());
+      return dest;
+    }
+  }
+  class MiniReadable extends MiniStream {
+    readable = true;
+    push(chunk: any) {
+      if (chunk === null) this.emit('end');
+      else this.emit('data', chunk);
+      return true;
+    }
+    read() { return null; }
+    resume() { return this; }
+    pause() { return this; }
+    destroy(err?: Error) { if (err) this.emit('error', err); this.emit('close'); return this; }
+    static from(items: Iterable<any>) {
+      const r = new MiniReadable();
+      setTimeout(() => { for (const it of items) r.push(it); r.push(null); }, 0);
+      return r;
+    }
+  }
+  class MiniWritable extends MiniStream {
+    writable = true;
+    _write(chunk: any, _enc: string, cb: (err?: Error | null) => void) { this.emit('data', chunk); cb(); }
+    write(chunk: any, enc?: any, cb?: any) {
+      const done = typeof enc === 'function' ? enc : cb;
+      this._write(chunk, typeof enc === 'string' ? enc : 'utf8', (err) => { if (err) this.emit('error', err); done?.(err); });
+      return true;
+    }
+    end(chunk?: any, enc?: any, cb?: any) {
+      if (chunk !== undefined && typeof chunk !== 'function') this.write(chunk, enc);
+      this.emit('finish');
+      this.emit('end');
+      const done = [chunk, enc, cb].find((f) => typeof f === 'function');
+      done?.();
+      return this;
+    }
+    destroy(err?: Error) { if (err) this.emit('error', err); this.emit('close'); return this; }
+  }
+  class MiniDuplex extends MiniWritable {
+    readable = true;
+    push(chunk: any) {
+      if (chunk === null) this.emit('end');
+      else this.emit('data', chunk);
+      return true;
+    }
+  }
+  class MiniTransform extends MiniDuplex {
+    _transform(chunk: any, _enc: string, cb: (err?: Error | null, out?: any) => void) { cb(null, chunk); }
+    _write(chunk: any, enc: string, cb: (err?: Error | null) => void) {
+      this._transform(chunk, enc, (err, out) => {
+        if (out !== undefined && out !== null) this.push(out);
+        cb(err);
+      });
+    }
+  }
+  class MiniPassThrough extends MiniTransform {}
+  const streamMod = Object.assign(MiniStream, {
+    Stream: MiniStream, Readable: MiniReadable, Writable: MiniWritable, Duplex: MiniDuplex,
+    Transform: MiniTransform, PassThrough: MiniPassThrough,
+  });
+
   // Minimal Node `url` & `util` shims
   const urlMod = {
     parse(str: string) {
@@ -1765,6 +1890,18 @@ export function installNodeCompat(
     },
     format(obj: any) { return typeof obj === 'string' ? obj : String(obj?.href || obj?.pathname || ''); },
     resolve(from: string, to: string) { return pathMod.join(pathMod.dirname(from), to); },
+    // file paths <-> file: URLs (plugins that read local files through fetch / import of a file URL)
+    pathToFileURL(p: string) {
+      const abs = String(p ?? '').replace(/\\/g, '/');
+      return new URL(`file://${abs.startsWith('/') ? '' : '/'}${abs.split('/').map(encodeURIComponent).join('/')}`);
+    },
+    fileURLToPath(u: string | URL) {
+      const s = typeof u === 'string' ? u : String(u?.href ?? '');
+      if (!s.startsWith('file:')) return s;
+      return decodeURIComponent(s.replace(/^file:\/\/\/?/, '/'));
+    },
+    URL: globalThis.URL,
+    URLSearchParams: globalThis.URLSearchParams,
   };
   const utilMod = {
     format(...args: any[]) { return args.map(String).join(' '); },
@@ -1964,6 +2101,7 @@ export function installNodeCompat(
         case 'child_process': return childProcessMod;
         case 'os': return osMod;
         case 'events': return eventsMod;
+        case 'stream': return streamMod;
         case 'url': return urlMod;
         case 'util': return utilMod;
         case 'crypto': return cryptoMod;

@@ -14,7 +14,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE   := SW2RPGMGL
 APP_AUTHOR  := Texion
-APP_VERSION := 0.3.8
+APP_VERSION := 0.3.9
 APP_ICON    := ../loader/icon.jpg
 
 TARGET      := SW2RPGMGL
@@ -25,7 +25,7 @@ OBJDUMP     := aarch64-none-elf-objdump
 
 ARCH        := $(SWITCH2_CPU) -mtp=soft -fPIE -ftls-model=local-exec
 
-CXXFLAGS    := -O2 -Wall -Wextra -std=c++20 -ffunction-sections -fdata-sections \
+CXXFLAGS    := -O2 -Wall -Wextra -std=c++20 -pthread -ffunction-sections -fdata-sections \
                $(ARCH) -D__SWITCH__ -D__SWITCH2__ -D_DEFAULT_SOURCE \
                -DSW2RPGMGL_VERSION=\"$(APP_VERSION)\" \
                -I$(DEVKITPRO)/portlibs/switch2/include \
@@ -33,7 +33,7 @@ CXXFLAGS    := -O2 -Wall -Wextra -std=c++20 -ffunction-sections -fdata-sections 
                -I$(DEVKITPRO)/portlibs/switch/include/freetype2 \
                -isystem $(DEVKITPRO)/libounce/include
 
-LDFLAGS     := -specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) \
+LDFLAGS     := -specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -pthread \
                -Wl,--gc-sections \
                -L$(DEVKITPRO)/portlibs/switch2/lib \
                -L$(DEVKITPRO)/portlibs/switch/lib \

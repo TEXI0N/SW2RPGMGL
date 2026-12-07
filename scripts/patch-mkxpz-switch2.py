@@ -5016,6 +5016,579 @@ def patch_path_cache_deferred() -> None:
     )
 
 
+def patch_gc_exists_rtp() -> None:
+    # 1. Ruby GC limits for the Switch's memory: big games (Pokemon Essentials) hit the default malloc /
+    #    oldmalloc limits again and again while loading and ran full (major) collections over 1-2 million
+    #    objects. Set before ruby_options(), which reads them. An env var already set is kept.
+    patch_file(
+        "binding/binding-mri.cpp",
+        "// [switch2-ruby-gc-params]",
+        [
+            (
+                "    ruby_sysinit(&argc, &argv);\n",
+                "    // [switch2-ruby-gc-params] fewer full GCs in big games (read by ruby_options below)\n"
+                "#ifdef __SWITCH__\n"
+                "    setenv(\"RUBY_GC_HEAP_INIT_SLOTS\", \"600000\", 0);\n"
+                "    setenv(\"RUBY_GC_HEAP_FREE_SLOTS\", \"40000\", 0);\n"
+                "    setenv(\"RUBY_GC_MALLOC_LIMIT\", \"67108864\", 0);\n"
+                "    setenv(\"RUBY_GC_MALLOC_LIMIT_MAX\", \"134217728\", 0);\n"
+                "    setenv(\"RUBY_GC_OLDMALLOC_LIMIT\", \"134217728\", 0);\n"
+                "    setenv(\"RUBY_GC_OLDMALLOC_LIMIT_MAX\", \"268435456\", 0);\n"
+                "    setenv(\"RUBY_GC_OLDMALLOC_LIMIT_GROWTH_FACTOR\", \"1.5\", 0);\n"
+                "#endif\n"
+                "    ruby_sysinit(&argc, &argv);\n",
+            ),
+        ],
+    )
+    # 2. File checks (System.file_exist?, Bitmap loads, load_data) asked the SD card every time, even for
+    #    files the game folder scan already lists: answer those from the path cache. Files it does not list
+    #    (a save written since, a missing picture) still go to the SD card.
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-exists-cache]",
+        [
+            (
+                "bool FileSystem::exists(const char *filename) {\n"
+                "  std::string norm = normalize(filename, false, false);\n",
+                "bool FileSystem::exists(const char *filename) {\n"
+                "  std::string norm = normalize(filename, false, false);\n"
+                "  // [switch2-exists-cache] listed by the folder scan: no SD card check\n"
+                "  if (p->havePathCache) {\n"
+                "    std::string low = norm;\n"
+                "    for (char &c : low)\n"
+                "      c = (char)tolower((unsigned char)c);\n"
+                "    if (p->pathCache.contains(low))\n"
+                "      return true;\n"
+                "  }\n",
+            ),
+        ],
+    )
+    # 3. The VX Ace RTP was mounted (and scanned) for every XP / VX game: they have no
+    #    Graphics/System/IconSet.png, the test for a missing RTP. Only VX Ace games (or a Game.ini that
+    #    names the VX Ace RTP) get it now; VX Ace graphics no longer fill gaps in XP / VX games.
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-rtp-vxace-only]",
+        [
+            (
+                "  if (!p->pathCache.contains(\"graphics/system/iconset.png\") || gameIniWantsVxAceRtp()) {\n",
+                "  // [switch2-rtp-vxace-only] the VX Ace RTP is for VX Ace games\n"
+                "  if ((rgssVer >= 3 && !p->pathCache.contains(\"graphics/system/iconset.png\")) || gameIniWantsVxAceRtp()) {\n",
+            ),
+            (
+                "  if (!p->pathCache.contains(\"graphics/system/iconset.png\")) {\n",
+                "  if ((rgssVer >= 3 || gameIniWantsVxAceRtp()) && !p->pathCache.contains(\"graphics/system/iconset.png\")) {\n",
+            ),
+        ],
+    )
+
+
+def patch_cache_gc_keep_tilesets() -> None:
+    # Pokemon Essentials clears RPG::Cache on every map transfer, so the next map decoded its tilesets again
+    # (~100 ms each for an outdoor tileset on the Switch, often the same one as before). Tilesets and autotiles
+    # are now kept through the clear (at most KEEP of them); everything else is dropped as before.
+    src = r'''# cache_gc.rb  [switch2-cache-keep-tilesets] [switch2-cache-gc-batched]
+# The engine's RPG Maker XP RPG::Cache.clear empties the image cache and runs
+# a full garbage collection so the dropped images get freed. Pokemon
+# Essentials calls it on every map transfer and battle start, and on the
+# Switch that collection stops the game for about 0.3 s. An incremental
+# collection does not help: the heap is nearly full right after it starts, so
+# Ruby finishes it in one go a few frames later, after the screen has faded
+# back in ([switch2-cache-gc-batched]). The collection now runs at once,
+# inside the transfer, and only once enough images were dropped (GC_DROPPED)
+# or after GC_CLEARS clears; Ruby's own collections free the rest in between.
+# Tilesets and autotiles stay cached (decoding one again took about 0.1 s on
+# every transfer, mostly for the same tileset). Games that define their own
+# clear replace this one.
+
+if defined?(RPG::Cache)
+	module RPG
+		module Cache
+			KEEP_TILESETS = 12
+			KEEP_AUTOTILES = 64
+			TILESET_RE = %r{(?:\A|/)tilesets/}i
+			AUTOTILE_RE = %r{(?:\A|/)autotiles/}i
+			GC_DROPPED = 48
+			GC_CLEARS = 6
+			@dropped = 0
+			@clears = 0
+
+			def self.clear
+				kept = {}
+				kept_tilesets = 0
+				kept_autotiles = 0
+				old = @cache || {}
+				old.to_a.reverse_each do |key, bmp| # newest first
+					next if bmp.nil? || (bmp.respond_to?(:disposed?) && bmp.disposed?)
+					if bmp.respond_to?(:never_dispose) && bmp.never_dispose
+						kept[key] = bmp
+						next
+					end
+					path = key.is_a?(Array) ? key[0] : key
+					next unless path.is_a?(String)
+					if TILESET_RE.match?(path)
+						next if kept_tilesets >= KEEP_TILESETS
+						kept[key] = bmp
+						kept_tilesets += 1
+					elsif AUTOTILE_RE.match?(path)
+						next if kept_autotiles >= KEEP_AUTOTILES
+						kept[key] = bmp
+						kept_autotiles += 1
+					end
+				end
+				@cache = kept
+				@dropped += old.size - kept.size
+				@clears += 1
+				return if @dropped < GC_DROPPED && @clears < GC_CLEARS
+				@dropped = 0
+				@clears = 0
+				# Minor generational GC avoids 350-560 ms stop-the-world major pauses during battles/transfers.
+				GC.start(full_mark: false, immediate_sweep: false)
+			end
+		end
+	end
+end
+'''
+    write_if_changed(ROOT / "switch/romfs-root/preload/cache_gc.rb", src)
+
+
+def patch_audio_async_open() -> None:
+    # Audio.bgm_play / bgs_play of a new Ogg file took 30-40 ms on the game thread (Vorbis header parse and
+    # length search on the SD card, stopping the old stream). The game thread now only finds the file; a worker
+    # thread builds the decoder and swaps the stream. Same-file calls, offsets (fade-in) and MIDI files stay
+    # synchronous; stop / fade-out cancel a pending start, seek / pos wait for it.
+    patch_file(
+        "src/audio/alstream.h",
+        "// [switch2-audio-async-open]",
+        [
+            (
+                "\tvoid open(const std::string &filename);\n",
+                "\tvoid open(const std::string &filename);\n"
+                "\t// [switch2-audio-async-open] takes an already built decoder (0: nothing to play)\n"
+                "\tvoid openPrepared(struct ALDataSource *src);\n",
+            ),
+        ],
+    )
+    patch_file(
+        "src/audio/alstream.cpp",
+        "// [switch2-audio-async-open]",
+        [
+            (
+                "void ALStream::open(const std::string &filename)\n{\n\topenSource(filename);\n\n\tstate = Stopped;\n}\n",
+                "void ALStream::open(const std::string &filename)\n{\n\topenSource(filename);\n\n\tstate = Stopped;\n}\n"
+                "\n"
+                "// [switch2-audio-async-open]\n"
+                "void ALStream::openPrepared(ALDataSource *src)\n"
+                "{\n"
+                "\tclose();\n"
+                "\tsource = src;\n"
+                "\tneedsRewind.clear();\n"
+                "\tstate = Stopped;\n"
+                "}\n",
+            ),
+        ],
+    )
+    patch_file(
+        "src/audio/audiostream.h",
+        "// [switch2-audio-async-open]",
+        [
+            ("#include <string>\n", "#include <string>\n#include <vector>\n"),
+            (
+                "private:\n\tfloat volumes[VolumeTypeCount];\n",
+                """	// [switch2-audio-async-open] new files are opened on a worker thread (BGM / BGS)
+	void enableAsyncOpen() { asyncEnabled = true; }
+
+private:
+	struct AsyncReq
+	{
+		bool has = false;
+		std::string filename;
+		int volume = 100;
+		int pitch = 100;
+		double offset = 0;
+		SDL_RWops ops;
+		bool ogg = true;
+		std::string ext;
+	};
+	bool asyncEnabled = false;
+	bool asyncQuit = false;
+	bool asyncInflight = false;
+	uint32_t asyncGen = 0;
+	uint32_t asyncInflightGen = 0;
+	AsyncReq asyncReq;
+	std::string asyncTarget;
+	float asyncTargetVol = 0, asyncTargetPitch = 0;
+	SDL_Thread *asyncThread = 0;
+	SDL_cond *asyncCond = 0;
+	SDL_cond *asyncDoneCond = 0;
+	void playSync(const std::string &filename, int volume, int pitch, double offset);
+	bool asyncPendingLocked() const;
+	bool asyncMutedOld = false;
+	std::vector<SDL_Thread *> asyncZombies;
+	void cancelAsyncLocked(bool keepMute = false);
+	void stopMutedOldLocked();
+	void flushAsyncLocked();
+	void asyncThreadFun();
+
+	float volumes[VolumeTypeCount];
+""",
+            ),
+        ],
+    )
+    patch_file(
+        "src/audio/audiostream.cpp",
+        "// [switch2-audio-async-open]",
+        [
+            (
+                "#include <SDL_timer.h>\n",
+                """#include <SDL_timer.h>
+
+// [switch2-audio-async-open]
+#include "sharedstate.h"
+#include "filesystem.h"
+#include "aldatasource.h"
+#include <cstring>
+
+/* Finds the file on the game thread (the file system lookup is not thread safe) and keeps its handle
+ * open for the worker; MIDI files are closed and played the normal way. */
+struct SW2AsyncOpenHandler : FileSystem::OpenHandler
+{
+	SDL_RWops ops;
+	bool haveOps = false;
+	bool ogg = false;
+	std::string ext;
+
+	bool tryRead(SDL_RWops &o, const char *e)
+	{
+		char sig[5] = { 0 };
+		SDL_RWread(&o, sig, 1, 4);
+		SDL_RWseek(&o, 0, RW_SEEK_SET);
+		if (!strcmp(sig, "MThd"))
+		{
+			SDL_RWclose(&o);
+			return true;
+		}
+		ops = o;
+		haveOps = true;
+		ogg = !strcmp(sig, "OggS");
+		ext = e ? e : "";
+		return true;
+	}
+};
+""",
+            ),
+            (
+                "\tstreamMut = SDL_CreateMutex();\n}\n",
+                "\tstreamMut = SDL_CreateMutex();\n"
+                "\tasyncCond = SDL_CreateCond();\n"
+                "\tasyncDoneCond = SDL_CreateCond();\n"
+                "}\n",
+            ),
+            (
+                "AudioStream::~AudioStream()\n{\n",
+                """AudioStream::~AudioStream()
+{
+	if (asyncThread)
+	{
+		lockStream();
+		asyncQuit = true;
+		cancelAsyncLocked();
+		SDL_CondSignal(asyncCond);
+		unlockStream();
+		SDL_WaitThread(asyncThread, 0);
+		asyncThread = 0;
+	}
+	for (SDL_Thread *t : asyncZombies)
+		SDL_WaitThread(t, 0);
+	asyncZombies.clear();
+
+""",
+            ),
+            (
+                "\tSDL_DestroyMutex(streamMut);\n}\n",
+                "\tSDL_DestroyMutex(streamMut);\n"
+                "\tSDL_DestroyCond(asyncCond);\n"
+                "\tSDL_DestroyCond(asyncDoneCond);\n"
+                "}\n",
+            ),
+            (
+                "void AudioStream::play(const std::string &filename,\n"
+                "                       int volume,\n"
+                "                       int pitch,\n"
+                "                       double offset)\n"
+                "{\n"
+                "\tfiniFadeOutInt();\n"
+                "\n"
+                "\tlockStream();\n"
+                "\tif (missingAudioStreams.count(filename)) {\n"
+                "\t\tunlockStream();\n"
+                "\t\treturn;\n"
+                "\t}\n",
+                """bool AudioStream::asyncPendingLocked() const
+{
+	return asyncReq.has || (asyncInflight && asyncInflightGen == asyncGen);
+}
+
+/* Drops a start that has not happened yet (a decoder being built is thrown away when it is done).
+ * An old track muted by play() is stopped, as its ended fade-out would have done, unless keepMute
+ * (a new start that replaces the dropped one will switch it off). */
+void AudioStream::cancelAsyncLocked(bool keepMute)
+{
+	++asyncGen;
+	if (asyncReq.has)
+	{
+		SDL_RWclose(&asyncReq.ops);
+		asyncReq.has = false;
+	}
+	if (asyncMutedOld && !keepMute)
+	{
+		stream.stop();
+		setVolume(FadeOut, 1.0f);
+		asyncMutedOld = false;
+	}
+}
+
+/* A play() that found nothing to start: the muted old track is stopped as its fade-out would have done
+ * (unless a pending start will switch it off) */
+void AudioStream::stopMutedOldLocked()
+{
+	if (!asyncMutedOld || asyncPendingLocked())
+		return;
+	stream.stop();
+	setVolume(FadeOut, 1.0f);
+	asyncMutedOld = false;
+}
+
+void AudioStream::flushAsyncLocked()
+{
+	while (asyncThread && asyncPendingLocked())
+		SDL_CondWait(asyncDoneCond, streamMut);
+}
+
+void AudioStream::play(const std::string &filename,
+                       int volume,
+                       int pitch,
+                       double offset)
+{
+	if (!asyncEnabled || offset > 0)
+	{
+		playSync(filename, volume, pitch, offset);
+		return;
+	}
+
+	/* [switch2-audio-async-fade] A running fade-out is ended without waiting for its thread (it sleeps
+	 * between steps and then stops the old stream: 10-20 ms). The old track is muted at once; the worker
+	 * joins the thread and switches the stream. */
+	if (fade.thread)
+	{
+		lockStream();
+		fade.reqTerm.set();
+		asyncZombies.push_back(fade.thread);
+		fade.thread = 0;
+		setVolume(FadeOut, 0);
+		asyncMutedOld = true;
+		unlockStream();
+	}
+	if (fadeIn.thread)
+	{
+		fadeIn.rqFini.set();
+		SDL_WaitThread(fadeIn.thread, 0);
+		fadeIn.thread = 0;
+	}
+
+	float _volume = clamp<int>(volume, 0, 100) / 100.0f;
+	float _pitch  = clamp<int>(pitch, 50, 150) / 100.0f;
+
+	lockStream();
+	if (missingAudioStreams.count(filename)) {
+		stopMutedOldLocked();
+		unlockStream();
+		return;
+	}
+	if (asyncPendingLocked())
+	{
+		if (filename == asyncTarget && _volume == asyncTargetVol && _pitch == asyncTargetPitch)
+		{
+			unlockStream();
+			return;
+		}
+	}
+	else if (filename == current.filename && stream.queryState() != ALStream::Closed)
+	{
+		/* Same file: volume / pitch change or restart, no file to open */
+		unlockStream();
+		playSync(filename, volume, pitch, offset);
+		return;
+	}
+	unlockStream();
+
+	SW2AsyncOpenHandler handler;
+	try
+	{
+		shState->fileSystem().openRead(handler, filename.c_str());
+	}
+	catch (const Exception &e)
+	{
+		if (e.type == Exception::NoFileError) {
+			lockStream();
+			missingAudioStreams.insert(filename);
+			stopMutedOldLocked();
+			unlockStream();
+			Debug() << "[audio] Skipping missing audio stream:" << filename;
+			return;
+		}
+		throw e;
+	}
+
+	if (!handler.haveOps)
+	{
+		playSync(filename, volume, pitch, offset);
+		return;
+	}
+
+	lockStream();
+	cancelAsyncLocked(true);
+	asyncReq.has = true;
+	asyncReq.filename = filename;
+	asyncReq.volume = volume;
+	asyncReq.pitch = pitch;
+	asyncReq.offset = offset;
+	asyncReq.ops = handler.ops;
+	asyncReq.ogg = handler.ogg;
+	asyncReq.ext = handler.ext;
+	asyncTarget = filename;
+	asyncTargetVol = _volume;
+	asyncTargetPitch = _pitch;
+	if (!asyncThread)
+		asyncThread = createSDLThread
+			<AudioStream, &AudioStream::asyncThreadFun>(this, fade.threadName + " open");
+	SDL_CondSignal(asyncCond);
+	unlockStream();
+}
+
+void AudioStream::asyncThreadFun()
+{
+	lockStream();
+	while (true)
+	{
+		while (!asyncQuit && !asyncReq.has)
+			SDL_CondWait(asyncCond, streamMut);
+		if (asyncQuit)
+			break;
+
+		AsyncReq r = asyncReq;
+		asyncReq.has = false;
+		const uint32_t gen = asyncGen;
+		asyncInflight = true;
+		asyncInflightGen = gen;
+		std::vector<SDL_Thread *> zombies;
+		zombies.swap(asyncZombies);
+		unlockStream();
+
+		/* Ended fade-out threads (they take the stream lock, so not while holding it) */
+		for (SDL_Thread *t : zombies)
+			SDL_WaitThread(t, 0);
+
+		ALDataSource *src = 0;
+		try
+		{
+			/* Closes the handle itself when it throws */
+			if (r.ogg)
+				src = createVorbisSource(r.ops, stream.looped);
+			else
+				src = createSDLSource(r.ops, r.ext.c_str(), STREAM_BUF_SIZE, stream.looped);
+		}
+		catch (const Exception &e)
+		{
+			Debug() << "[audio] Unable to decode audio stream:" << r.filename << e.msg;
+		}
+		lockStream();
+		asyncInflight = false;
+		if (gen != asyncGen || asyncQuit)
+		{
+			delete src;
+			SDL_CondBroadcast(asyncDoneCond);
+			continue;
+		}
+
+		float _volume = clamp<int>(r.volume, 0, 100) / 100.0f;
+		float _pitch  = clamp<int>(r.pitch, 50, 150) / 100.0f;
+
+		stream.openPrepared(src);
+		if (asyncMutedOld)
+		{
+			setVolume(FadeOut, 1.0f);
+			asyncMutedOld = false;
+		}
+		setVolume(Base, _volume);
+		stream.setPitch(_pitch);
+
+		current.filename = r.filename;
+		current.volume = _volume;
+		current.pitch = _pitch;
+
+		if (!extPaused)
+			stream.play(r.offset);
+		else
+			noResumeStop = false;
+		SDL_CondBroadcast(asyncDoneCond);
+	}
+	unlockStream();
+}
+
+void AudioStream::playSync(const std::string &filename,
+                           int volume,
+                           int pitch,
+                           double offset)
+{
+	finiFadeOutInt();
+
+	lockStream();
+	if (missingAudioStreams.count(filename)) {
+		unlockStream();
+		return;
+	}
+	if (asyncEnabled)
+		cancelAsyncLocked();
+""",
+            ),
+            (
+                "\tlockStream();\n\n\tnoResumeStop = true;\n\n\tstream.stop();",
+                "\tlockStream();\n\tcancelAsyncLocked();\n\n\tnoResumeStop = true;\n\n\tstream.stop();",
+            ),
+            (
+                "void AudioStream::fadeOut(int duration)\n{\n\tlockStream();\n",
+                "void AudioStream::fadeOut(int duration)\n{\n\tlockStream();\n\tcancelAsyncLocked();\n",
+            ),
+            (
+                "\tlockStream();\n\tstream.play(offset);\n",
+                "\tlockStream();\n\tflushAsyncLocked();\n\tstream.play(offset);\n",
+            ),
+            (
+                "double AudioStream::playingOffset()\n{\n\treturn stream.queryOffset();\n",
+                "double AudioStream::playingOffset()\n{\n"
+                "\tif (asyncThread)\n\t{\n\t\tlockStream();\n\t\tflushAsyncLocked();\n\t\tunlockStream();\n\t}\n"
+                "\treturn stream.queryOffset();\n",
+            ),
+        ],
+    )
+    patch_file(
+        "src/audio/audio.cpp",
+        "// [switch2-audio-async-open]",
+        [
+            (
+                "            bgmTracks.push_back(new AudioStream(ALStream::Looped, id.c_str()));\n",
+                "            bgmTracks.push_back(new AudioStream(ALStream::Looped, id.c_str()));\n"
+                "            bgmTracks.back()->enableAsyncOpen(); // [switch2-audio-async-open]\n",
+            ),
+            (
+                "\t\tmeWatch.state = MeNotPlaying;\n",
+                "\t\tbgs.enableAsyncOpen();\n\t\tmeWatch.state = MeNotPlaying;\n",
+            ),
+        ],
+    )
+
+
 def patch_all(rel: str, marker: str, old: str, new: str) -> None:
     """Replaces every occurrence of `old` (there must be one at least)."""
     p = ROOT / rel
@@ -6093,6 +6666,346 @@ def patch_zl_yields_to_xinput_games() -> None:
     )
 
 
+def patch_switch2_perf_v0310() -> None:
+    # 1. Raise Ruby old-object limit factor to cut background major GCs in large Essentials games.
+    patch_file(
+        "binding/binding-mri.cpp",
+        "// [switch2-ruby-gc-params-v2]",
+        [
+            (
+                "    setenv(\"RUBY_GC_OLDMALLOC_LIMIT_GROWTH_FACTOR\", \"1.5\", 0);\n",
+                "    setenv(\"RUBY_GC_OLDMALLOC_LIMIT_GROWTH_FACTOR\", \"1.5\", 0);\n"
+                "    // [switch2-ruby-gc-params-v2] fewer major GCs over 1-3M live objects\n"
+                "    setenv(\"RUBY_GC_HEAP_OLDOBJECT_LIMIT_FACTOR\", \"2.5\", 0);\n",
+            ),
+        ],
+    )
+    # 2. O(1) negative hits in FileSystem::exists() for scanned Graphics/ & Audio/ asset folders
+    #    (eliminates 37-50 ms SD card stat storms on battle transitions and Pokemon cries).
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-exists-cache-v2]",
+        [
+            (
+                "    if (p->pathCache.contains(low))\n"
+                "      return true;\n"
+                "  }\n",
+                "    if (p->pathCache.contains(low))\n"
+                "      return true;\n"
+                "    // [switch2-exists-cache-v2] negative cache for scanned read-only asset trees\n"
+                "    if ((low.rfind(\"graphics/\", 0) == 0 || low.rfind(\"audio/\", 0) == 0) &&\n"
+                "        !p->fileLists.contains(low))\n"
+                "      return false;\n"
+                "  }\n",
+            ),
+        ],
+    )
+    # 3. Drop unused realDirs/realFiles hash-set insertions in scanRealDirMounted() (29k+ wasted allocs at boot).
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-scan-fast-v2]",
+        [
+            (
+                "    if (!virtDir.empty())\n"
+                "      realDirs.insert(virtDir);\n"
+                "    std::string lowerDir = virtDir;\n"
+                "    strTolower(lowerDir);\n"
+                "    std::vector<std::string> &dirList = p->fileLists[lowerDir];\n"
+                "    while (struct dirent *e = readdir(d)) {\n"
+                "      if (!strcmp(e->d_name, \".\") || !strcmp(e->d_name, \"..\"))\n"
+                "        continue;\n"
+                "      std::string vpath = virtDir.empty() ? e->d_name : (virtDir + \"/\" + e->d_name);\n"
+                "      if (e->d_type == DT_DIR) {\n"
+                "        realDirs.insert(vpath);\n"
+                "        scanRealDirMounted(fsBase, vpath);\n"
+                "      } else {\n"
+                "        realFiles.insert(vpath);\n",
+                "    // [switch2-scan-fast-v2] skip unused realDirs/realFiles insertions\n"
+                "    std::string lowerDir = virtDir;\n"
+                "    strTolower(lowerDir);\n"
+                "    std::vector<std::string> &dirList = p->fileLists[lowerDir];\n"
+                "    while (struct dirent *e = readdir(d)) {\n"
+                "      if (!strcmp(e->d_name, \".\") || !strcmp(e->d_name, \"..\"))\n"
+                "        continue;\n"
+                "      std::string vpath = virtDir.empty() ? e->d_name : (virtDir + \"/\" + e->d_name);\n"
+                "      if (e->d_type == DT_DIR) {\n"
+                "        scanRealDirMounted(fsBase, vpath);\n"
+                "      } else {\n",
+            ),
+        ],
+    )
+    # 4. Non-blocking AudioStream::stop() so Audio.bgm_stop no longer stalls 7-10 ms on the game thread.
+    patch_file(
+        "src/audio/audiostream.h",
+        "// [switch2-audio-async-stop]",
+        [
+            (
+                "\tbool asyncMutedOld = false;\n",
+                "\tbool asyncMutedOld = false;\n"
+                "\tbool asyncStopPending = false; // [switch2-audio-async-stop]\n",
+            ),
+        ],
+    )
+    patch_file(
+        "src/audio/audiostream.cpp",
+        "// [switch2-audio-async-stop]",
+        [
+            # A start or cancel after a deferred stop replaces it: the worker must not stop the new track later
+            # (bgm_stop + bgm_play in one frame). stop() sets the flag again after its own cancel.
+            (
+                "void AudioStream::cancelAsyncLocked(bool keepMute)\n{\n\t++asyncGen;\n",
+                "void AudioStream::cancelAsyncLocked(bool keepMute)\n{\n\t++asyncGen;\n"
+                "\tasyncStopPending = false; // [switch2-audio-async-stop] a newer request replaces the stop\n",
+            ),
+            # seek / bgm_pos right after bgm_stop see the stopped stream, as before
+            (
+                "\twhile (asyncThread && asyncPendingLocked())\n\t\tSDL_CondWait(asyncDoneCond, streamMut);\n",
+                "\twhile (asyncThread && (asyncPendingLocked() || asyncStopPending))\n"
+                "\t\tSDL_CondWait(asyncDoneCond, streamMut);\n",
+            ),
+            (
+                "\t\twhile (!asyncQuit && !asyncReq.has)\n"
+                "\t\t\tSDL_CondWait(asyncCond, streamMut);\n"
+                "\t\tif (asyncQuit)\n"
+                "\t\t\tbreak;\n",
+                "\t\twhile (!asyncQuit && !asyncReq.has && !asyncStopPending)\n"
+                "\t\t\tSDL_CondWait(asyncCond, streamMut);\n"
+                "\t\tif (asyncQuit)\n"
+                "\t\t\tbreak;\n"
+                "\t\t// [switch2-audio-async-stop]\n"
+                "\t\tif (asyncStopPending && !asyncReq.has)\n"
+                "\t\t{\n"
+                "\t\t\tasyncStopPending = false;\n"
+                "\t\t\tstd::vector<SDL_Thread *> zombies;\n"
+                "\t\t\tzombies.swap(asyncZombies);\n"
+                "\t\t\tunlockStream();\n"
+                "\t\t\tfor (SDL_Thread *t : zombies)\n"
+                "\t\t\t\tSDL_WaitThread(t, 0);\n"
+                "\t\t\tlockStream();\n"
+                "\t\t\tif (!asyncReq.has)\n"
+                "\t\t\t{\n"
+                "\t\t\t\tstream.stop();\n"
+                "\t\t\t\tif (asyncMutedOld)\n"
+                "\t\t\t\t{\n"
+                "\t\t\t\t\tsetVolume(FadeOut, 1.0f);\n"
+                "\t\t\t\t\tasyncMutedOld = false;\n"
+                "\t\t\t\t}\n"
+                "\t\t\t}\n"
+                "\t\t\tSDL_CondBroadcast(asyncDoneCond);\n"
+                "\t\t\tcontinue;\n"
+                "\t\t}\n",
+            ),
+            (
+                "void AudioStream::stop()\n"
+                "{\n"
+                "\tfiniFadeOutInt();\n"
+                "\n"
+                "\tlockStream();\n"
+                "\tcancelAsyncLocked();\n"
+                "\n"
+                "\tnoResumeStop = true;\n"
+                "\n"
+                "\tstream.stop();\n"
+                "\n"
+                "\tunlockStream();\n"
+                "}\n",
+                "void AudioStream::stop()\n"
+                "{\n"
+                "\tif (asyncEnabled)\n"
+                "\t{\n"
+                "\t\tlockStream();\n"
+                "\t\tif (fade.thread)\n"
+                "\t\t{\n"
+                "\t\t\tfade.reqTerm.set();\n"
+                "\t\t\tasyncZombies.push_back(fade.thread);\n"
+                "\t\t\tfade.thread = 0;\n"
+                "\t\t}\n"
+                "\t\tsetVolume(FadeOut, 0);\n"
+                "\t\tasyncMutedOld = true;\n"
+                "\t\tcancelAsyncLocked(true);\n"
+                "\t\tnoResumeStop = true;\n"
+                "\t\tasyncStopPending = true;\n"
+                "\t\tif (!asyncThread)\n"
+                "\t\t\tasyncThread = createSDLThread\n"
+                "\t\t\t\t<AudioStream, &AudioStream::asyncThreadFun>(this, fade.threadName + \" open\");\n"
+                "\t\tSDL_CondSignal(asyncCond);\n"
+                "\t\tunlockStream();\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\tfiniFadeOutInt();\n"
+                "\n"
+                "\tlockStream();\n"
+                "\tcancelAsyncLocked();\n"
+                "\n"
+                "\tnoResumeStop = true;\n"
+                "\n"
+                "\tstream.stop();\n"
+                "\n"
+                "\tunlockStream();\n"
+                "}\n",
+            ),
+        ],
+    )
+
+
+    # 5. Native Sprite#sw2_set_pos(x, y) to halve Ruby->C++ calls in TilemapRenderer#refresh_tile_coordinates.
+    patch_file(
+        "binding/sprite-binding.cpp",
+        "// [switch2-sprite-set-pos]",
+        [
+            (
+                "    INIT_PROP_BIND(Sprite, X, \"x\");\n",
+                "    INIT_PROP_BIND(Sprite, X, \"x\");\n"
+                "    _rb_define_method(klass, \"sw2_set_pos\", spriteSw2SetPos); // [switch2-sprite-set-pos]\n",
+            ),
+            (
+                "void spriteBindingInit() {\n",
+                "// [switch2-sprite-set-pos]\n"
+                "RB_METHOD(spriteSw2SetPos)\n"
+                "{\n"
+                "    int x, y;\n"
+                "    rb_get_args(argc, argv, \"ii\", &x, &y);\n"
+                "    Sprite *s = getPrivateData<Sprite>(self);\n"
+                "    GFX_GUARD_EXC( s->setX(x); s->setY(y); );\n"
+                "    return Qnil;\n"
+                "}\n\n"
+                "void spriteBindingInit() {\n",
+            ),
+        ],
+    )
+    # 6. Map missing "Arial" to bundled "Liberation Sans" and deduplicate missing-font log spam.
+    patch_file(
+        "src/display/font.cpp",
+        "// [switch2-font-arial-dedup]",
+        [
+            (
+                "#include \"font.h\"\n",
+                "#include \"font.h\"\n#include <unordered_set>\n",
+            ),
+            (
+                "static bool pickExistingFontName(const std::vector<std::string> &names,\n"
+                "                          std::string &out,\n"
+                "                          const SharedFontState &sfs)\n"
+                "{\n"
+                "\t/* Note: In RMXP, a names array with no existing entry\n"
+                "\t * results in no text being drawn at all (same for \"\" and []);\n"
+                "\t * we can't replicate this in mkxp due to the default substitute. */\n"
+                "\n"
+                "\tfor (size_t i = 0; i < names.size(); ++i)\n"
+                "\t{\n"
+                "\t\tif (sfs.fontPresent(names[i]))\n"
+                "\t\t{\n"
+                "\t\t\tif (out == names[i])\n"
+                "\t\t\t\treturn false;\n"
+                "\t\t\tout = names[i];\n"
+                "\t\t\treturn true;\n"
+                "\t\t}\n"
+                "\t\telse\n"
+                "\t\t{\n"
+                "\t\t\tif (i == 0)\n"
+                "\t\t\t{\n"
+                "\t\t\t\tDebug() << \"Primary font not found:\" << names[i];\n"
+                "\t\t\t}\n"
+                "\t\t\telse\n"
+                "\t\t\t{\n"
+                "\t\t\t\tDebug() << \"Fallback font not found:\" << names[i];\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t}\n",
+                "// [switch2-font-arial-dedup]\n"
+                "static std::unordered_set<std::string> g_sw2LoggedMissingFonts;\n"
+                "static bool pickExistingFontName(const std::vector<std::string> &names,\n"
+                "                          std::string &out,\n"
+                "                          const SharedFontState &sfs)\n"
+                "{\n"
+                "\tfor (size_t i = 0; i < names.size(); ++i)\n"
+                "\t{\n"
+                "\t\tif (sfs.fontPresent(names[i]))\n"
+                "\t\t{\n"
+                "\t\t\tif (out == names[i])\n"
+                "\t\t\t\treturn false;\n"
+                "\t\t\tout = names[i];\n"
+                "\t\t\treturn true;\n"
+                "\t\t}\n"
+                "\t\t// Map common Windows Arial requests to bundled Liberation Sans\n"
+                "\t\tif (names[i].size() == 5 &&\n"
+                "\t\t    (names[i][0] == 'A' || names[i][0] == 'a') &&\n"
+                "\t\t    (names[i][1] == 'r' || names[i][1] == 'R') &&\n"
+                "\t\t    (names[i][2] == 'i' || names[i][2] == 'I') &&\n"
+                "\t\t    (names[i][3] == 'a' || names[i][3] == 'A') &&\n"
+                "\t\t    (names[i][4] == 'l' || names[i][4] == 'L') &&\n"
+                "\t\t    sfs.fontPresent(\"Liberation Sans\"))\n"
+                "\t\t{\n"
+                "\t\t\tif (out == \"Liberation Sans\")\n"
+                "\t\t\t\treturn false;\n"
+                "\t\t\tout = \"Liberation Sans\";\n"
+                "\t\t\treturn true;\n"
+                "\t\t}\n"
+                "\t\tif (g_sw2LoggedMissingFonts.insert(names[i]).second)\n"
+                "\t\t{\n"
+                "\t\t\tif (i == 0)\n"
+                "\t\t\t\tDebug() << \"Primary font not found:\" << names[i];\n"
+                "\t\t\telse\n"
+                "\t\t\t\tDebug() << \"Fallback font not found:\" << names[i];\n"
+                "\t\t}\n"
+                "\t}\n",
+            ),
+        ],
+    )
+    # 7. Merge mkxpz_boot.log into mkxpz.log (and clean up any stale mkxpz_boot.log on SD).
+    patch_file(
+        "switch/switch_main.cpp",
+        "// [switch2-merge-boot-log]",
+        [
+            (
+                '#define BOOT_LOG_FILE "sdmc:/switch/SW2RPGMGL/log/mkxpz_boot.log"',
+                '// [switch2-merge-boot-log]\n'
+                '#define BOOT_LOG_FILE "sdmc:/switch/SW2RPGMGL/log/mkxpz.log"',
+            ),
+            (
+                '    int fd = open_log_fd("sdmc:/switch/SW2RPGMGL/log/mkxpz.log", O_WRONLY | O_CREAT | O_TRUNC);',
+                '    int fd = open_log_fd("sdmc:/switch/SW2RPGMGL/log/mkxpz.log", O_WRONLY | O_CREAT | O_APPEND);',
+            ),
+            (
+                'void userAppInit(void) {\n'
+                '    // Start a fresh boot log for this launch.\n'
+                '    int fd = open(BOOT_LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);',
+                'void userAppInit(void) {\n'
+                '    mkdir("sdmc:/switch/SW2RPGMGL", 0777);\n'
+                '    mkdir("sdmc:/switch/SW2RPGMGL/log", 0777);\n'
+                '    remove("sdmc:/switch/SW2RPGMGL/log/mkxpz_boot.log");\n'
+                '    // Start a fresh unified mkxpz.log for this launch.\n'
+                '    int fd = open(BOOT_LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);',
+            ),
+        ],
+    )
+    # 8. Replace O(N) knownEmptyDirs std::vector with O(1) std::unordered_set in filesystem.cpp.
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-empty-dirs-set]",
+        [
+            (
+                "    static std::vector<std::string> knownEmptyDirs;\n"
+                "    const size_t sl = filename_nm.find_last_of('/');\n"
+                "    const std::string odir = sl == std::string::npos ? std::string() : filename_nm.substr(0, sl);\n"
+                "    const std::string ofile = sl == std::string::npos ? filename_nm : filename_nm.substr(sl + 1);\n"
+                "    bool knownEmpty = false;\n"
+                "    for (const auto &d : knownEmptyDirs) if (d == odir) { knownEmpty = true; break; }\n",
+                "    // [switch2-empty-dirs-set]\n"
+                "    static std::unordered_set<std::string> knownEmptyDirs;\n"
+                "    const size_t sl = filename_nm.find_last_of('/');\n"
+                "    const std::string odir = sl == std::string::npos ? std::string() : filename_nm.substr(0, sl);\n"
+                "    const std::string ofile = sl == std::string::npos ? filename_nm : filename_nm.substr(sl + 1);\n"
+                "    const bool knownEmpty = knownEmptyDirs.find(odir) != knownEmptyDirs.end();\n",
+            ),
+            (
+                "      if (!any && knownEmptyDirs.size() < 4096) knownEmptyDirs.push_back(odir);\n",
+                "      if (!any && knownEmptyDirs.size() < 4096) knownEmptyDirs.insert(odir);\n",
+            ),
+        ],
+    )
+
+
 if __name__ == "__main__":
     patch_switch_main()
     patch_gamepicker()
@@ -6141,6 +7054,9 @@ if __name__ == "__main__":
     patch_hud_frame_rate()
     patch_path_cache_timing()
     patch_path_cache_deferred()
+    patch_gc_exists_rtp()
+    patch_cache_gc_keep_tilesets()
+    patch_audio_async_open()
     patch_controls_keys_minus()
     patch_controls_controller_view()
     patch_ui_font_present()
@@ -6149,5 +7065,6 @@ if __name__ == "__main__":
     patch_perf_trace_game_probes()
     patch_log_level()
     patch_quickmenu_scaling_filter()
+    patch_switch2_perf_v0310()
     write_switch2_cross_files()
     print("[done] mkxp-z Switch 2 patches applied cleanly")

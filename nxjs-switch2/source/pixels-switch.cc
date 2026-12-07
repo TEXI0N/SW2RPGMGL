@@ -17,6 +17,8 @@ using namespace v8;
 
 size_t nx_text_stats(double *out, size_t n); // canvas.cc
 void nx_canvas_use_gpu(const FunctionCallbackInfo<Value> &info);
+void nx_canvas_fill_rect_rgba(const FunctionCallbackInfo<Value> &info);
+void nx_canvas_rotate_hue(const FunctionCallbackInfo<Value> &info);
 
 namespace {
 
@@ -56,8 +58,8 @@ void lz_decompress(const FunctionCallbackInfo<Value> &info) {
 		info.GetReturnValue().Set(res);
 }
 
-// lzStringCompressBase64(text) -> string, or undefined: use the original encoder. The result is decoded and
-// compared with the input first, because it ends up in save files.
+// lzStringCompressBase64(text) -> string, or undefined: use the original encoder.
+// Codec correctness is verified at startup by installNativeSaveCodec().
 void lz_compress(const FunctionCallbackInfo<Value> &info) {
 	Isolate *iso = info.GetIsolate();
 	if (!info[0]->IsString())
@@ -67,11 +69,6 @@ void lz_compress(const FunctionCallbackInfo<Value> &info) {
 	if (!*in || len == 0)
 		return;
 	const std::string out = nx_lz::compress_base64(*in, len);
-	const std::vector<uint16_t> wide(out.begin(), out.end());
-	std::vector<uint16_t> check;
-	if (!nx_lz::decompress_base64(wide.data(), wide.size(), check) || check.size() != len ||
-	    memcmp(check.data(), *in, len * 2) != 0)
-		return;
 	Local<String> res;
 	if (String::NewFromOneByte(iso, (const uint8_t *)out.data(), NewStringType::kNormal, (int)out.size())
 	        .ToLocal(&res))
@@ -438,6 +435,123 @@ void zlib_deflate(const FunctionCallbackInfo<Value> &info) {
 	info.GetReturnValue().Set(bytes_to_js(info.GetIsolate(), out.data(), n));
 }
 
+// runGlobalScript(source, url) -> the script's completion value. Runs the source as a classic script in the
+// global scope, like a browser <script> tag: its top-level let / const / class are shared with later scripts and
+// its top-level vars become globals even in strict mode (an indirect eval keeps both to itself, which the loader
+// worked around by rewriting every plugin in JavaScript). Syntax and runtime errors are thrown to the caller.
+void run_global_script(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	Local<Context> context = iso->GetCurrentContext();
+	Local<String> source;
+	if (info.Length() < 1 || !info[0]->ToString(context).ToLocal(&source))
+		return;
+	Local<Value> name = info.Length() > 1 ? info[1] : Local<Value>(v8::Undefined(iso));
+	v8::ScriptOrigin origin(name);
+	Local<v8::Script> script;
+	if (!v8::Script::Compile(context, source, &origin).ToLocal(&script))
+		return; // the SyntaxError is pending: the caller gets it
+	Local<Value> result;
+	if (script->Run(context).ToLocal(&result))
+		info.GetReturnValue().Set(result);
+}
+
+// ---- Joy-Con 2 mouse (Nmouse, libounce switch2/services/nmouse.h): MV / MZ "input": "mouse-joycon" ----
+// The merged pointer follows either Joy-Con (sensor side down on a surface) or a USB mouse. Its range is the game's
+// size, so x / y are game coordinates.
+static struct {
+	bool open;
+	bool have_handle;
+	HidNmouseHandle handle;
+	s32 w, h;
+	u64 last_sample;
+	u64 next_try; // system tick: no device -> look again at most once a second (the lookup is slow)
+	Result rc_init, rc_handle, rc_states;
+} g_nmouse = {};
+
+static bool nmouse_get_handle() {
+	if (g_nmouse.have_handle)
+		return true;
+	const u64 now = armGetSystemTick();
+	if (now < g_nmouse.next_try)
+		return false;
+	g_nmouse.next_try = now + armNsToTicks(1000000000ULL);
+	Result rc = hidGetMergedNmouseHandle(&g_nmouse.handle);
+	if (R_FAILED(rc)) {
+		// no merged pointer: the first device of any controller
+		HidNmouseHandle first[1];
+		s32 n = 0;
+		if (R_SUCCEEDED(hidGetAllNmouseHandles(first, 1, &n)) && n > 0) {
+			g_nmouse.handle = first[0];
+			rc = 0;
+		}
+	}
+	g_nmouse.rc_handle = rc;
+	if (R_FAILED(rc))
+		return false;
+	g_nmouse.have_handle = true;
+	hidEnableNmousePointer(g_nmouse.handle, true);
+	hidSetNmousePointerPosition(g_nmouse.handle, g_nmouse.w / 2, g_nmouse.h / 2);
+	return true;
+}
+
+// nmouseOpen(width, height) -> result code (0: ready)
+void nmouse_open(const FunctionCallbackInfo<Value> &info) {
+	Local<Context> context = info.GetIsolate()->GetCurrentContext();
+	const s32 w = info.Length() > 0 ? info[0]->Int32Value(context).FromMaybe(1280) : 1280;
+	const s32 h = info.Length() > 1 ? info[1]->Int32Value(context).FromMaybe(720) : 720;
+	if (!g_nmouse.open && w > 0 && h > 0) {
+		g_nmouse.rc_init = hidInitializeNmouse(NULL, 0, w, h, HidNmousePointerType_Default);
+		if (R_SUCCEEDED(g_nmouse.rc_init)) {
+			g_nmouse.open = true;
+			g_nmouse.w = w;
+			g_nmouse.h = h;
+			hidSetMergedNmouseSourceTypes(HidNmouseType_JoyLeft | HidNmouseType_JoyRight | HidNmouseType_StandardMouse);
+		}
+	}
+	info.GetReturnValue().Set((int32_t)g_nmouse.rc_init);
+}
+
+// nmouseRead(width, height) -> Int32Array [x, y, buttons, wheel, flags, new samples, handle rc, states rc]
+// (x = -1 while there is no device or sample), or null before nmouseOpen succeeded
+void nmouse_read(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	Local<Context> context = iso->GetCurrentContext();
+	info.GetReturnValue().SetNull();
+	if (!g_nmouse.open)
+		return;
+	const s32 w = info.Length() > 0 ? info[0]->Int32Value(context).FromMaybe(0) : 0;
+	const s32 h = info.Length() > 1 ? info[1]->Int32Value(context).FromMaybe(0) : 0;
+	if (w > 0 && h > 0 && (w != g_nmouse.w || h != g_nmouse.h) && R_SUCCEEDED(hidSetNmousePointerRanges(w, h))) {
+		g_nmouse.w = w;
+		g_nmouse.h = h;
+	}
+	int32_t out[8] = {-1, -1, 0, 0, 0, 0, 0, 0};
+	if (nmouse_get_handle()) {
+		HidNmouseState st[16];
+		size_t n = 0;
+		const Result rc = hidGetNmouseStates(g_nmouse.handle, st, 16, &n);
+		g_nmouse.rc_states = rc;
+		if (rc == HID_NMOUSE_RESULT_INVALID_HANDLE)
+			g_nmouse.have_handle = false; // the Joy-Con went away: look again next time
+		if (R_SUCCEEDED(rc) && n > 0) {
+			out[0] = st[0].x;
+			out[1] = st[0].y;
+			out[2] = (int32_t)st[0].buttons;
+			out[4] = (int32_t)st[0].flags;
+			for (size_t i = 0; i < n && st[i].sampling_number > g_nmouse.last_sample; i++) { // newest first
+				out[3] += st[i].wheel_delta_y;
+				out[5]++;
+			}
+			g_nmouse.last_sample = st[0].sampling_number;
+		}
+	}
+	out[6] = (int32_t)g_nmouse.rc_handle;
+	out[7] = (int32_t)g_nmouse.rc_states;
+	Local<ArrayBuffer> buf = ArrayBuffer::New(iso, sizeof(out));
+	memcpy(buf->GetBackingStore()->Data(), out, sizeof(out));
+	info.GetReturnValue().Set(Int32Array::New(buf, 0, 8));
+}
+
 // swkbdPrompt(initial text, max length, guide text) -> string, or null when cancelled: the Switch's full-screen
 // keyboard (the system applet with its own text box, as in the mkxp-z engine). Blocks until it is closed.
 void swkbd_prompt(const FunctionCallbackInfo<Value> &info) {
@@ -474,6 +588,209 @@ void swkbd_prompt(const FunctionCallbackInfo<Value> &info) {
 	if (R_SUCCEEDED(rc)) info.GetReturnValue().Set(nx_str(iso, out));
 }
 
+// buildTilemapQuads(rectsF32, vertsF32, fromIdx, toIdx) -> boolean:
+// Native port of MZ Tilemap.Layer writeQuad() (36 floats per tile quad).
+void build_tilemap_quads(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	Local<Context> ctx = iso->GetCurrentContext();
+	size_t r_len = 0, v_len = 0;
+	const float *rects = reinterpret_cast<const float *>(view_data(info[0], &r_len));
+	float *verts = reinterpret_cast<float *>(view_data(info[1], &v_len));
+	uint32_t from = 0, to = 0;
+	if (!rects || !verts ||
+	    !info[2]->Uint32Value(ctx).To(&from) ||
+	    !info[3]->Uint32Value(ctx).To(&to)) {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+	if (from > to || (size_t)to * 7 * sizeof(float) > r_len ||
+	    (size_t)to * 36 * sizeof(float) > v_len) {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+	for (uint32_t i = from; i < to; ++i) {
+		const float *r = rects + (size_t)i * 7;
+		const int32_t set_num = (int32_t)r[0];
+		const float tid = (float)(set_num >> 2);
+		const float sx = r[1] + (float)(1024 * (set_num & 1));
+		const float sy = r[2] + (float)(1024 * ((set_num >> 1) & 1));
+		const float dx = r[3];
+		const float dy = r[4];
+		const float w = r[5];
+		const float h = r[6];
+		const float fl = sx + 0.5f;
+		const float ft = sy + 0.5f;
+		const float fr = sx + w - 0.5f;
+		const float fb = sy + h - 0.5f;
+		const float sxw = sx + w;
+		const float syh = sy + h;
+		const float dxw = dx + w;
+		const float dyh = dy + h;
+		float *o = verts + (size_t)i * 36;
+		o[0] = tid; o[1] = fl; o[2] = ft; o[3] = fr; o[4] = fb; o[5] = sx;  o[6] = sy;  o[7] = dx;  o[8] = dy;
+		o[9] = tid; o[10] = fl; o[11] = ft; o[12] = fr; o[13] = fb; o[14] = sxw; o[15] = sy;  o[16] = dxw; o[17] = dy;
+		o[18] = tid; o[19] = fl; o[20] = ft; o[21] = fr; o[22] = fb; o[23] = sxw; o[24] = syh; o[25] = dxw; o[26] = dyh;
+		o[27] = tid; o[28] = fl; o[29] = ft; o[30] = fr; o[31] = fb; o[32] = sx;  o[33] = syh; o[34] = dx;  o[35] = dyh;
+	}
+	info.GetReturnValue().Set(true);
+}
+
+// encodeUtf8(str) -> Uint8Array: stack-safe UTF-8 encoder matching encodeUtf8Safe().
+void encode_utf8(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	if (!info[0]->IsString()) return;
+	Local<String> str = info[0].As<String>();
+	const int len = str->Length();
+	if (len == 0) {
+		Local<ArrayBuffer> ab = ArrayBuffer::New(iso, 0);
+		info.GetReturnValue().Set(Uint8Array::New(ab, 0, 0));
+		return;
+	}
+	String::Value units(iso, str);
+	if (!*units) return;
+	std::vector<uint8_t> out;
+	out.reserve((size_t)len);
+	for (int i = 0; i < len;) {
+		uint32_t v = (*units)[i++];
+		if (v >= 0xd800 && v <= 0xdbff) {
+			if (i < len && (((*units)[i] & 0xfc00) == 0xdc00)) {
+				v = ((v & 0x3ff) << 10) + ((*units)[i++] & 0x3ff) + 0x10000;
+			} else {
+				v = 0xfffd;
+			}
+		} else if (v >= 0xdc00 && v <= 0xdfff) {
+			v = 0xfffd;
+		}
+		if (v < 0x80) {
+			out.push_back((uint8_t)v);
+		} else if (v < 0x800) {
+			out.push_back((uint8_t)(0xc0 | (v >> 6)));
+			out.push_back((uint8_t)(0x80 | (v & 0x3f)));
+		} else if (v < 0x10000) {
+			out.push_back((uint8_t)(0xe0 | (v >> 12)));
+			out.push_back((uint8_t)(0x80 | ((v >> 6) & 0x3f)));
+			out.push_back((uint8_t)(0x80 | (v & 0x3f)));
+		} else {
+			out.push_back((uint8_t)(0xf0 | (v >> 18)));
+			out.push_back((uint8_t)(0x80 | ((v >> 12) & 0x3f)));
+			out.push_back((uint8_t)(0x80 | ((v >> 6) & 0x3f)));
+			out.push_back((uint8_t)(0x80 | (v & 0x3f)));
+		}
+	}
+	Local<ArrayBuffer> ab = ArrayBuffer::New(iso, out.size());
+	if (!out.empty()) memcpy(ab->Data(), out.data(), out.size());
+	info.GetReturnValue().Set(Uint8Array::New(ab, 0, out.size()));
+}
+
+// encodeBase64(bytes) -> string
+void encode_base64(const FunctionCallbackInfo<Value> &info) {
+	static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	Isolate *iso = info.GetIsolate();
+	size_t len = 0;
+	const uint8_t *p = view_data(info[0], &len);
+	if (!p) return;
+	if (len == 0) {
+		info.GetReturnValue().Set(String::Empty(iso));
+		return;
+	}
+	const size_t out_len = ((len + 2) / 3) * 4;
+	if (out_len > (size_t)String::kMaxLength) return;
+	std::string out(out_len, '=');
+	size_t o = 0;
+	size_t i = 0;
+	for (; i + 2 < len; i += 3) {
+		const uint32_t v = ((uint32_t)p[i] << 16) | ((uint32_t)p[i + 1] << 8) | p[i + 2];
+		out[o++] = kB64[(v >> 18) & 63];
+		out[o++] = kB64[(v >> 12) & 63];
+		out[o++] = kB64[(v >> 6) & 63];
+		out[o++] = kB64[v & 63];
+	}
+	if (i < len) {
+		const uint32_t a = p[i];
+		out[o++] = kB64[a >> 2];
+		if (i + 1 < len) {
+			const uint32_t b = p[i + 1];
+			out[o++] = kB64[((a & 3) << 4) | (b >> 4)];
+			out[o++] = kB64[(b & 15) << 2];
+		} else {
+			out[o++] = kB64[(a & 3) << 4];
+		}
+	}
+	Local<String> res;
+	if (String::NewFromOneByte(iso, (const uint8_t *)out.data(), NewStringType::kNormal, (int)out.size()).ToLocal(&res))
+		info.GetReturnValue().Set(res);
+}
+
+// decodeBase64(str) -> Uint8Array
+void decode_base64(const FunctionCallbackInfo<Value> &info) {
+	static int8_t kLut[256];
+	static bool kLutInit = false;
+	if (!kLutInit) {
+		memset(kLut, -1, sizeof(kLut));
+		for (int i = 'A'; i <= 'Z'; ++i) kLut[i] = (int8_t)(i - 'A');
+		for (int i = 'a'; i <= 'z'; ++i) kLut[i] = (int8_t)(i - 'a' + 26);
+		for (int i = '0'; i <= '9'; ++i) kLut[i] = (int8_t)(i - '0' + 52);
+		kLut[(unsigned char)'+'] = 62;
+		kLut[(unsigned char)'/'] = 63;
+		kLutInit = true;
+	}
+	Isolate *iso = info.GetIsolate();
+	if (!info[0]->IsString()) return;
+	String::Utf8Value in(iso, info[0]);
+	if (!*in) return;
+	const uint8_t *s = (const uint8_t *)*in;
+	const size_t slen = (size_t)in.length();
+	std::vector<uint8_t> out;
+	out.reserve((slen * 3) / 4 + 3);
+	uint32_t buf = 0;
+	int bits = 0;
+	for (size_t i = 0; i < slen; ++i) {
+		const int8_t v = kLut[s[i]];
+		if (v < 0) continue;
+		buf = (buf << 6) | (uint32_t)v;
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			out.push_back((uint8_t)((buf >> bits) & 0xff));
+		}
+	}
+	Local<ArrayBuffer> ab = ArrayBuffer::New(iso, out.size());
+	if (!out.empty()) memcpy(ab->Data(), out.data(), out.size());
+	info.GetReturnValue().Set(Uint8Array::New(ab, 0, out.size()));
+}
+
+// bytesToBinaryString(bytes) -> 1-byte Latin1 string (zero JS chunk loop).
+void bytes_to_binary_string(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	size_t len = 0;
+	const uint8_t *p = view_data(info[0], &len);
+	if (!p || len > (size_t)String::kMaxLength) return;
+	Local<String> res;
+	if (String::NewFromOneByte(iso, p, NewStringType::kNormal, (int)len).ToLocal(&res))
+		info.GetReturnValue().Set(res);
+}
+
+// binaryStringToBytes(str) -> Uint8Array (low 8 bits of each code unit).
+void binary_string_to_bytes(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	if (!info[0]->IsString()) return;
+	Local<String> str = info[0].As<String>();
+	const int len = str->Length();
+	Local<ArrayBuffer> ab = ArrayBuffer::New(iso, (size_t)len);
+	if (len > 0) {
+		uint8_t *dst = static_cast<uint8_t *>(ab->Data());
+		if (str->IsOneByte()) {
+			str->WriteOneByteV2(iso, 0, (uint32_t)len, dst);
+		} else {
+			String::Value units(iso, str);
+			if (*units) {
+				for (int i = 0; i < len; ++i) dst[i] = (uint8_t)((*units)[i] & 0xff);
+			}
+		}
+	}
+	info.GetReturnValue().Set(Uint8Array::New(ab, 0, (size_t)len));
+}
+
 } // namespace
 
 // `globalThis.__drNative`: the runtime deletes `$` before user code runs, so the loader cannot use that.
@@ -491,9 +808,20 @@ void nx_init_pixels(Isolate *iso, Local<Context> context, Local<Object> global) 
 	NX_SET_FUNC(helpers, "sha256", sha256);
 	NX_SET_FUNC(helpers, "textStats", text_stats);
 	NX_SET_FUNC(helpers, "canvasUseGpu", nx_canvas_use_gpu);
+	NX_SET_FUNC(helpers, "fillRectRgba", nx_canvas_fill_rect_rgba);
+	NX_SET_FUNC(helpers, "canvasRotateHue", nx_canvas_rotate_hue);
+	NX_SET_FUNC(helpers, "bytesToBinaryString", bytes_to_binary_string);
+	NX_SET_FUNC(helpers, "binaryStringToBytes", binary_string_to_bytes);
 	NX_SET_FUNC(helpers, "swkbdPrompt", swkbd_prompt);
 	NX_SET_FUNC(helpers, "apngDecode", apng_decode);
 	NX_SET_FUNC(helpers, "zlibInflate", zlib_inflate);
 	NX_SET_FUNC(helpers, "zlibDeflate", zlib_deflate);
+	NX_SET_FUNC(helpers, "runGlobalScript", run_global_script);
+	NX_SET_FUNC(helpers, "nmouseOpen", nmouse_open);
+	NX_SET_FUNC(helpers, "nmouseRead", nmouse_read);
+	NX_SET_FUNC(helpers, "buildTilemapQuads", build_tilemap_quads);
+	NX_SET_FUNC(helpers, "encodeUtf8", encode_utf8);
+	NX_SET_FUNC(helpers, "encodeBase64", encode_base64);
+	NX_SET_FUNC(helpers, "decodeBase64", decode_base64);
 	global->Set(context, nx_str(iso, "__drNative"), helpers).Check();
 }

@@ -37,6 +37,15 @@ async function runStream(stream: any, input: Uint8Array): Promise<Uint8Array> {
 
 /** Bytes as a "binary string" (one char per byte), what pako's { to: 'string' } gives. */
 export function bytesToBinaryString(bytes: Uint8Array): string {
+  if (bytes.length >= 64) {
+    const native = (globalThis as any).__drNative?.bytesToBinaryString;
+    if (typeof native === 'function') {
+      try {
+        const res = native(bytes);
+        if (typeof res === 'string') return res;
+      } catch { /* fall back to JS */ }
+    }
+  }
   const parts: string[] = [];
   for (let i = 0; i < bytes.length; i += 8192) {
     parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192) as unknown as number[]));
@@ -45,6 +54,15 @@ export function bytesToBinaryString(bytes: Uint8Array): string {
 }
 
 export function binaryStringToBytes(s: string): Uint8Array {
+  if (s.length >= 64) {
+    const native = (globalThis as any).__drNative?.binaryStringToBytes;
+    if (typeof native === 'function') {
+      try {
+        const res = native(s);
+        if (res instanceof Uint8Array) return res;
+      } catch { /* fall back to JS */ }
+    }
+  }
   const out = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
   return out;

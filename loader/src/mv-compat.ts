@@ -1200,7 +1200,7 @@ export function createScriptPreparer(extraSkipPlugins?: string[]): ScriptFilter 
       skipped.add(withExt.toLowerCase());
     }
   }
-  return (path: string, source: string): string | null => {
+  return (path: string, source: string, opts?: { nativeGlobal?: boolean }): string | null => {
     const rawBase = (path.split('/').pop() || path).toLowerCase();
     const base = rawBase.replace(/\.omori$/i, '.js');
     if (skipped.has(base)) {
@@ -1212,7 +1212,8 @@ export function createScriptPreparer(extraSkipPlugins?: string[]): ScriptFilter 
       }
       return null;
     }
-    let stripped = stripTopLevelUseStrict(source);
+    // a native classic script (runGameScript) keeps strict-mode top-level vars global, like a <script> tag
+    let stripped = opts?.nativeGlobal ? source : stripTopLevelUseStrict(source);
     if (path.toLowerCase().includes('js/libs/')) return wrapAsmFactory(stripped);
     // Constant-fold javascript-obfuscator string tables (e.g. enc_lv2d.js Live2D Cubism 4 -> >10x faster in jitless V8)
     stripped = foldObfuscatedStringTable(stripped, path);
@@ -1725,6 +1726,101 @@ export function installSplashOnce(runtime: Record<string, any>): boolean {
  * with save/fillStyle/restore, ~17 ms on the Switch). The rects of one redraw do not overlap, so they are
  * collected and filled as one path per colour. Returns true when installed.
  */
+/**
+ * Fast native `Bitmap.prototype.fillRect`: parses common CSS colors once (256-entry cache) and draws
+ * via `__drNative.fillRectRgba` without `ctx.save()` / `ctx.restore()` or `color-rgba` regex overhead.
+ */
+const FAST_NAMED_COLORS: Record<string, readonly [number, number, number, number]> = {
+  black: [0, 0, 0, 1],
+  white: [255, 255, 255, 1],
+  transparent: [0, 0, 0, 0],
+  red: [255, 0, 0, 1],
+  green: [0, 128, 0, 1],
+  blue: [0, 0, 255, 1],
+  yellow: [255, 255, 0, 1],
+  gray: [128, 128, 128, 1],
+  grey: [128, 128, 128, 1],
+};
+const fastCssColorCache = new Map<string, readonly [number, number, number, number] | null>();
+
+export function parseFastCssColor(color: string): readonly [number, number, number, number] | null {
+  const cached = fastCssColorCache.get(color);
+  if (cached !== undefined) return cached;
+  let res: readonly [number, number, number, number] | null = null;
+  const s = color.trim();
+  if (s.charCodeAt(0) === 35 /* '#' */) {
+    const len = s.length;
+    if (len === 7) {
+      const v = parseInt(s.slice(1), 16);
+      if (v === v && /^[0-9a-fA-F]{6}$/.test(s.slice(1))) {
+        res = [(v >> 16) & 255, (v >> 8) & 255, v & 255, 1];
+      }
+    } else if (len === 4) {
+      if (/^[0-9a-fA-F]{3}$/.test(s.slice(1))) {
+        const r = parseInt(s[1], 16);
+        const g = parseInt(s[2], 16);
+        const b = parseInt(s[3], 16);
+        res = [r * 17, g * 17, b * 17, 1];
+      }
+    } else if (len === 9) {
+      if (/^[0-9a-fA-F]{8}$/.test(s.slice(1))) {
+        const v = parseInt(s.slice(1, 7), 16);
+        const a = parseInt(s.slice(7, 9), 16);
+        res = [(v >> 16) & 255, (v >> 8) & 255, v & 255, a / 255];
+      }
+    }
+  } else if (s.startsWith('rgba(') || s.startsWith('rgb(') || s.startsWith('RGBA(') || s.startsWith('RGB(')) {
+    const open = s.indexOf('(');
+    const close = s.lastIndexOf(')');
+    if (open > 0 && close === s.length - 1) {
+      const parts = s.slice(open + 1, close).split(',');
+      if (parts.length === 3 || parts.length === 4) {
+        const r = Number(parts[0]);
+        const g = Number(parts[1]);
+        const b = Number(parts[2]);
+        const a = parts.length === 4 ? Number(parts[3]) : 1;
+        if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+          res = [
+            r < 0 ? 0 : r > 255 ? 255 : r,
+            g < 0 ? 0 : g > 255 ? 255 : g,
+            b < 0 ? 0 : b > 255 ? 255 : b,
+            a < 0 ? 0 : a > 1 ? 1 : a,
+          ];
+        }
+      }
+    }
+  } else {
+    const named = FAST_NAMED_COLORS[s.toLowerCase()];
+    if (named) res = named;
+  }
+  if (fastCssColorCache.size >= 256) fastCssColorCache.clear();
+  fastCssColorCache.set(color, res);
+  return res;
+}
+
+export function installFastBitmapFillRect(runtime: Record<string, any>): boolean {
+  const proto = runtime.Bitmap?.prototype;
+  if (!proto || typeof proto.fillRect !== 'function' || proto.__drFastFillRect) return false;
+  if (typeof (globalThis as any).__drNative?.fillRectRgba !== 'function') return false;
+  proto.__drFastFillRect = true;
+  const orig = proto.fillRect;
+  proto.fillRect = function (this: any, x: number, y: number, width: number, height: number, color: any) {
+    const ctx = this?._context;
+    const fast = ctx?.__drFillRectRgba;
+    if (fast && typeof color === 'string') {
+      const rgba = parseFastCssColor(color);
+      if (rgba) {
+        fast(x, y, width, height, rgba[0], rgba[1], rgba[2], rgba[3]);
+        if (typeof this._setDirty === 'function') this._setDirty();
+        else if (typeof this._baseTexture?.update === 'function') this._baseTexture.update();
+        return;
+      }
+    }
+    return orig.call(this, x, y, width, height, color);
+  };
+  return true;
+}
+
 export function installBatchedMinimap(runtime: Record<string, any>): boolean {
   const proto = runtime.Sprite_Minimap?.prototype ?? runtime.__drMinimapProto;
   if (!proto || typeof proto.drawMapForeground !== 'function' || proto.__drBatchedMinimap) return false;
@@ -3041,6 +3137,15 @@ export function installMvCompat(
       if (!offset || this.width <= 0 || this.height <= 0) return;
       const off = ((offset % 360) + 360) % 360;
       if (off === 0) return;
+      const nativeRotate = (globalThis as any).__drNative?.canvasRotateHue;
+      if (typeof nativeRotate === 'function') {
+        const rawCanvas = typeof this._canvas?.surface === 'function' ? this._canvas.surface() : this._canvas;
+        if (rawCanvas && nativeRotate(rawCanvas, off)) {
+          if (typeof this._canvas?.revision === 'number') this._canvas.revision++;
+          this._setDirty();
+          return;
+        }
+      }
       const offset6 = off / 60;
       const context = this._context;
       const imageData = context.getImageData(0, 0, this.width, this.height);
@@ -7042,19 +7147,19 @@ export function installMvCompat(
         const maxDepth = Number(J.maxDepth) || 100;
         const enc = (value: any, depth: number): any => {
           if (++depth >= maxDepth) throw new Error('Object too deep');
-          const type = toStr.call(value);
-          if (type !== '[object Object]' && type !== '[object Array]') return value;
+          if (value === null || typeof value !== 'object') return value;
+          const isArr = Array.isArray(value);
+          if (!isArr && toStr.call(value) !== '[object Object]') return value;
           if (typeof value.toJSON === 'function') throw FALLBACK;
           const id = nextId++;
           ids.set(value, id);
-          const isArr = type === '[object Array]';
           const out: any = isArr ? new Array(value.length) : {};
           for (const key in value) {
             if (!hasOwn.call(value, key)) continue;
             if (!isArr && isLoaderKey(key)) continue;
             const v = value[key];
-            if (META.test(key)) { out[key] = v; continue; }
-            if (v && typeof v === 'object') {
+            if (key.charCodeAt(0) === 64 && key.length >= 2) { out[key] = v; continue; }
+            if (v !== null && typeof v === 'object') {
               const seen = ids.get(v);
               if (seen) {
                 out[key] = { '@r': seen };
@@ -7067,7 +7172,8 @@ export function installMvCompat(
                 }
               }
             } else {
-              out[key] = enc(v, depth + 1);
+              if (depth + 2 >= maxDepth) throw new Error('Object too deep');
+              out[key] = v;
             }
           }
           if (!isArr) {
@@ -8014,11 +8120,13 @@ export function installMvCompat(
         // Sampled once per frame: the heap delta covers the whole frame interval, including any
         // garbage collection that ran between frames. A drop of more than 1 MiB is marked (GC).
         const heapNow = heapUsedMiB();
-        if (rawFrameDelta > 40 && hitchDetailsThisWindow < 6 && perfFrames > 1) {
+        const hitchScene = this._scene?.constructor?.name || 'none';
+        if (rawFrameDelta > 40 && hitchDetailsThisWindow < 6 && perfFrames > 1 &&
+          hitchScene !== 'Scene_Boot' && hitchScene !== 'none') {
           hitchDetailsLogged++;
           hitchDetailsThisWindow++;
           const tc1 = hitchGl?.__drTexCounters?.();
-          const texInfo = tc0 && tc1
+          const texInfo = tc0 && tc1 && tc1[0] > tc0[0]
             ? ` texUploads=${tc1[0] - tc0[0]} (${(tc1[1] - tc0[1]).toFixed(1)}ms, largest ${tc1[2].toFixed(1)}ms ${Math.round(Math.sqrt(tc1[3]))}^2px)`
             : '';
           const heapInfo = hitchPrevHeapMiB >= 0 && heapNow >= 0
@@ -8029,7 +8137,7 @@ export function installMvCompat(
           const self = deepThisFrame ? transitionProf.deepTop() : '';
           log(
             `[mv-hitch] ${rawFrameDelta.toFixed(0)}ms: update=${udt.toFixed(1)}ms render=${rdt.toFixed(1)}ms other=${other.toFixed(1)}ms` +
-            `${texInfo}${heapInfo}${textInfo} scene=${this._scene?.constructor?.name || 'none'}${top ? ` | ${top}` : ''}` +
+            `${texInfo}${heapInfo}${textInfo} scene=${hitchScene}${top ? ` | ${top}` : ''}` +
             `${self ? ` | self: ${self}` : ''}`,
           );
         }
@@ -8119,7 +8227,8 @@ export function installMvCompat(
           const avgRen = perfRenderSum / n;
           const glSt = isWebGLMode ? host?.getWebGLContext?.()?.__drGetStats?.() : null;
           const glSuffix = glSt
-            ? ` draws=${glSt.draws} tex=${glSt.texUploads} rbFix=${glSt.rbFixes} glErr=0x${(glSt.err >>> 0).toString(16)}`
+            ? ` draws=${glSt.draws} tex=${glSt.texUploads}${glSt.rbFixes ? ` rbFix=${glSt.rbFixes}` : ''}` +
+              `${glSt.err ? ` glErr=0x${(glSt.err >>> 0).toString(16)}` : ''}`
             : '';
           const l2d = typeof runtime.__drTakeL2dStats === 'function' ? runtime.__drTakeL2dStats() : null;
           const l2dSuffix = l2d && l2d.calls > 0
@@ -8129,7 +8238,7 @@ export function installMvCompat(
           log(
             `[perf] fps=${fps.toFixed(1)} frame=${avgFrame.toFixed(1)}ms ` +
             `(update=${avgUpd.toFixed(1)}ms render=${avgRen.toFixed(1)}ms) ` +
-            `scene=${sceneName} directGPU=${host.isDirectGpu()}${glSuffix}${l2dSuffix}${memSuffix()}`,
+            `scene=${sceneName}${glSuffix}${l2dSuffix}${memSuffix()}`,
           );
           if (mapTicks > 0 && (fps < 55 || firstMapSample || runtime.__drHudMode === 'pro')) {
             const mt = mapTicks;
@@ -8200,6 +8309,7 @@ export function installMvCompat(
     const dialogs = replaceHtmlDialogs(runtime);
     if (dialogs.length) log(`[compat] HTML pop-ups (${dialogs.join(', ')}) go to the log; the game keeps running`);
   }
+  if (installFastBitmapFillRect(runtime)) log('[compat] Bitmap.fillRect: native direct color fill enabled');
   if (installBatchedMinimap(runtime)) log('[compat] KMS_Minimap: walkable area drawn in one pass');
 
   log('[compat] Universal Switch 2 RPG Maker MV compatibility & GPU acceleration layer installed');

@@ -18,7 +18,7 @@
 
 - One launcher for all your games, with icons, sorting, hiding and per-game settings.
 - Runs games in **1080p**, with saves that work on PC and Switch alike.
-- Opens encrypted game files directly; nothing in your game folders needs changing.
+- Opens game files directly; nothing in your game folders needs changing.
 - A **Quick Menu** in every game: display options, button mapping, performance HUD, soft reset and more.
 
 ---
@@ -73,23 +73,23 @@ In most games **A** confirms, **B** cancels, **X** opens the menu, **Y** dashes 
 The Quick Menu has:
 - **Display** options: screen mode and **Scaling Filter** (Crisp, Smooth, ...). VX Ace / VX / XP and WOLF default to **Sharp**, which keeps pixels crisp without uneven sizes; VX Ace / VX / XP also offer Bicubic, Lanczos3 and xBRZ
 - **Controls:** change what each button does in this game (**Controller** view), or which keyboard key it presses (**Keyboard** view; L / R switches views). **X** sets a button back to default.
-- **Input:** gamepad (keyboard in WOLF games) or a stick as a mouse pointer, see below
+- **Input:** gamepad (keyboard in WOLF games) or a mouse pointer moved by a stick or a Joy-Con, see below
 - **Performance HUD:** Off, Basic (FPS) or Pro (FPS, frame times, details).
 - **Soft Reset**, **Return to Game Select** and **Exit**
 
 ### Mouse games
 
-Some games are made for the mouse. In MV, MZ and WOLF games, set **Input** in the Quick Menu (or the game's settings) to **Mouse (Right Stick)** or **Mouse (Left Stick)** and a stick moves a mouse pointer:
+Some games are made for the mouse. In MV, MZ and WOLF games, set **Input** in the Quick Menu (or the game's settings) to **Mouse (Right Stick)** or **Mouse (Left Stick)** and a stick moves a mouse pointer, or to **Mouse (Joy-Con)** to use a Joy-Con as a mouse:
 
-| | Mouse (Right Stick) | Mouse (Left Stick) |
-|---|---|---|
-| Move the pointer | Right stick | Left stick (the D-Pad still walks) |
-| Left click | **R** | **L** |
-| Right click | **ZL** | **ZR** |
-| Normal / precise speed | **ZR** | **ZL** |
-| Show / hide the pointer | **R3** (press the stick) | **L3** (press the stick) |
+| | Mouse (Right Stick) | Mouse (Left Stick) | Mouse (Joy-Con) |
+|---|---|---|---|
+| Move the pointer | Right stick | Left stick (the D-Pad still walks) | Move a Joy-Con, sensor side down on a table (or a USB mouse) |
+| Left click | **R** | **L** | **L** or **R** |
+| Right click | **ZL** | **ZR** | **ZL** or **ZR** |
+| Normal / precise speed | **ZR** | **ZL** | - |
+| Show / hide the pointer | **R3** (press the stick) | **L3** (press the stick) | **L3** or **R3** |
 
-The other buttons keep working as before. In WOLF games the mouse modes also hide the gamepad from the game, so games that complain about controllers don't. If a game draws its own pointer, hide the extra one with R3 / L3 or the **Mouse Pointer** setting.
+The other buttons keep working as before. In WOLF games the mouse modes also hide the gamepad from the game, so games that complain about controllers don't. If a game draws its own pointer, hide the extra one with R3 / L3 or the **Mouse Pointer** setting. The Joy-Con only moves the pointer while its sensor lies on a surface.
 
 WOLF games can also switch between keyboard and gamepad input. Some games only react to one of them.
 
@@ -103,7 +103,7 @@ Press **ZR** in the launcher to change a game's settings. They apply from the ne
 - **Scaling Filter** and other display options
 - **Output** (MV / MZ): 1080p (default) or 720p for slow games
 - **Sharp Text** (MV / MZ, on by default): window text is drawn at twice the resolution, so it stays sharp on the big screen
-- **Input** (MV / MZ / WOLF): gamepad (WOLF: keyboard or gamepad) or **Mouse (Right Stick)** / **Mouse (Left Stick)**, see [Mouse games](#mouse-games)
+- **Input** (MV / MZ / WOLF): gamepad (WOLF: keyboard or gamepad) or **Mouse (Right Stick)** / **Mouse (Left Stick)** / **Mouse (Joy-Con)**, see [Mouse games](#mouse-games)
 - **Mouse Pointer**: Shown (default) or Hidden, for games that draw their own
 - **Log**: Basic (default) or Advanced
 
@@ -124,9 +124,9 @@ They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit o
 }
 ```
 
-`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` (the default) or `advanced`. `input` is `mouse` (right stick), `mouse-left` or `gamepad`; WOLF games also take `keyboard` (their default). WOLF games used to keep their input mode in a `config` folder on the SD card: it is moved into `sw2rpgmgl.json` the next time the game starts, and the old folder is removed.
+`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` (the default) or `advanced`. `input` is `mouse` (right stick), `mouse-left`, `mouse-joycon` or `gamepad`; WOLF games also take `keyboard` (their default).
 
-A few rarely needed MV / MZ options are only in `sw2rpgmgl.json`, not in the launcher: `audioFormat` (`auto`, `ogg` or `m4a`), and for MV `fastMenu` (`true` / `false`) and `live2dUpdateRate` (`auto`, `half` or `full`).
+A few rarely needed MV / MZ options are only in `sw2rpgmgl.json`, not in the launcher: `audioFormat` (`auto`, `ogg` or `m4a`), `nativeScripts` (`false` loads the game's scripts the older, slower way, for a game that only works like that), and for MV `fastMenu` (`true` / `false`) and `live2dUpdateRate` (`auto`, `half` or `full`).
 
 ---
 
@@ -134,7 +134,6 @@ A few rarely needed MV / MZ options are only in `sw2rpgmgl.json`, not in the lau
 
 - **Something goes wrong in a game:** send the log from `switch/SW2RPGMGL/log/` (`mv.log`, `mz.log`, `mkxpz.log` or `wolf.log`). By default it only has the summary, problems and key events. For a full log, set **Log** to **Advanced** in the game's settings (**ZR**) and start the game again.
 - **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR**) and compare with the HUD.
-- **A VX Ace / VX / XP game stutters:** with **Log: Advanced**, `mkxpz.log` also lists every slow frame and what it spent its time on. Set it back to Basic afterwards, as it slows the game down a little.
 - **A WOLF game closes right away:** it probably uses newer WOLF 3.x encryption. Unpacking the game on PC often helps.
 
 ---

@@ -5,7 +5,7 @@
 # --- Structured MKXP-Z diagnostic summary written to sdmc:/switch/SW2RPGMGL/log/mkxpz.log at boot
 begin
 	module SW2Diag
-		VERSION = "0.3.8"
+		VERSION = "0.3.9"
 		RGSS_NAMES = {
 			1 => "RPG Maker XP (RGSS1)",
 			2 => "RPG Maker VX (RGSS2)",
@@ -80,6 +80,10 @@ begin
 				sdmc:/switch/SW2RPGMGL/rtp-xp
 			].select { |p| File.directory?(p) }
 			ini_rtps = ini_fields.select { |k, v| k.start_with?("rtp") && !v.empty? }.values
+			# the VX Ace RTP is mounted for VX Ace games only (or a Game.ini that names it)
+			unless rgss.to_i >= 3 || ini_rtps.any? { |v| v =~ /vxace/i }
+				rtps.reject! { |p| p =~ /vxace/i }
+			end
 
 			saves = 0
 			[cwd, File.join(cwd, "Save"), File.join(cwd, "save")].each do |sd|
@@ -363,7 +367,7 @@ module SW2Require
 			::OpenSSL::SSL.const_set(:VERIFY_NONE, 0)
 			::OpenSSL::SSL.const_set(:SSLError, Class.new(StandardError))
 		end
-		if base == "open-uri"
+		if base == "open-uri" || base == "net/http" || base == "net/https"
 			begin; require "uri"; rescue LoadError; end
 			if defined?(::URI) && !::URI.respond_to?(:open)
 				::URI.define_singleton_method(:open) { |*| raise ::SocketError, "network access is not available on Switch" }
@@ -466,15 +470,27 @@ class << IO
 			unless args.empty? && kwargs.empty?
 				return __sw2_orig_s_foreach(name, *args, **kwargs, &block) if Switch2TextModeCompat.binary_opts?(args, kwargs)
 				return __sw2_orig_s_foreach(name, *args, **kwargs) do |line|
-					block.call(line.is_a?(String) ? Switch2TextModeCompat.strip_crlf(line) : line)
+					yield(line.is_a?(String) ? Switch2TextModeCompat.strip_crlf(line) : line)
+				end
+			end
+			# Single sequential read + C-level gsub!("\r\n", "\n") + each_line avoids 250k Ruby
+			# wrapper invocations and per-line econv overhead on huge files like CUSTOM_SPRITES.
+			if name.is_a?(String)
+				begin
+					sz = File.size?(name)
+					if sz && sz <= 33_554_432
+						data = File.binread(name)
+						data.force_encoding(Encoding::UTF_8)
+						data.gsub!("\r\n", "\n") if data.include?("\r\n")
+						data.each_line(&block)
+						return nil
+					end
+				rescue StandardError
 				end
 			end
 			__sw2_orig_s_foreach(name) do |line|
-				n = line.bytesize
-				if n >= 2 && line.getbyte(n - 1) == 10 && line.getbyte(n - 2) == 13
-					line = line.byteslice(0, n - 2) << "\n"
-				end
-				block.call(line)
+				line.delete_suffix!("\r\n") && (line << "\n") if line.end_with?("\r\n")
+				yield line
 			end
 		end
 	end
@@ -488,19 +504,50 @@ unless defined?(::SW2ExistCache)
 module SW2ExistCache
 	PATH = /\A(?:\.\/)?(?:graphics|audio)[\/\\]/i
 	@cache = { exist: {}, file: {}, dir: {} }
+	@written = {}
+
+	def self.norm(path)
+		s = path.tr("\\", "/")
+		s = s.byteslice(2, s.bytesize - 2) if s.start_with?("./")
+		s.downcase
+	end
 
 	def self.get(kind, path)
 		return yield unless path.is_a?(String) && PATH.match?(path)
+		key = norm(path)
 		h = @cache[kind]
-		v = h[path]
+		v = h[key]
 		return v unless v.nil?
+		# Fast path: consult C++ pathCache (O(1) positive + negative) for unmodified Graphics/Audio paths
+		# instead of hitting the SD card with POSIX stat() on every battle/cry/overworld check.
+		if (kind == :exist || kind == :file) && !@written[key] && defined?(System) && System.respond_to?(:file_exist?)
+			ce = System.file_exist?(key)
+			if ce == false
+				h[key] = false
+				return false
+			elsif kind == :exist && ce == true
+				h[key] = true
+				return true
+			end
+		end
 		v = yield
-		h[path] = v if v == true || v == false
+		h[key] = v if v == true || v == false
 		v
 	end
 
 	def self.clear
 		@cache.each_value(&:clear)
+	end
+
+	def self.invalidate(path)
+		if path.is_a?(String)
+			return unless PATH.match?(path)
+			key = norm(path)
+			@written[key] = true
+			@cache.each_value { |h| h.delete(key) }
+		else
+			clear
+		end
 	end
 
 	def self.write_mode?(mode)
@@ -523,13 +570,20 @@ module SW2ExistCache
 		target.singleton_class.prepend(mod)
 	end
 
-	# Calls that always change files
+	# Calls that always change files: only invalidate if the target path is under Graphics/ or Audio/
 	def self.writers(target, names)
 		mod = Module.new do
 			names.each do |m|
 				next unless target.respond_to?(m)
 				define_method(m) do |*a, **k, &b|
-					SW2ExistCache.clear
+					if m == :rename || m == :link || m == :symlink || m == :copy_stream
+						SW2ExistCache.invalidate(a[0]) if a[0].is_a?(String)
+						SW2ExistCache.invalidate(a[1]) if a[1].is_a?(String)
+					elsif a[0].is_a?(String)
+						SW2ExistCache.invalidate(a[0])
+					else
+						SW2ExistCache.clear
+					end
 					k.empty? ? super(*a, &b) : super(*a, **k, &b)
 				end
 			end
@@ -537,13 +591,15 @@ module SW2ExistCache
 		target.singleton_class.prepend(mod)
 	end
 
-	# open / new: only when opened for writing
+	# open / new: only when opened for writing under Graphics/ or Audio/
 	def self.openers(target, names)
 		mod = Module.new do
 			names.each do |m|
 				next unless target.respond_to?(m)
 				define_method(m) do |*a, **k, &b|
-					SW2ExistCache.clear if SW2ExistCache.write_mode?(a[1] || k[:mode] || (k[:flags] && File::WRONLY))
+					if a[0].is_a?(String) && SW2ExistCache.write_mode?(a[1] || k[:mode] || (k[:flags] && File::WRONLY))
+						SW2ExistCache.invalidate(a[0])
+					end
 					k.empty? ? super(*a, &b) : super(*a, **k, &b)
 				end
 			end
@@ -562,7 +618,9 @@ SW2ExistCache.openers(IO, [:sysopen])
 module Kernel
 	alias_method :__sw2_cache_open, :open
 	def open(*a, **k, &b)
-		SW2ExistCache.clear if a[0].is_a?(String) && SW2ExistCache.write_mode?(a[1] || k[:mode])
+		if a[0].is_a?(String) && SW2ExistCache.write_mode?(a[1] || k[:mode])
+			SW2ExistCache.invalidate(a[0])
+		end
 		k.empty? ? __sw2_cache_open(*a, &b) : __sw2_cache_open(*a, **k, &b)
 	end
 	private :open
@@ -571,7 +629,7 @@ class Bitmap
 	if method_defined?(:to_file)
 		alias_method :__sw2_cache_to_file, :to_file
 		def to_file(*a, &b)
-			SW2ExistCache.clear
+			SW2ExistCache.invalidate(a[0])
 			__sw2_cache_to_file(*a, &b)
 		end
 	end
@@ -646,14 +704,14 @@ module SW2GameFast
 		@chars.clear
 	end
 
-	# name => [condition, how to call the fast version]
+	# name => [condition, how to call the fast version(receiver, orig_name, args)]
 	HOOKS = {
 		getSpriteCredits: [-> { defined?(::Settings::CREDITS_FILE_PATH) },
-			->(orig, args) { SW2GameFast.sprite_credits(args[0]) }],
+			->(_recv, _orig, args) { SW2GameFast.sprite_credits(args[0]) }],
 		map_alt_sprite_letters_for_pokemon: [-> { defined?(::Settings::CREDITS_FILE_PATH) },
-			->(orig, args) { SW2GameFast.alt_sprite_letters(args[0]) }],
+			->(_recv, _orig, args) { SW2GameFast.alt_sprite_letters(args[0]) }],
 		pbGetFileChar: [-> { true },
-			->(orig, args) { SW2GameFast.file_char(args[0]) { orig.call(*args) } }],
+			->(recv, orig_name, args) { SW2GameFast.file_char(args[0]) { recv.send(orig_name, *args) } }],
 	}
 
 	def self.install(name)
@@ -664,11 +722,10 @@ module SW2GameFast
 		orig_name = :"__sw2_orig_#{name}"
 		Object.send(:alias_method, orig_name, name)
 		Object.send(:define_method, name) do |*args|
-			orig = method(orig_name)
 			begin
-				fast.call(orig, args)
+				fast.call(self, orig_name, args)
 			rescue StandardError
-				orig.call(*args)
+				send(orig_name, *args)
 			end
 		end
 		Object.send(:private, name)
@@ -751,4 +808,19 @@ Object.singleton_class.prepend(Module.new do
 		end
 	end
 end)
+
+# --- Guard Process.wait/waitpid against nil pid (e.g. Pokemon Rejuvenation TextToSpeech.rb
+#     calls Process.wait(spawn(...)) where spawn is stubbed to nil on Switch).
+if defined?(::Process)
+	::Process.singleton_class.prepend(Module.new do
+		def wait(pid = -1, flags = 0)
+			return nil if pid.nil?
+			super
+		end
+		def waitpid(pid = -1, flags = 0)
+			return nil if pid.nil?
+			super
+		end
+	end)
+end
 end # unless defined?(::SW2ExistCache)

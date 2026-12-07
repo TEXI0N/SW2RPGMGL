@@ -517,6 +517,33 @@ fsShim.writeFileSync('save/test.txt', 'hello-universal');
 assert.equal(fsShim.readFileSync('save/test.txt', 'utf8'), 'hello-universal');
 assert.ok(saveSw._files.has(`${gDir}/save/test.txt`));
 
+// readdir with { withFileTypes: true } gives Dirents; the 3-argument callback form works
+fsShim.writeFileSync('save/sub/inner.txt', 'x');
+const dirents = fsShim.readdirSync('save', { withFileTypes: true });
+const byName = Object.fromEntries(dirents.map((d) => [d.name, d]));
+assert.ok(byName['test.txt'].isFile() && !byName['test.txt'].isDirectory(), 'a file Dirent');
+assert.ok(byName.sub.isDirectory() && !byName.sub.isFile(), 'a folder Dirent');
+assert.deepEqual(fsShim.readdirSync('save').sort(), dirents.map((d) => d.name).sort(), 'plain names without options');
+const asyncDirents = await new Promise((res) => fsShim.readdir('save', { withFileTypes: true }, (e, f) => res(f)));
+assert.equal(typeof asyncDirents[0].isFile, 'function');
+// stream: plugins that define or pipe streams load
+const streamShim = fakeGlobal.require('stream');
+const piped = [];
+const sink = new streamShim.Writable();
+sink._write = (c, _e, cb) => { piped.push(String(c).toUpperCase()); cb(); };
+const src = new streamShim.Readable();
+src.pipe(sink);
+src.push('a'); src.push('b'); src.push(null);
+assert.deepEqual(piped, ['A', 'B']);
+class Upper extends streamShim.Transform { _transform(c, _e, cb) { cb(null, String(c).toUpperCase()); } }
+const out = [];
+const t = new Upper();
+t.on('data', (c) => out.push(c));
+t.write('x');
+assert.deepEqual(out, ['X']);
+assert.equal(typeof streamShim.PassThrough, 'function');
+console.log('[PASS] fs.readdir withFileTypes and the stream shim');
+
 // Verify Greenworks / Steamworks, Discord, os & events shims (e.g. Fear & Hunger)
 const gw = fakeGlobal.require('./js/libs/greenworks');
 assert.equal(gw.initAPI(), true);
@@ -4028,7 +4055,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
       Renderer: MockRenderer,
       BaseTexture: MockBaseTexture,
       Sprite: function (tex) { this.texture = tex; this.filters = null; },
-      Texture: Object.assign(function (bt) { this.baseTexture = bt; }, { EMPTY: {} }),
+      Texture: Object.assign(function (bt) { this.baseTexture = bt; this.destroy = () => {}; }, { EMPTY: {} }),
       RenderTexture: {
         create: ({ width, height }) => {
           hueRtCreates++;
@@ -4357,7 +4384,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.8', 'SW2RPGMGL_VERSION must be bumped to 0.3.8');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.9', 'SW2RPGMGL_VERSION must be bumped to 0.3.9');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4447,7 +4474,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.8 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.9 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4486,7 +4513,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.8 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.9 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4495,7 +4522,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.8 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.9 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -6499,6 +6526,105 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     mod.configureStickMouse(undefined, undefined);
   }
   console.log('[PASS] Stick mouse for MV/MZ');
+
+  // Joy-Con mouse: the position comes from __drNative.nmouseRead, L / R click, ZL / ZR right-click
+  const prevNative = globalThis.__drNative;
+  const opened = [];
+  let sample = [-1, -1, 0, 0, 0, 0, 0, 0];
+  globalThis.__drNative = {
+    nmouseOpen: (w, h) => { opened.push([w, h]); return 0; },
+    nmouseRead: () => Int32Array.from(sample),
+  };
+  try {
+    ev.length = 0;
+    mod.configureStickMouse('mouse-joycon', undefined);
+    assert.equal(sm.mode, 'joycon');
+    assert.equal(mod.STICK_MOUSE_LABELS[sm.mode], 'Mouse (Joy-Con)');
+    assert.equal(mod.nextStickMouseMode('left'), 'joycon');
+    assert.equal(mod.nextStickMouseMode('joycon'), 'off');
+    sm.x = -1;
+    mod.updateStickMouse(sm, pad([0, 0, 1, 1]), 800, 600, TouchInput);
+    assert.deepEqual(opened, [[800, 600]], 'the sensor is opened once, with the game size');
+    assert.deepEqual([sm.x, sm.y], [400, 300], 'no sample yet: the pointer stays; the stick does not move it');
+    sample = [123, 45, 0, 0, 2, 1, 0, 0];
+    mod.updateStickMouse(sm, pad([0, 0, 0, 0]), 800, 600, TouchInput);
+    assert.deepEqual([sm.x, sm.y, ev.at(-1)[0]], [123, 45, 'hover'], 'the sensor moves the pointer');
+    mod.updateStickMouse(sm, pad([0, 0, 0, 0], [4]), 800, 600, TouchInput);
+    assert.deepEqual(ev.at(-1), ['trigger', 123, 45], 'L clicks');
+    mod.updateStickMouse(sm, pad([0, 0, 0, 0]), 800, 600, TouchInput);
+    mod.updateStickMouse(sm, pad([0, 0, 0, 0], [7]), 800, 600, TouchInput);
+    assert.equal(ev.at(-1)[0], 'cancel', 'ZR right-clicks');
+    sample = [-1, -1, 0, 0, 0, 0, 0x5216, 0];
+    mod.updateStickMouse(sm, pad([0, 0, 0, 0]), 800, 600, TouchInput);
+    assert.deepEqual([sm.x, sm.y], [123, 45], 'x -1: no device (Joy-Con gone), the pointer stays');
+    sample = [900, 700, 0, 0, 2, 1, 0, 0];
+    mod.updateStickMouse(sm, pad([0, 0, 0, 0]), 800, 600, TouchInput);
+    assert.deepEqual([sm.x, sm.y], [799, 599], 'clamped to the game');
+    const masked = mod.maskGamepadForMouse(sm, pad([0.5, 0.5, 1, 1], [0, 4, 5, 6, 7, 10, 11]));
+    assert.deepEqual(masked.buttons.map((b) => b.pressed).slice(0, 12),
+      [true, false, false, false, false, false, false, false, false, false, false, false], 'only A reaches the game');
+    assert.deepEqual(masked.axes, [0.5, 0.5, 1, 1], 'both sticks stay with the game');
+  } finally {
+    globalThis.__drNative = prevNative;
+    mod.configureStickMouse(undefined, undefined);
+  }
+  console.log('[PASS] Joy-Con mouse for MV/MZ');
+}
+
+// --- Fonts: an unusable family falls through to the next one of the CSS list, and is skipped afterwards
+{
+  mod.resetBadFontFamilies();
+  const calls = [];
+  class FakeCtx {}
+  let current = '10px sans-serif';
+  Object.defineProperty(FakeCtx.prototype, 'font', {
+    configurable: true,
+    get() { return current; },
+    set(v) {
+      calls.push(v);
+      if (/BadFont/i.test(v.split(',')[0])) throw new Error('invalid font face');
+      current = v;
+    },
+  });
+  const ctx = new FakeCtx();
+  mod.installFontLeakGuard(ctx);
+  ctx.font = '20px "BadFont", GoodFont, sans-serif';
+  assert.equal(current, '20px GoodFont', 'the next family of the list is used, not the system font');
+  calls.length = 0;
+  ctx.font = '30px BadFont, GoodFont';
+  assert.deepEqual(calls, ['30px GoodFont'], 'a known bad family is dropped before the native setter');
+  ctx.font = '12px BadFont';
+  assert.equal(current, '12px sans-serif', 'nothing usable left: the system font');
+  assert.equal(ctx.font, '12px BadFont', 'the game still reads its own font string');
+  mod.resetBadFontFamilies();
+  console.log('[PASS] Font lists fall through unusable families');
+}
+
+// --- Native classic scripts (runGlobalScript): <script> scoping without the hoisting rewrite
+{
+  const vm = await import('node:vm');
+  const prevNative = globalThis.__drNative;
+  const ran = [];
+  globalThis.__drNative = { runGlobalScript: (src, url) => { ran.push(url); return vm.runInThisContext(src, { filename: url }); } };
+  try {
+    const prep = mod.createMzScriptPreparer();
+    const a = prep('js/plugins/A.js', '"use strict";\nconst SW2T_Ver = 140;\nvar SW2T_Strict = 1;\nclass SW2T_Window { hi() { return SW2T_Ver; } }\n', { nativeGlobal: true });
+    assert.ok(a.includes('const SW2T_Ver') && a.includes('"use strict"'), 'native: no hoisting, no use strict removal');
+    mod.runGameScript(a, 'js/plugins/A.js');
+    mod.runGameScript('var SW2T_Sum = SW2T_Ver + 1 + new SW2T_Window().hi();', 'js/plugins/B.js');
+    assert.equal(globalThis.SW2T_Sum, 281, 'top-level const and class are shared with later scripts');
+    assert.equal(globalThis.SW2T_Strict, 1, "a strict script's top-level var is a global, like a <script> tag");
+    assert.equal(typeof globalThis.SW2T_Window, 'function', 'top-level classes also go on globalThis');
+    assert.deepEqual(ran.filter((u) => !u.startsWith('sw2rpgmgl:')), ['js/plugins/A.js', 'js/plugins/B.js']);
+    assert.throws(() => mod.runGameScript('let (', 'js/plugins/Bad.js'), SyntaxError, 'syntax errors reach the caller');
+    const evalPrep = prep('js/plugins/A.js', 'const SW2T_X = 1;\n');
+    assert.ok(!/\bconst SW2T_X\b/.test(evalPrep), 'without the native runner the eval rewrite stays');
+  } finally {
+    globalThis.__drNative = prevNative;
+    // script-level vars are non-configurable globals (as in a browser): only the class copy can go
+    for (const k of ['SW2T_Window']) { try { delete globalThis[k]; } catch { /* ignore */ } }
+  }
+  console.log('[PASS] Native classic scripts share globals like <script> tags');
 }
 
 // --- APNG frames from the native decoder, as PixiApngAndGif builds them

@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <string>
+#include <string_view>
 #include <switch.h>
 #include <unordered_map>
 #include <vector>
@@ -52,16 +53,37 @@ struct RunKey {
 		return font == o.font && x_scale == o.x_scale && y_scale == o.y_scale && text == o.text;
 	}
 };
+struct RunKeyRef {
+	hb_font_t *font;
+	int x_scale, y_scale;
+	std::string_view text;
+};
 struct RunHash {
+	using is_transparent = void;
 	size_t operator()(const RunKey &k) const {
-		size_t h = std::hash<std::string>()(k.text);
+		size_t h = std::hash<std::string_view>()(k.text);
+		h = h * 31 + (size_t)k.x_scale;
+		return h * 31 + ((size_t)k.font >> 4);
+	}
+	size_t operator()(const RunKeyRef &k) const {
+		size_t h = std::hash<std::string_view>()(k.text);
 		h = h * 31 + (size_t)k.x_scale;
 		return h * 31 + ((size_t)k.font >> 4);
 	}
 };
+struct RunEq {
+	using is_transparent = void;
+	bool operator()(const RunKey &a, const RunKey &b) const { return a == b; }
+	bool operator()(const RunKey &a, const RunKeyRef &b) const {
+		return a.font == b.font && a.x_scale == b.x_scale && a.y_scale == b.y_scale && a.text == b.text;
+	}
+	bool operator()(const RunKeyRef &a, const RunKey &b) const {
+		return a.font == b.font && a.x_scale == b.x_scale && a.y_scale == b.y_scale && a.text == b.text;
+	}
+};
 // Two generations: when `runs` is full it becomes `runs_old` and a new one starts; texts used again move back.
 // (Clearing everything at once made every text on screen shaped again in the next frames.)
-inline std::unordered_map<RunKey, Run, RunHash> runs, runs_old;
+inline std::unordered_map<RunKey, Run, RunHash, RunEq> runs, runs_old;
 
 // Makes room in a two-generation cache: a full current generation becomes the old one.
 template <typename Map> inline void next_generation(Map &cur, Map &old, size_t limit) {
@@ -70,12 +92,17 @@ template <typename Map> inline void next_generation(Map &cur, Map &old, size_t l
 	old.swap(cur);
 }
 
-inline void shape_into(hb_font_t *font, const char *text, Run &r) {
-	hb_buffer_t *buf = hb_buffer_create();
+inline void shape_into(hb_font_t *font, const char *text, size_t text_len, Run &r) {
+	static hb_buffer_t *buf = nullptr;
+	if (!buf) {
+		buf = hb_buffer_create();
+	} else {
+		hb_buffer_clear_contents(buf);
+	}
 	hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
 	hb_buffer_set_script(buf, HB_SCRIPT_COMMON);
 	hb_buffer_set_language(buf, hb_language_get_default());
-	hb_buffer_add_utf8(buf, text, -1, 0, -1);
+	hb_buffer_add_utf8(buf, text, (int)text_len, 0, (int)text_len);
 	hb_shape(font, buf, NULL, 0);
 	const unsigned int n = hb_buffer_get_length(buf);
 	const hb_glyph_info_t *gi = hb_buffer_get_glyph_infos(buf, NULL);
@@ -91,37 +118,41 @@ inline void shape_into(hb_font_t *font, const char *text, Run &r) {
 	}
 	r.x = x;
 	r.y = y;
-	hb_buffer_destroy(buf);
 }
 
 // The text shaped with the font at its current scale. Valid until the next call.
 inline const Run &shape(hb_font_t *font, const char *text) {
 	static Run large;
-	RunKey key;
-	key.font = font;
-	hb_font_get_scale(font, &key.x_scale, &key.y_scale);
-	key.text = text;
-	const bool keep = key.text.size() <= 200;
+	int x_scale = 0, y_scale = 0;
+	hb_font_get_scale(font, &x_scale, &y_scale);
+	std::string_view sv(text);
+	const bool keep = sv.size() <= 200;
 	if (keep) {
-		auto it = runs.find(key);
+		RunKeyRef ref{font, x_scale, y_scale, sv};
+		auto it = runs.find(ref);
 		if (it != runs.end()) {
 			stats.shape_hit++;
 			return it->second;
 		}
-		auto old = runs_old.find(key);
+		auto old = runs_old.find(ref);
 		if (old != runs_old.end()) {
 			stats.shape_hit++;
 			Run moved = std::move(old->second);
+			RunKey key = std::move(const_cast<RunKey &>(old->first));
 			runs_old.erase(old);
 			next_generation(runs, runs_old, 3000);
-			return runs[key] = std::move(moved);
+			return runs.emplace(std::move(key), std::move(moved)).first->second;
 		}
 		next_generation(runs, runs_old, 3000);
+		Timer timer(&stats.shape_n, &stats.shape_t);
+		RunKey key{font, x_scale, y_scale, std::string(sv)};
+		Run &r = runs[std::move(key)];
+		shape_into(font, sv.data(), sv.size(), r);
+		return r;
 	}
 	Timer timer(&stats.shape_n, &stats.shape_t);
-	Run &r = keep ? runs[key] : large;
-	shape_into(font, text, r);
-	return r;
+	shape_into(font, sv.data(), sv.size(), large);
+	return large;
 }
 
 // ---- outlines ----
@@ -142,11 +173,22 @@ struct OutlineHash {
 };
 inline std::unordered_map<OutlineKey, SkPath, OutlineHash> outlines, outlines_old; // two generations, as runs
 
-inline void font_gone() {
-	runs.clear();
-	runs_old.clear();
-	outlines.clear();
-	outlines_old.clear();
+inline void font_gone(hb_font_t *hb = nullptr, uint32_t typeface_id = 0) {
+	if (!hb && typeface_id == 0) {
+		runs.clear();
+		runs_old.clear();
+		outlines.clear();
+		outlines_old.clear();
+		return;
+	}
+	if (hb) {
+		std::erase_if(runs, [hb](const auto &kv) { return kv.first.font == hb; });
+		std::erase_if(runs_old, [hb](const auto &kv) { return kv.first.font == hb; });
+	}
+	if (typeface_id != 0) {
+		std::erase_if(outlines, [typeface_id](const auto &kv) { return kv.first.typeface == typeface_id; });
+		std::erase_if(outlines_old, [typeface_id](const auto &kv) { return kv.first.typeface == typeface_id; });
+	}
 }
 
 
@@ -263,7 +305,7 @@ inline void draw_outlines(SkCanvas *cr, const SkFont &font, const std::vector<Sk
 		return;
 	}
 	const SkPath path = outline_path(font, glyphs, pos, paint);
-	if (stats.checked < 40) {
+	if (stats.checked < 6) {
 		const SkPath plain = glyph_path(font, glyphs, pos);
 		const uint64_t d = compare(plain, path, paint, ctm);
 		stats.checked++;

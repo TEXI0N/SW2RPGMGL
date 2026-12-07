@@ -3,12 +3,15 @@
  * mouse modes. The pointer reaches RPG Maker through TouchInput, like the touch screen (input.ts).
  *   Right stick: R left click, ZL right click, ZR fast / precise, R3 shows / hides the pointer
  *   Left stick:  L left click, ZR right click, ZL fast / precise, L3 shows / hides the pointer
+ *   Joy-Con:     the Joy-Con 2 mouse sensor (either Joy-Con, sensor side down on a surface, or a USB mouse)
+ *                moves the pointer; L / R left click, ZL / ZR right click, L3 / R3 shows / hides the pointer
  * The game does not see the buttons the pointer uses, nor the left stick in the left stick mode.
- * Settings: "input": "mouse" | "mouse-left" (default: the gamepad), "pointer": "hidden" in sw2rpgmgl.json.
+ * Settings: "input": "mouse" | "mouse-left" | "mouse-joycon" (default: the gamepad), "pointer": "hidden" in
+ * sw2rpgmgl.json.
  */
-import { getSwitch } from './log';
+import { getSwitch, log } from './log';
 
-export type StickMouseMode = 'off' | 'right' | 'left';
+export type StickMouseMode = 'off' | 'right' | 'left' | 'joycon';
 
 export interface StickMouse {
   mode: StickMouseMode;
@@ -26,13 +29,19 @@ export interface StickMouse {
 const BTN = { L: 4, R: 5, ZL: 6, ZR: 7, L3: 10, R3: 11 };
 
 export function parseStickMouseMode(v: unknown): StickMouseMode {
-  return v === 'mouse' ? 'right' : v === 'mouse-left' ? 'left' : 'off';
+  return v === 'mouse' ? 'right' : v === 'mouse-left' ? 'left' : v === 'mouse-joycon' ? 'joycon' : 'off';
+}
+
+/** The "input" value of a mode in sw2rpgmgl.json (undefined: the gamepad, not written). */
+export function stickMouseSetting(m: StickMouseMode): string | undefined {
+  return m === 'right' ? 'mouse' : m === 'left' ? 'mouse-left' : m === 'joycon' ? 'mouse-joycon' : undefined;
 }
 
 export const STICK_MOUSE_LABELS: Record<StickMouseMode, string> = {
   off: 'Gamepad',
   right: 'Mouse (Right Stick)',
   left: 'Mouse (Left Stick)',
+  joycon: 'Mouse (Joy-Con)',
 };
 
 /** Set by the engine: saves the pointer settings (when R3 / L3 shows or hides it). */
@@ -49,16 +58,20 @@ export function configureStickMouse(input: unknown, pointer: unknown): void {
 }
 
 export function nextStickMouseMode(m: StickMouseMode): StickMouseMode {
-  return m === 'off' ? 'right' : m === 'right' ? 'left' : 'off';
+  return m === 'off' ? 'right' : m === 'right' ? 'left' : m === 'left' ? 'joycon' : 'off';
 }
 
+/** Buttons of a mode (lists: any of them); ax / ay -1 when no stick moves the pointer. */
 function buttonsFor(mode: StickMouseMode) {
+  if (mode === 'joycon') {
+    return { click: [BTN.L, BTN.R], right: [BTN.ZL, BTN.ZR], speed: [] as number[], hide: [BTN.L3, BTN.R3], ax: -1, ay: -1 };
+  }
   const left = mode === 'left';
   return {
-    click: left ? BTN.L : BTN.R,
-    right: left ? BTN.ZR : BTN.ZL,
-    speed: left ? BTN.ZL : BTN.ZR,
-    hide: left ? BTN.L3 : BTN.R3,
+    click: [left ? BTN.L : BTN.R],
+    right: [left ? BTN.ZR : BTN.ZL],
+    speed: [left ? BTN.ZL : BTN.ZR],
+    hide: [left ? BTN.L3 : BTN.R3],
     ax: left ? 0 : 2,
     ay: left ? 1 : 3,
   };
@@ -68,7 +81,7 @@ function buttonsFor(mode: StickMouseMode) {
 export function maskGamepadForMouse(sm: StickMouse, pad: any): any {
   if (sm.mode === 'off' || !pad) return pad;
   const b = buttonsFor(sm.mode);
-  const used = new Set([b.click, b.right, b.speed, b.hide]);
+  const used = new Set([...b.click, ...b.right, ...b.speed, ...b.hide]);
   const buttons = Array.from(pad.buttons ?? [], (btn: any, i: number) =>
     used.has(i) ? { pressed: false, touched: false, value: 0 } : btn);
   const axes = Array.from(pad.axes ?? [], (v: any, i: number) => (i === b.ax || i === b.ay ? 0 : v));
@@ -138,6 +151,90 @@ export function releaseStickMouse(sm: StickMouse, TouchInput: any): void {
   sm.right = false;
 }
 
+const joycon = { opened: false, ready: false };
+
+/**
+ * Pointer position from the Joy-Con 2 mouse sensor (game coordinates) and how many new samples came since the
+ * last call, or null (no sensor / no sample yet).
+ */
+function readJoyConMouse(gw: number, gh: number): { x: number; y: number; fresh: number } | null {
+  const n = (globalThis as any).__drNative;
+  if (typeof n?.nmouseOpen !== 'function' || typeof n?.nmouseRead !== 'function') {
+    if (!joycon.opened) {
+      joycon.opened = true;
+      log('[input] Joy-Con mouse: not supported by this runtime');
+    }
+    return null;
+  }
+  if (!joycon.opened) {
+    joycon.opened = true;
+    const rc = Number(n.nmouseOpen(Math.round(gw), Math.round(gh))) >>> 0;
+    joycon.ready = rc === 0;
+    log(`[input] Joy-Con mouse: ${joycon.ready ? 'ready' : `could not start (0x${rc.toString(16)})`}`);
+  }
+  if (!joycon.ready) return null;
+  let s: Int32Array | null = null;
+  try { s = n.nmouseRead(Math.round(gw), Math.round(gh)); } catch { s = null; }
+  if (!s) return null;
+  if (s[0] < 0) return null;
+  return { x: Math.max(0, Math.min(gw - 1, s[0])), y: Math.max(0, Math.min(gh - 1, s[1])), fresh: s[5] };
+}
+
+/**
+ * The sensor pointer trails the hand by the Joy-Con's report interval plus the frames the picture takes to reach
+ * the screen. Like PC cursors, it is drawn a little ahead along its current motion (PREDICT_MS); when the hand
+ * stops, the speed falls to 0 and the pointer settles on the real position. The first seconds of movement are
+ * measured once (sensor samples / s against game frames / s) for the log.
+ */
+// The Joy-Con sends ~200 samples / s, so the lag left is the picture's way to the screen; more lead than this
+// overshot when the hand stopped (33 and 20 ms did, tested on the Switch).
+const PREDICT_MS = 12;
+const PREDICT_MAX = 0.025; // the lead is at most this part of the game's width / height
+const PREDICT_MIN_SPEED = 0.15; // game pixels / ms: slower (aiming at a button) gets no lead
+const jcMotion = { px: -1, py: -1, t: 0, vx: 0, vy: 0 };
+
+export function resetJoyConMotion(): void {
+  jcMotion.px = -1;
+  jcMotion.vx = 0;
+  jcMotion.vy = 0;
+}
+
+function predictJoyCon(p: { x: number; y: number; fresh: number }, gw: number, gh: number,
+  now: number): { x: number; y: number } {
+  const m = jcMotion;
+  if (m.px < 0 || now - m.t > 250) {
+    m.vx = 0;
+    m.vy = 0;
+  } else if (p.fresh > 0) {
+    const dt = Math.max(1, now - m.t);
+    const vx = (p.x - m.px) / dt;
+    const vy = (p.y - m.py) / dt;
+    // slowing down (or turning) takes effect at once, speeding up is smoothed: no overshoot when the hand stops
+    if (Math.hypot(vx, vy) < Math.hypot(m.vx, m.vy) || vx * m.vx + vy * m.vy < 0) {
+      m.vx = vx;
+      m.vy = vy;
+    } else {
+      m.vx = 0.5 * m.vx + 0.5 * vx;
+      m.vy = 0.5 * m.vy + 0.5 * vy;
+    }
+  } else {
+    m.vx = 0; // no new sample at ~200 / s: the hand is not moving
+    m.vy = 0;
+  }
+  if (m.px < 0 || p.fresh > 0) {
+    m.px = p.x;
+    m.py = p.y;
+    m.t = now;
+  }
+  const slow = Math.hypot(m.vx, m.vy) < PREDICT_MIN_SPEED;
+  const lead = (v: number, size: number) =>
+    slow ? 0 : Math.max(-size * PREDICT_MAX, Math.min(size * PREDICT_MAX, v * PREDICT_MS));
+  return {
+    x: Math.max(0, Math.min(gw - 1, p.x + lead(m.vx, gw))),
+    y: Math.max(0, Math.min(gh - 1, p.y + lead(m.vy, gh))),
+  };
+}
+
 /**
  * One frame: moves the pointer and presses / releases its buttons through TouchInput. Returns what changed
  * ('hidden' when the pointer was shown or hidden: the setting is saved by the caller).
@@ -148,20 +245,29 @@ export function updateStickMouse(
   const out = { moved: false, toggledHidden: false };
   if (sm.mode === 'off' || !pad || gw <= 0 || gh <= 0) return out;
   const b = buttonsFor(sm.mode);
-  const down = (i: number) => pressed(pad, i) && !sm.prevPressed[i];
+  const any = (list: number[]) => list.some((i) => pressed(pad, i));
+  const down = (list: number[]) => list.some((i) => pressed(pad, i) && !sm.prevPressed[i]);
   if (down(b.speed)) sm.precise = !sm.precise;
   if (down(b.hide)) {
     sm.hidden = !sm.hidden;
     out.toggledHidden = true;
   }
-  for (const i of [b.click, b.right, b.speed, b.hide]) sm.prevPressed[i] = pressed(pad, i);
+  for (const i of [...b.click, ...b.right, ...b.speed, ...b.hide]) sm.prevPressed[i] = pressed(pad, i);
 
   if (sm.x < 0) { sm.x = gw / 2; sm.y = gh / 2; }
-  const fx = Number(pad.axes?.[b.ax] ?? 0);
-  const fy = Number(pad.axes?.[b.ay] ?? 0);
+  const fx = b.ax >= 0 ? Number(pad.axes?.[b.ax] ?? 0) : 0;
+  const fy = b.ay >= 0 ? Number(pad.axes?.[b.ay] ?? 0) : 0;
   const mag = Math.hypot(fx, fy);
   const dz = 0.15;
-  if (mag > dz) {
+  if (sm.mode === 'joycon') {
+    const raw = readJoyConMouse(gw, gh);
+    if (raw) {
+      const p = predictJoyCon(raw, gw, gh, performance.now());
+      out.moved = Math.round(p.x) !== Math.round(sm.x) || Math.round(p.y) !== Math.round(sm.y);
+      sm.x = p.x;
+      sm.y = p.y;
+    }
+  } else if (mag > dz) {
     // slow near the centre for aiming, fast at full tilt (about 0.7 s across the screen)
     const t = Math.min(1, (mag - dz) / (1 - dz));
     const speed = (0.12 + 0.88 * t * t) * Math.max(gw, gh) / 42 * (sm.precise ? 0.3 : 1);
@@ -184,7 +290,7 @@ export function updateStickMouse(
       else if (typeof TouchInput._onHover === 'function') TouchInput._onHover(x, y); // MZ: hover
       else { TouchInput._x = x; TouchInput._y = y; }
     }
-    const left = pressed(pad, b.click);
+    const left = any(b.click);
     if (left !== sm.left) {
       sm.left = left;
       notifyMousePosition(TouchInput, x, y, left);
@@ -193,7 +299,7 @@ export function updateStickMouse(
       else TouchInput._onRelease?.(x, y);
       notifyDrillButton(TouchInput, 'Left', left);
     }
-    const right = pressed(pad, b.right);
+    const right = any(b.right);
     if (right && !sm.right) TouchInput._onCancel?.(x, y);
     if (right !== sm.right) notifyDrillButton(TouchInput, 'Right', right);
     sm.right = right;
@@ -222,8 +328,9 @@ export function saveStickMouseSettings(gameDir: string, sm: StickMouse, log?: (m
       return false;
     }
   }
-  if (sm.mode === 'off') delete obj.input;
-  else obj.input = sm.mode === 'left' ? 'mouse-left' : 'mouse';
+  const input = stickMouseSetting(sm.mode);
+  if (input) obj.input = input;
+  else delete obj.input;
   if (sm.hidden) obj.pointer = 'hidden';
   else delete obj.pointer;
   try {

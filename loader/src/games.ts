@@ -25,6 +25,8 @@ export type GameEngine = 'mv' | 'mz' | 'vxace' | 'vx' | 'xp' | 'wolf';
 export interface GameConfig {
   title?: string;
   skipPlugins?: string[];
+  /** false: run game scripts through eval with the old rewrites instead of natively (browser-host runGameScript). */
+  nativeScripts?: boolean;
   audioFormat?: 'auto' | 'ogg' | 'm4a';
   displayMode?: DisplayMode;
   filterMode?: FilterMode;
@@ -42,8 +44,9 @@ export interface GameConfig {
   log?: 'basic' | 'advanced';
   /** Window text drawn at 2x so it stays sharp when the game is scaled up (default true; see hires-text.ts). */
   sharpText?: boolean;
-  /** 'mouse' / 'mouse-left': a stick moves a mouse pointer (stick-mouse.ts); the default is the gamepad. */
-  input?: 'gamepad' | 'mouse' | 'mouse-left';
+  /** 'mouse' / 'mouse-left': a stick moves a mouse pointer; 'mouse-joycon': the Joy-Con mouse sensor does
+   * (stick-mouse.ts); the default is the gamepad. */
+  input?: 'gamepad' | 'mouse' | 'mouse-left' | 'mouse-joycon';
   /** 'hidden': the stick mouse draws no pointer (games with their own). */
   pointer?: 'shown' | 'hidden';
 }
@@ -240,6 +243,7 @@ function parseGameConfig(
     if (typeof parsed.title === 'string' && parsed.title.trim()) {
       cfg.title = parsed.title.trim();
     }
+    if (typeof parsed.nativeScripts === 'boolean') cfg.nativeScripts = parsed.nativeScripts;
     if (Array.isArray(parsed.skipPlugins)) {
       cfg.skipPlugins = parsed.skipPlugins.filter((s: unknown): s is string => typeof s === 'string' && s.length > 0);
     }
@@ -273,7 +277,8 @@ function parseGameConfig(
     if (keys) cfg.keys = keys;
     if (parsed.log === 'advanced' || parsed.log === 'basic') cfg.log = parsed.log;
     if (typeof parsed.sharpText === 'boolean') cfg.sharpText = parsed.sharpText;
-    if (parsed.input === 'gamepad' || parsed.input === 'mouse' || parsed.input === 'mouse-left') cfg.input = parsed.input;
+    if (parsed.input === 'gamepad' || parsed.input === 'mouse' || parsed.input === 'mouse-left' ||
+      parsed.input === 'mouse-joycon') cfg.input = parsed.input;
     if (parsed.pointer === 'shown' || parsed.pointer === 'hidden') cfg.pointer = parsed.pointer;
     return cfg;
   } catch (err) {

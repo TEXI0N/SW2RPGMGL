@@ -27,6 +27,8 @@
 #include <cstring>
 #include <ctime>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -41,7 +43,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.8"
+#define SW2RPGMGL_VERSION "0.3.9"
 #endif
 
 namespace {
@@ -184,7 +186,21 @@ bool isValidUtf8(const std::string& s) {
 constexpr const char* kGameCfgName = "sw2rpgmgl.json";
 constexpr const char* kOldGameCfgName = "mv-loader.json";
 
+// Settings files are written as "<file>.tmp", then the old file is removed and the new one renamed. Power loss
+// between those two steps left only the .tmp (complete): it is put in place. Both there: the write was cut off,
+// the .tmp is dropped.
+void recoverTmpFile(const std::string& path) {
+    const std::string tmp = path + ".tmp";
+    if (!isRegularFile(tmp)) return;
+    if (isRegularFile(path)) {
+        remove(tmp.c_str());
+    } else if (rename(tmp.c_str(), path.c_str()) == 0) {
+        logMsg("[state] %s restored from its .tmp (power loss while saving)", path.c_str());
+    }
+}
+
 std::string readGameConfigText(const std::string& gameDir) {
+    recoverTmpFile(gameDir + "/" + kGameCfgName);
     std::string t = readTextFile(gameDir + "/" + kGameCfgName, 256 * 1024);
     if (!t.empty() || isRegularFile(gameDir + "/" + kGameCfgName)) return t;
     return readTextFile(gameDir + "/" + kOldGameCfgName, 256 * 1024);
@@ -419,6 +435,7 @@ GameCfgFile loadGameCfg(const std::string& gameDir) {
     GameCfgFile c;
     c.root.type = JVal::Obj;
     std::string path = gameDir + "/" + kGameCfgName;
+    recoverTmpFile(path);
     if (!isRegularFile(path)) {
         path = gameDir + "/" + kOldGameCfgName;
         if (!isRegularFile(path)) return c;
@@ -972,14 +989,32 @@ ImageRGBA decodePngFile(const std::string& path) {
     return decodePngMemory(bytes.data(), bytes.size());
 }
 
+// libjpeg's default error_exit calls exit(): a broken JPEG icon closed the launcher. It jumps back instead.
+struct JpegErrorJump {
+    struct jpeg_error_mgr mgr;
+    jmp_buf jump;
+};
+
+void jpegErrorExit(j_common_ptr cinfo) {
+    longjmp(reinterpret_cast<JpegErrorJump*>(cinfo->err)->jump, 1);
+}
+
 ImageRGBA decodeJpegFile(const std::string& path) {
     ImageRGBA img;
+    std::vector<uint8_t> rowBuf;  // declared before setjmp: nothing is skipped when an error jumps back
     FILE* fp = fopen(path.c_str(), "rb");
     if (!fp) return img;
 
     struct jpeg_decompress_struct cinfo {};
-    struct jpeg_error_mgr jerr {};
-    cinfo.err = jpeg_std_error(&jerr);
+    JpegErrorJump jerr {};
+    cinfo.err = jpeg_std_error(&jerr.mgr);
+    jerr.mgr.error_exit = jpegErrorExit;
+    if (setjmp(jerr.jump)) {
+        logMsg("[icon] broken JPEG, no icon: %s", path.c_str());
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return ImageRGBA{};
+    }
     jpeg_create_decompress(&cinfo);
     jpeg_stdio_src(&cinfo, fp);
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
@@ -1000,7 +1035,7 @@ ImageRGBA decodeJpegFile(const std::string& path) {
     img.w = static_cast<int>(cinfo.output_width);
     img.h = static_cast<int>(cinfo.output_height);
     img.pixels.resize(static_cast<size_t>(img.w * img.h * 4));
-    std::vector<uint8_t> rowBuf(static_cast<size_t>(img.w * 3));
+    rowBuf.resize(static_cast<size_t>(img.w * 3));
     while (cinfo.output_scanline < cinfo.output_height) {
         int y = static_cast<int>(cinfo.output_scanline);
         JSAMPROW rowPtr = rowBuf.data();
@@ -1241,15 +1276,16 @@ std::string findMvIconPath(const std::string& wwwRoot) {
     std::string direct = wwwRoot + "/icon/icon.png";
     if (isRegularFile(direct)) return direct;
     std::string iconDir = wwwRoot + "/icon";
-    for (const auto& name : listDirNames(iconDir)) {
+    std::vector<std::string> names = listDirNames(iconDir);
+    std::string fallback;
+    for (const auto& name : names) {
         if (toLower(name) == "icon.png") return iconDir + "/" + name;
-    }
-    for (const auto& name : listDirNames(iconDir)) {
-        if (endsWithIgnoreCase(name, ".png") || endsWithIgnoreCase(name, ".jpg") || endsWithIgnoreCase(name, ".jpeg")) {
-            return iconDir + "/" + name;
+        if (fallback.empty() &&
+            (endsWithIgnoreCase(name, ".png") || endsWithIgnoreCase(name, ".jpg") || endsWithIgnoreCase(name, ".jpeg"))) {
+            fallback = iconDir + "/" + name;
         }
     }
-    return {};
+    return fallback;
 }
 
 std::string findRgssIconPath(const std::string& gameDir) {
@@ -1542,9 +1578,14 @@ bool tryInspectFolder(const std::string& id, const std::string& folderName,
     return false;
 }
 
+// Set when a game starts or the launcher closes: a background scan stops at the next folder instead of making
+// the launch wait for the rest of the SD card.
+std::atomic<bool> g_cancelScan{false};
+
 void scanGamesRoot(const std::string& rootDir, const std::string& idPrefix, std::vector<GameEntry>& games) {
     if (!isDir(rootDir)) return;
     for (const auto& name : listDirNames(rootDir)) {
+        if (g_cancelScan) return;
         if (name.empty() || name[0] == '.') continue;
         std::string lower = toLower(name);
         if (IGNORED_DIRS.count(lower)) continue;
@@ -1565,6 +1606,7 @@ void scanGamesRoot(const std::string& rootDir, const std::string& idPrefix, std:
         }
         // Check 1 level deeper for nested unzip folders
         for (const auto& sub : listDirNames(dir)) {
+            if (g_cancelScan) return;
             if (sub.empty() || sub[0] == '.' || IGNORED_DIRS.count(toLower(sub))) continue;
             std::string subDir = dir + "/" + sub;
             if (!isDir(subDir)) continue;
@@ -1865,7 +1907,9 @@ void writeLauncherStore(const std::string& launcherDir) {
     const bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
     if (fclose(f) != 0 || !ok) { remove(tmp.c_str()); return; }
     remove(path.c_str());
-    rename(tmp.c_str(), path.c_str());
+    if (rename(tmp.c_str(), path.c_str()) != 0) {
+        logMsg("[state] ERROR: rename(%s -> %s) failed (errno %d)", tmp.c_str(), path.c_str(), errno);
+    }
 }
 
 // The files launcher.json replaced: removed once it is there (also when an earlier start could not).
@@ -1885,6 +1929,7 @@ void loadLauncherStore(const std::string& launcherDir) {
     if (g_store.loaded) return;
     g_store.loaded = true;
     JVal root;
+    recoverTmpFile(launcherDir + "/launcher.json");
     if (parseJson(readTextFile(launcherDir + "/launcher.json", 8 * 1024 * 1024), root) && root.type == JVal::Obj) {
         g_store.st.lastGameId = jGetStr(root, "lastGameId");
         const std::string sm = jGetStr(root, "sortMode");
@@ -2166,7 +2211,8 @@ std::vector<SettingDef> settingDefsFor(GameEngine e) {
         // A stick as a mouse pointer (loader/src/stick-mouse.ts; also in the Quick Menu)
         d.push_back({SettingDef::Choice, "Input", "input",
                      {{nullptr, "Default (Gamepad)", false}, {"gamepad", "Gamepad", false},
-                      {"mouse", "Mouse (Right Stick)", false}, {"mouse-left", "Mouse (Left Stick)", false}}});
+                      {"mouse", "Mouse (Right Stick)", false}, {"mouse-left", "Mouse (Left Stick)", false},
+                      {"mouse-joycon", "Mouse (Joy-Con)", false}}});
         d.push_back({SettingDef::Choice, "Mouse Pointer", "pointer",
                      {{nullptr, "Default (Shown)", false}, {"shown", "Shown", false}, {"hidden", "Hidden", false}}});
     }
@@ -2182,7 +2228,7 @@ std::vector<SettingDef> settingDefsFor(GameEngine e) {
         d.push_back({SettingDef::Choice, "Input", "input",
                      {{nullptr, "Default (Keyboard)", false}, {"keyboard", "Keyboard", false},
                       {"gamepad", "Gamepad", false}, {"mouse", "Mouse (Right Stick)", false},
-                      {"mouse-left", "Mouse (Left Stick)", false}}});
+                      {"mouse-left", "Mouse (Left Stick)", false}, {"mouse-joycon", "Mouse (Joy-Con)", false}}});
         // Mouse modes: draw the pointer, or not for games with their own (R3 / L3 toggles it in the game)
         d.push_back({SettingDef::Choice, "Mouse Pointer", "pointer",
                      {{nullptr, "Default (Shown)", false}, {"shown", "Shown", false}, {"hidden", "Hidden", false}}});
@@ -2246,8 +2292,90 @@ std::string makeInitials(const std::string& title, GameEngine engine) {
         }
     }
     if (!out.empty()) return out;
-    return engine == GameEngine::MV ? "MV" : "VX";
+    switch (engine) {  // a title without Latin letters or digits: the engine's short name
+        case GameEngine::MV: return "MV";
+        case GameEngine::MZ: return "MZ";
+        case GameEngine::VXAce: return "VA";
+        case GameEngine::VX: return "VX";
+        case GameEngine::XP: return "XP";
+        case GameEngine::Wolf: return "WF";
+    }
+    return "RM";
 }
+
+// Decodes game icons on its own thread: reading an .exe's resources or a big PNG / JPEG on the drawing thread
+// stopped the list while scrolling. The draw loop asks for the visible icons and takes the finished ones.
+class IconLoader {
+public:
+    struct Icon {
+        ImageRGBA small, large;  // 56x56 and 112x112; not valid when the file had no usable icon
+    };
+
+    IconLoader() : worker_([this]() { run(); }) {}
+    ~IconLoader() { stop(); }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    // Queues an icon once (LIFO so newly scrolled-to visible rows decode first).
+    void request(const std::string& path) {
+        std::lock_guard<std::mutex> lock(m_);
+        if (!requested_.insert(path).second) return;
+        jobs_.push_front(path);
+        cv_.notify_one();
+    }
+
+    // Moves the finished icons into `cache` (by path).
+    void collect(std::unordered_map<std::string, Icon>& cache) {
+        std::lock_guard<std::mutex> lock(m_);
+        for (auto& d : done_) cache[d.first] = std::move(d.second);
+        done_.clear();
+    }
+
+    // Forgets queued and requested icons (a rescan: an icon file may have been replaced).
+    void clear() {
+        std::lock_guard<std::mutex> lock(m_);
+        jobs_.clear();
+        requested_.clear();
+        done_.clear();
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::string path;
+            {
+                std::unique_lock<std::mutex> lock(m_);
+                cv_.wait(lock, [this]() { return stop_ || !jobs_.empty(); });
+                if (stop_) return;
+                path = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            Icon icon;
+            ImageRGBA raw = loadGameIconRaw(path);
+            if (raw.valid()) {
+                icon.large = resizeImageSquareFit(raw, 112);
+                icon.small = resizeImageSquareFit(icon.large, 56);
+            }
+            std::lock_guard<std::mutex> lock(m_);
+            if (requested_.count(path)) done_.emplace_back(path, std::move(icon));
+        }
+    }
+
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<std::string> jobs_;
+    std::set<std::string> requested_;
+    std::vector<std::pair<std::string, Icon>> done_;
+    bool stop_ = false;
+    std::thread worker_;  // last: started after the members it uses
+};
 
 } // namespace
 
@@ -2312,6 +2440,8 @@ int main(int argc, char* argv[]) {
         saveGameCache(launcherDir, allGames);
     }
     std::vector<GameEntry> scannedGames;
+    IconLoader iconLoader;                                        // decodes game icons off the drawing thread
+    std::unordered_map<std::string, IconLoader::Icon> iconCache;  // finished icons, by icon file path
     std::atomic<bool> scanDone{false};
     std::thread scanThread;
     if (fromCache) {
@@ -2398,7 +2528,7 @@ int main(int argc, char* argv[]) {
         if (games.empty() || selected < 0 || selected >= static_cast<int>(games.size())) return;
         GameEntry& g = games[selected];
         state.lastGameId = g.id;
-        saveLauncherState(launcherDir, state);
+        g_store.st = state;
         g.lastPlayed = static_cast<long long>(time(nullptr));
         history[g.id].lastPlayed = g.lastPlayed;
         if (history[g.id].firstSeen == 0) history[g.id].firstSeen = g.firstSeen;
@@ -2456,8 +2586,14 @@ int main(int argc, char* argv[]) {
     };
 
     auto rescan = [&]() {
-        if (scanThread.joinable()) scanThread.join();  // a background scan still running: it is redone here
+        if (scanThread.joinable()) {  // a background scan still running: stop it, it is redone here
+            g_cancelScan = true;
+            scanThread.join();
+            g_cancelScan = false;
+        }
         scanDone = false;
+        iconLoader.clear();  // an icon file may have been replaced
+        iconCache.clear();
         std::string prevId = selectedId();
         games.clear();
         allGames = discoverGames(launcherDir);
@@ -2769,10 +2905,14 @@ int main(int argc, char* argv[]) {
     constexpr int detailX = padX + listW + gap;
     constexpr int trackX = padX + listW + 6;
     constexpr int trackW = 6;
+    int dirtyFrames = 3;
+    bool prevToastActive = false;
 
     while (appletMainLoop()) {
+        bool frameChanged = false;
         // the background scan finished: take it when it found something different
         if (scanThread.joinable() && scanDone) {
+            frameChanged = true;
             scanThread.join();
             scanDone = false;
             if (!sameGames(allGames, scannedGames)) {
@@ -2782,8 +2922,8 @@ int main(int argc, char* argv[]) {
                 sortGames(allGames, state.sort);
                 rebuildView(prevId);
                 logMsg("[games] list updated from the SD card scan");
+                saveGameCache(launcherDir, allGames);  // only when it changed: launcher.json is not rewritten
             }
-            saveGameCache(launcherDir, allGames);
         }
         padUpdate(&pad);
         u64 kDown = padGetButtonsDown(&pad);
@@ -3001,20 +3141,38 @@ int main(int argc, char* argv[]) {
             if (selected >= scrollTop + visibleRows) scrollTop = std::max(0, selected - visibleRows + 1);
         }
 
-        // Lazily decode at most 1 visible game icon per frame so startup is instantaneous
+        // Visible game icons are decoded on the icon thread; finished ones are attached here
+        iconLoader.collect(iconCache);
         int endIdx = std::min(static_cast<int>(games.size()), scrollTop + visibleRows);
         for (int i = scrollTop; i < endIdx; i++) {
             GameEntry& g = games[i];
-            if (!g.iconAttempted && !g.iconPath.empty()) {
-                g.iconAttempted = true;
-                ImageRGBA raw = loadGameIconRaw(g.iconPath);
-                if (raw.valid()) {
-                    g.iconSmall = resizeImageSquareFit(raw, 56);
-                    g.iconLarge = resizeImageSquareFit(raw, 112);
-                }
-                break; // 1 icon per frame
+            if (g.iconAttempted || g.iconPath.empty()) continue;
+            auto it = iconCache.find(g.iconPath);
+            if (it == iconCache.end()) {
+                iconLoader.request(g.iconPath);
+                continue;
             }
+            g.iconAttempted = true;
+            g.iconSmall = it->second.small;
+            g.iconLarge = it->second.large;
+            frameChanged = true;
         }
+
+        const bool toastActive = !statusBanner.empty() && nowMs() < statusBannerUntil;
+        if (toastActive != prevToastActive) {
+            prevToastActive = toastActive;
+            frameChanged = true;
+        }
+        if (frameChanged || settingsOpen || settingsWasOpen || kDown != 0 || kHeld != 0 ||
+            std::abs(stickL.x) > 12000 || std::abs(stickL.y) > 12000 ||
+            touchDown || prevTouchDown || scanThread.joinable()) {
+            dirtyFrames = 3;
+        }
+        if (dirtyFrames <= 0) {
+            svcSleepThread(16000000ULL);
+            continue;
+        }
+        dirtyFrames--;
 
         // Render frame to 1280x720 linear framebuffer
         u32 stride = 0;
@@ -3407,7 +3565,12 @@ int main(int argc, char* argv[]) {
         framebufferEnd(&fb);
     }
 
-    if (scanThread.joinable()) scanThread.join();
+    if (scanThread.joinable()) {  // launching or closing: a running scan stops at the next folder
+        g_cancelScan = true;
+        scanThread.join();
+    }
+    // Stop icon worker BEFORE closing g_logFile (worker can log broken JPEGs via logMsg).
+    iconLoader.stop();
 
     // Clean Switch 2 teardown before exiting or chain-loading engine NRO
     framebufferClose(&fb);
@@ -3424,6 +3587,12 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (g_logFile) fclose(g_logFile);
+    {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        if (g_logFile) {
+            fclose(g_logFile);
+            g_logFile = nullptr;
+        }
+    }
     return 0;
 }
