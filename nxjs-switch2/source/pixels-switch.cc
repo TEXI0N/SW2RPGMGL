@@ -19,6 +19,8 @@ size_t nx_text_stats(double *out, size_t n); // canvas.cc
 void nx_canvas_use_gpu(const FunctionCallbackInfo<Value> &info);
 void nx_canvas_fill_rect_rgba(const FunctionCallbackInfo<Value> &info);
 void nx_canvas_rotate_hue(const FunctionCallbackInfo<Value> &info);
+void nx_canvas_tint_rect(const FunctionCallbackInfo<Value> &info);
+void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info);
 
 namespace {
 
@@ -331,6 +333,9 @@ void apng_decode(const FunctionCallbackInfo<Value> &info) {
 	const std::vector<uint8_t> empty(frame_bytes, 0);
 	for (size_t i = 0; i < frames.size(); i++) {
 		const Frame &f = frames[i];
+		if (f.w == 0 || f.h == 0 || f.w > W || f.h > H ||
+		    (uint64_t)f.x + f.w > W || (uint64_t)f.y + f.h > H)
+			return;
 		if (f.data.empty() || !decode_frame(ihdr, plte, trns, f, img)) return;
 		if (i == 0) {
 			if (f.w != W || f.h != H) { cur.assign(frame_bytes, 0); copy_tile(img.data(), f.w, f.h, cur.data(), W, H, f.x, f.y, 0); }
@@ -547,6 +552,15 @@ void nmouse_read(const FunctionCallbackInfo<Value> &info) {
 	}
 	out[6] = (int32_t)g_nmouse.rc_handle;
 	out[7] = (int32_t)g_nmouse.rc_states;
+	if (info.Length() >= 3 && info[2]->IsInt32Array()) {
+		size_t dst_len = 0;
+		uint8_t *dst = view_data(info[2], &dst_len);
+		if (dst && dst_len >= sizeof(out)) {
+			memcpy(dst, out, sizeof(out));
+			info.GetReturnValue().Set(info[2]);
+			return;
+		}
+	}
 	Local<ArrayBuffer> buf = ArrayBuffer::New(iso, sizeof(out));
 	memcpy(buf->GetBackingStore()->Data(), out, sizeof(out));
 	info.GetReturnValue().Set(Int32Array::New(buf, 0, 8));
@@ -745,6 +759,7 @@ void decode_base64(const FunctionCallbackInfo<Value> &info) {
 	uint32_t buf = 0;
 	int bits = 0;
 	for (size_t i = 0; i < slen; ++i) {
+		if (s[i] == '=') break;
 		const int8_t v = kLut[s[i]];
 		if (v < 0) continue;
 		buf = (buf << 6) | (uint32_t)v;
@@ -810,6 +825,8 @@ void nx_init_pixels(Isolate *iso, Local<Context> context, Local<Object> global) 
 	NX_SET_FUNC(helpers, "canvasUseGpu", nx_canvas_use_gpu);
 	NX_SET_FUNC(helpers, "fillRectRgba", nx_canvas_fill_rect_rgba);
 	NX_SET_FUNC(helpers, "canvasRotateHue", nx_canvas_rotate_hue);
+	NX_SET_FUNC(helpers, "canvasTintRect", nx_canvas_tint_rect);
+	NX_SET_FUNC(helpers, "canvasContext2dMeasureTextWidth", nx_canvas_measure_text_width);
 	NX_SET_FUNC(helpers, "bytesToBinaryString", bytes_to_binary_string);
 	NX_SET_FUNC(helpers, "binaryStringToBytes", binary_string_to_bytes);
 	NX_SET_FUNC(helpers, "swkbdPrompt", swkbd_prompt);

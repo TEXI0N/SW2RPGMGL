@@ -832,7 +832,17 @@ inline std::string rewritePass(const std::string &src, bool stripN, int &hfOut, 
                 Frame f = st.back();
                 st.pop_back();
                 if (!stripN && f.open == '(' && c == ')' && f.spaceCall && f.anyComma && f.openPos <= out.size()) {
-                    out.erase(f.wsStart, f.openPos - f.wsStart);
+                    size_t delta = f.openPos - f.wsStart;
+                    out.erase(f.wsStart, delta);
+                    if (delta > 0) {
+                        for (auto& ef : st) {
+                            if (ef.wsStart > f.wsStart) ef.wsStart -= delta;
+                            if (ef.openPos > f.wsStart) ef.openPos -= delta;
+                            for (size_t& cp : ef.commas) {
+                                if (cp > f.wsStart) cp -= delta;
+                            }
+                        }
+                    }
                     ++cf;
                 }
                 if (!stripN && f.open == '{' && c == '}' && !f.disq && !f.commas.empty()) {

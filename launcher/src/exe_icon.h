@@ -37,15 +37,15 @@ struct ResSection {
 };
 
 // Resource directory entry lookup: id < 0 means "first entry".
-inline bool findEntry(const ResSection& rs, uint32_t dirOff, int id, uint32_t& outOffsetToData) {
+inline bool findEntry(const ResSection& rs, uint64_t dirOff, int id, uint32_t& outOffsetToData) {
     const auto& d = rs.data;
-    if (dirOff + 16 > d.size()) return false;
+    if (dirOff > d.size() || d.size() - dirOff < 16) return false;
     uint16_t named = rd16(&d[dirOff + 12]);
     uint16_t ids = rd16(&d[dirOff + 14]);
     uint32_t total = static_cast<uint32_t>(named) + ids;
     for (uint32_t i = 0; i < total; i++) {
-        uint32_t e = dirOff + 16 + i * 8;
-        if (e + 8 > d.size()) return false;
+        uint64_t e = dirOff + 16ull + static_cast<uint64_t>(i) * 8ull;
+        if (e > d.size() || d.size() - e < 8) return false;
         uint32_t name = rd32(&d[e]);
         uint32_t off = rd32(&d[e + 4]);
         bool isId = (name & 0x80000000u) == 0;
@@ -61,17 +61,17 @@ inline bool findEntry(const ResSection& rs, uint32_t dirOff, int id, uint32_t& o
 inline bool getResource(const ResSection& rs, int type, int id, std::vector<uint8_t>& out) {
     uint32_t off = 0;
     if (!findEntry(rs, rs.dirOff, type, off) || !(off & 0x80000000u)) return false;
-    uint32_t nameDir = rs.dirOff + (off & 0x7FFFFFFFu);
+    uint64_t nameDir = static_cast<uint64_t>(rs.dirOff) + (off & 0x7FFFFFFFu);
     if (!findEntry(rs, nameDir, id, off) || !(off & 0x80000000u)) return false;
-    uint32_t langDir = rs.dirOff + (off & 0x7FFFFFFFu);
+    uint64_t langDir = static_cast<uint64_t>(rs.dirOff) + (off & 0x7FFFFFFFu);
     if (!findEntry(rs, langDir, -1, off) || (off & 0x80000000u)) return false;
-    uint32_t de = rs.dirOff + off;
-    if (de + 8 > rs.data.size()) return false;
+    uint64_t de = static_cast<uint64_t>(rs.dirOff) + off;
+    if (de > rs.data.size() || rs.data.size() - de < 8) return false;
     uint32_t rva = rd32(&rs.data[de]);
     uint32_t size = rd32(&rs.data[de + 4]);
     if (rva < rs.va) return false;
     uint64_t start = static_cast<uint64_t>(rva - rs.va);
-    if (size == 0 || size > 16u * 1024 * 1024 || start + size > rs.data.size()) return false;
+    if (size == 0 || size > 16u * 1024 * 1024 || start > rs.data.size() || rs.data.size() - start < size) return false;
     out.assign(rs.data.begin() + static_cast<long>(start), rs.data.begin() + static_cast<long>(start + size));
     return true;
 }
@@ -161,8 +161,11 @@ inline bool loadExeIcon(const std::string& path, ExeIcon& out) {
         std::vector<uint8_t> opt(optSize);
         if (!readAt(f, static_cast<long>(peOff + 24), opt.data(), optSize)) break;
         uint16_t magic = rd16(&opt[0]);
+        if (magic != 0x10b && magic != 0x20b) break;
         uint32_t ddBase = magic == 0x20b ? 112 : 96;  // PE32+ / PE32 data directories
-        if (ddBase + 3 * 8 > optSize) break;
+        if (ddBase < 4 || ddBase + 3 * 8 > optSize) break;
+        uint32_t numDd = rd32(&opt[ddBase - 4]);
+        if (numDd < 3) break;
         uint32_t resRva = rd32(&opt[ddBase + 2 * 8]);
         if (resRva == 0) break;
         std::vector<uint8_t> sects(static_cast<size_t>(nSections) * 40);
@@ -172,8 +175,8 @@ inline bool loadExeIcon(const std::string& path, ExeIcon& out) {
         for (uint16_t i = 0; i < nSections && !found; i++) {
             const uint8_t* s = &sects[static_cast<size_t>(i) * 40];
             uint32_t vsize = rd32(s + 8), va = rd32(s + 12), rawSize = rd32(s + 16), rawPtr = rd32(s + 20);
-            uint32_t span = vsize > rawSize ? vsize : rawSize;
-            if (resRva >= va && resRva < va + span) {
+            uint64_t span = vsize > rawSize ? vsize : rawSize;
+            if (resRva >= va && static_cast<uint64_t>(resRva) < static_cast<uint64_t>(va) + span) {
                 if (rawSize == 0 || rawSize > 64u * 1024 * 1024) break;
                 rs.data.resize(rawSize);
                 if (!readAt(f, static_cast<long>(rawPtr), rs.data.data(), rawSize)) break;

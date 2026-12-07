@@ -43,7 +43,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.9"
+#define SW2RPGMGL_VERSION "0.3.10"
 #endif
 
 namespace {
@@ -923,6 +923,7 @@ static void pngMemRead(png_structp png, png_bytep out, png_size_t len) {
 
 ImageRGBA decodePngMemory(const uint8_t* data, size_t size) {
     ImageRGBA img;
+    std::vector<png_bytep> rows;  // declared before setjmp so longjmp never skips its destructor
     if (!data || size < 8 || png_sig_cmp(data, 0, 8) != 0) return img;
 
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
@@ -932,7 +933,9 @@ ImageRGBA decodePngMemory(const uint8_t* data, size_t size) {
 
     if (setjmp(png_jmpbuf(png))) {
         png_destroy_read_struct(&png, &info, nullptr);
-        return ImageRGBA{};
+        img.pixels.clear();
+        img.w = img.h = 0;
+        return img;
     }
 
     PngMemReader reader{data, size, 8};
@@ -965,7 +968,7 @@ ImageRGBA decodePngMemory(const uint8_t* data, size_t size) {
     img.w = static_cast<int>(w);
     img.h = static_cast<int>(h);
     img.pixels.resize(static_cast<size_t>(w * h * 4));
-    std::vector<png_bytep> rows(h);
+    rows.resize(h);
     for (png_uint_32 y = 0; y < h; y++) {
         rows[y] = &img.pixels[y * w * 4];
     }
@@ -1335,32 +1338,37 @@ int countMvSaves(const std::string& saveDir) {
 }
 
 int countRgssSaves(const std::string& gameDir) {
-    int count = 0;
-    std::string dirs[3] = {gameDir, gameDir + "/Save", gameDir + "/save"};
-    for (const auto& d : dirs) {
+    // Deduplicate by lowercase relative key so case-insensitive FAT32/exFAT doesn't
+    // double-count Save/ and save/.
+    std::set<std::string> seen;
+    auto scan = [&](const std::string& d, const std::string& prefix) {
         for (const auto& name : listDirNames(d)) {
             std::string l = toLower(name);
             if (startsWithIgnoreCase(l, "save") &&
                 (endsWithIgnoreCase(l, ".rvdata2") || endsWithIgnoreCase(l, ".rvdata") || endsWithIgnoreCase(l, ".rxdata"))) {
-                count++;
+                seen.insert(prefix + l);
             }
         }
-    }
-    return count;
+    };
+    scan(gameDir, "root/");
+    scan(gameDir + "/Save", "save/");
+    scan(gameDir + "/save", "save/");
+    return static_cast<int>(seen.size());
 }
 
 int countWolfSaves(const std::string& gameDir) {
-    int count = 0;
-    std::string dirs[2] = {gameDir + "/Save", gameDir + "/save"};
-    for (const auto& d : dirs) {
+    std::set<std::string> seen;
+    auto scan = [&](const std::string& d) {
         for (const auto& name : listDirNames(d)) {
             std::string l = toLower(name);
             if (endsWithIgnoreCase(l, ".sav") && l != "syssavedata.sav") {
-                count++;
+                seen.insert(l);
             }
         }
-    }
-    return count;
+    };
+    scan(gameDir + "/Save");
+    scan(gameDir + "/save");
+    return static_cast<int>(seen.size());
 }
 
 GameEntry inspectMvGame(const std::string& id, const std::string& folderName,
@@ -1376,7 +1384,7 @@ GameEntry inspectMvGame(const std::string& id, const std::string& folderName,
     std::string cfgText = readGameConfigText(gameDir);
     std::string cfgTitle = cfgText.empty() ? "" : extractJsonStringField(cfgText, "title");
 
-    std::string sysText = readTextFile(wwwRoot + "/data/System.json", 128 * 1024);
+    std::string sysText = readTextFile(wwwRoot + "/data/System.json", 2 * 1024 * 1024);
     std::string sysTitle = sysText.empty() ? "" : extractJsonStringField(sysText, "gameTitle");
     g.encrypted = !sysText.empty() &&
                   (extractJsonBoolField(sysText, "hasEncryptedImages") ||
@@ -1929,8 +1937,9 @@ void loadLauncherStore(const std::string& launcherDir) {
     if (g_store.loaded) return;
     g_store.loaded = true;
     JVal root;
-    recoverTmpFile(launcherDir + "/launcher.json");
-    if (parseJson(readTextFile(launcherDir + "/launcher.json", 8 * 1024 * 1024), root) && root.type == JVal::Obj) {
+    const std::string storePath = launcherDir + "/launcher.json";
+    recoverTmpFile(storePath);
+    if (isRegularFile(storePath) && parseJson(readTextFile(storePath, 8 * 1024 * 1024), root) && root.type == JVal::Obj) {
         g_store.st.lastGameId = jGetStr(root, "lastGameId");
         const std::string sm = jGetStr(root, "sortMode");
         for (int i = 0; i < kSortModeCount; i++) {
@@ -1954,7 +1963,9 @@ void loadLauncherStore(const std::string& launcherDir) {
                     g.title = jGetStr(*d, "title");
                     g.baseTitle = jGetStr(*d, "baseTitle");
                     g.folderName = jGetStr(*d, "folder");
-                    g.engine = static_cast<GameEngine>(jGetNum(*d, "engine"));
+                    int engVal = static_cast<int>(jGetNum(*d, "engine"));
+                    if (engVal < 0 || engVal > static_cast<int>(GameEngine::Wolf)) continue;
+                    g.engine = static_cast<GameEngine>(engVal);
                     g.gameDir = jGetStr(*d, "dir");
                     g.wwwRoot = jGetStr(*d, "www");
                     g.saveDir = jGetStr(*d, "saveDir");
@@ -2970,6 +2981,10 @@ int main(int argc, char* argv[]) {
                     }
                 }
             }
+            if (kDown != 0 || kHeld != 0 || std::abs(stickL.x) > 12000 || std::abs(stickL.y) > 12000 ||
+                sTouch || settingsPrevTouch) {
+                frameChanged = true;
+            }
             settingsPrevTouch = sTouch;
         }
         if (settingsWasOpen) {  // the list below gets no input while the settings are open
@@ -3163,7 +3178,7 @@ int main(int argc, char* argv[]) {
             prevToastActive = toastActive;
             frameChanged = true;
         }
-        if (frameChanged || settingsOpen || settingsWasOpen || kDown != 0 || kHeld != 0 ||
+        if (frameChanged || (settingsOpen != settingsWasOpen) || kDown != 0 || kHeld != 0 ||
             std::abs(stickL.x) > 12000 || std::abs(stickL.y) > 12000 ||
             touchDown || prevTouchDown || scanThread.joinable()) {
             dirtyFrames = 3;

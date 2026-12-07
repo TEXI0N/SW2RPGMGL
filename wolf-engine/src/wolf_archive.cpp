@@ -227,6 +227,7 @@ bool writeHostFileSafe(const std::string& path, const uint8_t* data, size_t len)
   if (!fp) return false;
   bool ok = (len == 0) || (fwrite(data, 1, len, fp) == len);
   ok = (fflush(fp) == 0) && ok;
+  if (ok) fsync(fileno(fp));
   ok = (fclose(fp) == 0) && ok;
   if (!ok) { unlink(tmp.c_str()); return false; }
   if (rename(tmp.c_str(), path.c_str()) == 0) return true;
@@ -460,10 +461,19 @@ static const uint8_t kKeyWolf220[12] = {0x38,0x50,0x40,0x28,0x72,0x4f,0x21,0x70,
 static const uint8_t kKeyDxDefault12[12] = {'D','X','L','I','B','A','R','C',0,0,0,0};
 
 uint32_t crc32Dx8(const uint8_t* data, size_t len) {
+  static uint32_t table[256];
+  static bool init = false;
+  if (!init) {
+    for (uint32_t i = 0; i < 256; i++) {
+      uint32_t c = i;
+      for (int b = 0; b < 8; b++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+      table[i] = c;
+    }
+    init = true;
+  }
   uint32_t crc = 0xFFFFFFFFu;
   for (size_t i = 0; i < len; i++) {
-    crc ^= data[i];
-    for (int b = 0; b < 8; b++) crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+    crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
   }
   return ~crc;
 }
@@ -1185,15 +1195,16 @@ struct WolfVfs::Impl {
     size_t dirTableLen = static_cast<size_t>(headSize - dts);
     std::set<uint64_t> visited;
 
-    std::function<void(uint64_t, const std::string&)> walk = [&](uint64_t dirOff, const std::string& relDir) {
-      if (visited.count(dirOff) || dirOff + 32 > dirTableLen) return;
+    std::function<void(uint64_t, const std::string&, int)> walk = [&](uint64_t dirOff, const std::string& relDir, int depth) {
+      if (depth > 64 || visited.count(dirOff) || dirOff > dirTableLen || dirTableLen - dirOff < 32) return;
       visited.insert(dirOff);
       if (!relDir.empty()) addDirHierarchy(relDir, false);
       uint64_t cnt = readU64LE(dirTable + dirOff + 16);
       uint64_t fh = readU64LE(dirTable + dirOff + 24);
       for (uint64_t i = 0; i < cnt; i++) {
+        if (i > (fileTableLen / 64)) break;
         uint64_t fo = fh + i * 64;
-        if (fo + 64 > fileTableLen) break;
+        if (fo < fh || fo > fileTableLen || fileTableLen - fo < 64) break;
         uint64_t nameAddr = readU64LE(fileTable + fo + 0);
         uint64_t attr = readU64LE(fileTable + fo + 8);
         uint64_t dataAddr = readU64LE(fileTable + fo + 40);
@@ -1202,7 +1213,7 @@ struct WolfVfs::Impl {
         std::string name = sanitizeEntryName(decodeDxName(nameTable, nameAddr, codePage));
         if (name.empty()) continue;
         std::string rel = relDir.empty() ? name : (relDir + "/" + name);
-        if (attr & DIR_ATTR) walk(dataAddr, rel);
+        if (attr & DIR_ATTR) walk(dataAddr, rel, depth + 1);
         else {
           ArchiveEntryRef ref {};
           ref.archiveIdx = archIdx;
@@ -1216,7 +1227,7 @@ struct WolfVfs::Impl {
         }
       }
     };
-    walk(0, mountPrefix);
+    walk(0, mountPrefix, 0);
     return true;
   }
 
@@ -1332,15 +1343,16 @@ struct WolfVfs::Impl {
       return makeDx8Key(buf);
     };
 
-    std::function<void(uint64_t, const std::string&)> walk = [&](uint64_t dirOff, const std::string& relDir) {
-      if (visited.count(dirOff) || dirOff + 32 > dirTableLen) return;
+    std::function<void(uint64_t, const std::string&, int)> walk = [&](uint64_t dirOff, const std::string& relDir, int depth) {
+      if (depth > 64 || visited.count(dirOff) || dirOff > dirTableLen || dirTableLen - dirOff < 32) return;
       visited.insert(dirOff);
       if (!relDir.empty()) addDirHierarchy(relDir, false);
       uint64_t cnt = readU64LE(dirTable + dirOff + 16);
       uint64_t fh = readU64LE(dirTable + dirOff + 24);
       for (uint64_t i = 0; i < cnt; i++) {
+        if (i > (fileTableLen / 72)) break;
         uint64_t fo = fh + i * 72;
-        if (fo + 72 > fileTableLen) break;
+        if (fo < fh || fo > fileTableLen || fileTableLen - fo < 72) break;
         uint64_t nameAddr = readU64LE(fileTable + fo + 0);
         uint64_t attr = readU64LE(fileTable + fo + 8);
         uint64_t dataAddr = readU64LE(fileTable + fo + 40);
@@ -1350,7 +1362,7 @@ struct WolfVfs::Impl {
         std::string name = sanitizeEntryName(decodeDxName(nameTable, nameAddr, codePage));
         if (name.empty()) continue;
         std::string rel = relDir.empty() ? name : (relDir + "/" + name);
-        if (attr & DIR_ATTR) walk(dataAddr, rel);
+        if (attr & DIR_ATTR) walk(dataAddr, rel, depth + 1);
         else {
           ArchiveEntryRef ref {};
           ref.archiveIdx = archIdx;
@@ -1369,7 +1381,7 @@ struct WolfVfs::Impl {
         }
       }
     };
-    walk(0, mountPrefix);
+    walk(0, mountPrefix, 0);
     return true;
   }
 
@@ -1427,17 +1439,21 @@ struct WolfVfs::Impl {
 
       size_t edgeSz = static_cast<size_t>(ma.huffKB) * 1024;
       if (ma.huffKB != 0xFF && baseSize > edgeSz * 2) {
-        std::vector<uint8_t> edges;
-        if (!decodeHuffman(encH.data(), encH.size(), edgeSz * 2, edges)) return nullptr;
         size_t midSz = static_cast<size_t>(baseSize) - edgeSz * 2;
+        if (ma.archiveSize && (ref.huffSize > ma.archiveSize - ref.dataPos ||
+                               midSz > ma.archiveSize - ref.dataPos - ref.huffSize)) {
+          return nullptr;
+        }
+        std::vector<uint8_t> edges;
+        if (edgeSz > 0 && !decodeHuffman(encH.data(), encH.size(), edgeSz * 2, edges)) return nullptr;
         std::vector<uint8_t> mid(midSz);
-        if (!readAt(ma.fp, ref.dataPos + ref.huffSize, mid.data(), midSz)) return nullptr;
-        if (ma.modern.active) applyModernOuter(mid.data(), mid.size(), ref.dataPos + ref.huffSize, ma.modern);
-        applyInner(mid.data(), mid.size(), ref.dataSize + ref.huffSize);
+        if (midSz > 0 && !readAt(ma.fp, ref.dataPos + ref.huffSize, mid.data(), midSz)) return nullptr;
+        if (ma.modern.active && midSz > 0) applyModernOuter(mid.data(), mid.size(), ref.dataPos + ref.huffSize, ma.modern);
+        if (midSz > 0) applyInner(mid.data(), mid.size(), ref.dataSize + ref.huffSize);
         base.resize(static_cast<size_t>(baseSize));
-        memcpy(base.data(), edges.data(), edgeSz);
-        memcpy(base.data() + edgeSz, mid.data(), midSz);
-        memcpy(base.data() + edgeSz + midSz, edges.data() + edgeSz, edgeSz);
+        if (edgeSz > 0) memcpy(base.data(), edges.data(), edgeSz);
+        if (midSz > 0) memcpy(base.data() + edgeSz, mid.data(), midSz);
+        if (edgeSz > 0) memcpy(base.data() + edgeSz + midSz, edges.data() + edgeSz, edgeSz);
       } else {
         if (!decodeHuffman(encH.data(), encH.size(), baseSize, base)) return nullptr;
       }

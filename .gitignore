@@ -27,6 +27,8 @@ scripts/.*.rf.sh
 .vscode/
 .idea/
 .claude/settings.local.json
+# Working notes with local paths (not for the public repo)
+CLAUDE.md
 
 # Logs & OS junk
 *.log

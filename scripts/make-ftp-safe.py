@@ -17,12 +17,13 @@ Output:
   mkxp-z-switch2.nro automatically read _jp_map.txt at startup.
 """
 from pathlib import Path
+import re
 import shutil
 import sys
 
 
 def is_ascii(s: str) -> bool:
-    return all(ord(c) < 128 for c in s)
+    return all(0x20 <= ord(c) < 128 for c in s)
 
 
 def try_recover_mojibake(s: str) -> list[str]:
@@ -72,54 +73,92 @@ def process_game_folder(game_dir: Path, in_place: bool = False) -> None:
 
     has_www = (game_dir / "www").is_dir()
     counter = 0
+    converted = 0
     map_lines: list[str] = ["# Universal Switch 2 Loader FTP-Safe Unicode Filename Map"]
     www_map_lines: list[str] = ["# Universal Switch 2 Loader FTP-Safe Unicode Filename Map (www)"]
     moved_sources: list[Path] = []
 
-    for src_path in sorted(game_dir.rglob("*")):
-        if not src_path.is_file():
-            continue
-        rel = src_path.relative_to(game_dir).as_posix()
-        if rel.endswith("_jp_map.txt") or "/_jp_files/" in f"/{rel}":
-            continue
-        if is_ascii(rel):
-            continue
+    # In --in-place mode, preserve existing mappings and resume counter past any existing _jp_NNNN
+    # so re-running after adding a patch/mod never overwrites earlier mapped files.
+    if in_place:
+        existing_map = out_dir / "_jp_map.txt"
+        if existing_map.is_file():
+            for line in existing_map.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line or line.startswith("#"):
+                    continue
+                map_lines.append(line)
+                for m in re.finditer(r"_jp_(\d+)", line):
+                    counter = max(counter, int(m.group(1)))
+        if has_www:
+            existing_www = out_dir / "www" / "_jp_map.txt"
+            if existing_www.is_file():
+                for line in existing_www.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not line or line.startswith("#"):
+                        continue
+                    www_map_lines.append(line)
+                    for m in re.finditer(r"_jp_(\d+)", line):
+                        counter = max(counter, int(m.group(1)))
+        for p in game_dir.rglob("_jp_*"):
+            m = re.match(r"^_jp_(\d+)", p.name)
+            if m:
+                counter = max(counter, int(m.group(1)))
 
-        counter += 1
-        ext = src_path.suffix if is_ascii(src_path.suffix) else ""
-        parts = rel.split("/")
+    try:
+        for src_path in sorted(game_dir.rglob("*")):
+            if not src_path.is_file():
+                continue
+            rel = src_path.relative_to(game_dir).as_posix()
+            if rel.endswith("_jp_map.txt") or "/_jp_files/" in f"/{rel}":
+                continue
+            if is_ascii(rel):
+                continue
 
-        # Keep leading pure-ASCII directory segments so files stay in their normal folder
-        # when the folder name is ASCII (e.g. Audio/BGM/_jp_0001.ogg, www/img/pictures/_jp_0002.png)
-        ascii_dir_parts: list[str] = []
-        for p in parts[:-1]:
-            if is_ascii(p):
-                ascii_dir_parts.append(p)
+            counter += 1
+            converted += 1
+            ext = src_path.suffix if is_ascii(src_path.suffix) else ""
+            parts = rel.split("/")
+
+            # Keep leading pure-ASCII directory segments so files stay in their normal folder
+            # when the folder name is ASCII (e.g. Audio/BGM/_jp_0001.ogg, www/img/pictures/_jp_0002.png)
+            ascii_dir_parts: list[str] = []
+            for p in parts[:-1]:
+                if is_ascii(p):
+                    ascii_dir_parts.append(p)
+                else:
+                    ascii_dir_parts.append("_jp_dir")
+                    break
+
+            ascii_name = f"_jp_{counter:04d}{ext}"
+            ascii_rel = "/".join(ascii_dir_parts + [ascii_name]) if ascii_dir_parts else ascii_name
+
+            dst_path = out_dir / ascii_rel
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            if in_place:
+                shutil.move(str(src_path), str(dst_path))
+                moved_sources.append(src_path)
             else:
-                ascii_dir_parts.append("_jp_dir")
-                break
+                shutil.copy2(src_path, dst_path)
 
-        ascii_name = f"_jp_{counter:04d}{ext}"
-        ascii_rel = "/".join(ascii_dir_parts + [ascii_name]) if ascii_dir_parts else ascii_name
+            # Record exact filename and any un-mojibaked Japanese UTF-8 filename
+            all_keys = [rel] + try_recover_mojibake(rel)
+            for key in all_keys:
+                clean_key = key.replace("\t", "").replace("\r", "").replace("\n", "")
+                if not clean_key:
+                    continue
+                map_lines.append(f"{clean_key}\t{ascii_rel}")
+                if has_www and clean_key.lower().startswith("www/") and ascii_rel.lower().startswith("www/"):
+                    www_map_lines.append(f"{clean_key[4:]}\t{ascii_rel[4:]}")
 
-        dst_path = out_dir / ascii_rel
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        if in_place:
-            shutil.move(str(src_path), str(dst_path))
-            moved_sources.append(src_path)
-        else:
-            shutil.copy2(src_path, dst_path)
+            print(f"  [{counter:04d}] {rel} -> {ascii_rel}")
+    finally:
+        if converted > 0:
+            (out_dir / "_jp_map.txt").write_text("\n".join(map_lines) + "\n", encoding="utf-8", newline="\n")
+            if has_www:
+                www_out = out_dir / "www"
+                www_out.mkdir(parents=True, exist_ok=True)
+                (www_out / "_jp_map.txt").write_text("\n".join(www_map_lines) + "\n", encoding="utf-8", newline="\n")
 
-        # Record exact filename and any un-mojibaked Japanese UTF-8 filename
-        all_keys = [rel] + try_recover_mojibake(rel)
-        for key in all_keys:
-            map_lines.append(f"{key}\t{ascii_rel}")
-            if has_www and key.lower().startswith("www/") and ascii_rel.lower().startswith("www/"):
-                www_map_lines.append(f"{key[4:]}\t{ascii_rel[4:]}")
-
-        print(f"  [{counter:04d}] {rel} -> {ascii_rel}")
-
-    if counter == 0:
+    if converted == 0:
         if not in_place:
             shutil.rmtree(out_dir, ignore_errors=True)
         print(f"[ok] No non-ASCII filenames found in '{game_dir.name}'.")
@@ -134,15 +173,9 @@ def process_game_folder(game_dir: Path, in_place: bool = False) -> None:
                 except OSError:
                     pass
 
-    (out_dir / "_jp_map.txt").write_text("\n".join(map_lines) + "\n", encoding="utf-8", newline="\n")
-    if has_www:
-        www_out = out_dir / "www"
-        www_out.mkdir(parents=True, exist_ok=True)
-        (www_out / "_jp_map.txt").write_text("\n".join(www_map_lines) + "\n", encoding="utf-8", newline="\n")
-
     print("")
     print("===================================================================")
-    print(f"  Converted {counter} non-ASCII file(s) for '{game_dir.name}'!")
+    print(f"  Converted {converted} non-ASCII file(s) for '{game_dir.name}'!")
     if in_place:
         print(f"  Folder is now 100% FTP-safe in place: {out_dir}")
         print("  Next step: Upload the entire folder directly via FTP!")

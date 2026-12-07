@@ -1698,7 +1698,7 @@ private:
 		OP(USHR, A.i = (int64_t)((uint32_t)B.i >> ((uint32_t)C.i & 31)))
 		OP(IMUL, A.i = (int32_t)((uint32_t)B.i * (uint32_t)C.i))
 		OP(CLZ, A.i = (uint32_t)B.i ? __builtin_clz((uint32_t)B.i) : 32)
-		OP(MODI, if (C.i == 0) return false; A.i = B.i % C.i)
+		OP(MODI, if (C.i == 0) return false; A.i = (B.i == INT64_MIN && C.i == -1) ? 0 : (B.i % C.i))
 		OP(LT, A.i = B.i < C.i)
 		OP(LE, A.i = B.i <= C.i)
 		OP(GT, A.i = B.i > C.i)

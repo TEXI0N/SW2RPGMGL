@@ -233,12 +233,30 @@ function decodeHex(hex: string): Uint8Array {
 }
 
 function encodeLatin1(str: string): Uint8Array {
+  if (str.length >= 64) {
+    const fn = (globalThis as any).__drNative?.binaryStringToBytes;
+    if (typeof fn === 'function') {
+      try {
+        const res = fn(str);
+        if (res instanceof Uint8Array) return res;
+      } catch { /* fall back */ }
+    }
+  }
   const out = new Uint8Array(str.length);
   for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff;
   return out;
 }
 
 function decodeLatin1(bytes: Uint8Array): string {
+  if (bytes.length >= 64) {
+    const fn = (globalThis as any).__drNative?.bytesToBinaryString;
+    if (typeof fn === 'function') {
+      try {
+        const res = fn(bytes);
+        if (typeof res === 'string') return res;
+      } catch { /* fall back */ }
+    }
+  }
   let out = '';
   for (let i = 0; i < bytes.length; i += 8192) {
     const end = Math.min(bytes.length, i + 8192);
@@ -1278,6 +1296,12 @@ export function installNodeCompat(
 
   const pathMod: Record<string, any> = {
     sep: '/',
+    delimiter: ':',
+    normalize(p: string): string {
+      const s = String(p ?? '');
+      if (!s) return '.';
+      return pathMod.join(s);
+    },
     dirname(p: string): string {
       const n = String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
       const i = n.lastIndexOf('/');
@@ -1331,6 +1355,25 @@ export function installNodeCompat(
       const n = String(p ?? '').replace(/\\/g, '/');
       return n.startsWith('/') || n.startsWith('sdmc:/') || /^[a-zA-Z]:\//.test(n);
     },
+    parse(p: string): { root: string; dir: string; base: string; ext: string; name: string } {
+      const n = String(p ?? '').replace(/\\/g, '/');
+      const root = n.startsWith('sdmc:/') ? 'sdmc:/' : n.startsWith('/') ? '/' : /^[a-zA-Z]:\//.test(n) ? n.slice(0, 3) : '';
+      const trimmed = n.length > root.length ? n.replace(/\/+$/, '') : n;
+      const slash = trimmed.lastIndexOf('/');
+      const dir = slash < 0 ? '' : slash === 0 ? '/' : (root && slash < root.length ? root : trimmed.slice(0, slash));
+      const base = trimmed === root ? '' : (slash >= 0 ? trimmed.slice(slash + 1) : trimmed);
+      const dot = base.lastIndexOf('.');
+      const ext = dot > 0 ? base.slice(dot) : '';
+      const name = dot > 0 ? base.slice(0, dot) : base;
+      return { root, dir, base, ext, name };
+    },
+    format(obj: { root?: string; dir?: string; base?: string; ext?: string; name?: string }): string {
+      if (!obj) return '';
+      const dir = obj.dir || obj.root || '';
+      const base = obj.base || `${obj.name || ''}${obj.ext || ''}`;
+      if (!dir) return base;
+      return dir.endsWith('/') ? `${dir}${base}` : `${dir}/${base}`;
+    },
   };
   pathMod.posix = pathMod;
   pathMod.win32 = pathMod;
@@ -1366,7 +1409,11 @@ export function installNodeCompat(
         size: st.size ?? 0,
         isDirectory: () => (mode & 0o170000) === S_IFDIR,
         isFile: () => (mode & 0o170000) === S_IFREG,
+        isSymbolicLink: () => false,
       };
+    },
+    lstatSync(raw: string) {
+      return fsMod.statSync(raw);
     },
     stat(raw: string, cb?: (err: Error | null, st?: any) => void): void {
       try {
@@ -1375,6 +1422,9 @@ export function installNodeCompat(
       } catch (e) {
         if (cb) setTimeout(() => cb(e as Error), 0);
       }
+    },
+    lstat(raw: string, cb?: (err: Error | null, st?: any) => void): void {
+      fsMod.stat(raw, cb);
     },
     readFileSync(raw: string, options?: string | { encoding?: string } | null): string | MiniBuffer {
       if (!sw) throw new Error(`ENOENT: ${raw}`);
@@ -1572,6 +1622,16 @@ export function installNodeCompat(
       } catch (e) {
         setTimeout(() => cb(e as Error, []), 0);
       }
+    },
+    promises: {
+      access: async (raw: string) => fsMod.accessSync(raw),
+      stat: async (raw: string) => fsMod.statSync(raw),
+      lstat: async (raw: string) => fsMod.lstatSync(raw),
+      readFile: async (raw: string, opts?: any) => fsMod.readFileSync(raw, opts),
+      writeFile: async (raw: string, data: any) => fsMod.writeFileSync(raw, data),
+      mkdir: async (raw: string, opts?: any) => fsMod.mkdirSync(raw, opts),
+      readdir: async (raw: string, opts?: any) => fsMod.readdirSync(raw, opts),
+      unlink: async (raw: string) => fsMod.unlinkSync(raw),
     },
   };
 
@@ -1955,13 +2015,13 @@ export function installNodeCompat(
   // native zlib first (__drNative), the TypeScript inflater when it is missing or refuses the data
   const viaNative = (u: Uint8Array, mode: 'zlib' | 'raw' | 'gzip' | 'auto'): MiniBuffer | null => {
     const out = nativeInflate(u, mode);
-    return out ? new MiniBuffer(out) : null;
+    return out ? new MiniBuffer(out.buffer, out.byteOffset, out.byteLength) : null;
   };
   const deflated = (buf: any, opts: any, mode: 'zlib' | 'raw' | 'gzip'): MiniBuffer => {
     const level = typeof opts?.level === 'number' ? opts.level : 6;
     const out = nativeDeflate(toBytes(buf), level, mode);
     if (!out) throw new Error('zlib: compression is not available');
-    return new MiniBuffer(out);
+    return new MiniBuffer(out.buffer, out.byteOffset, out.byteLength);
   };
   const zlibMod = {
     inflateRawSync(buf: any): MiniBuffer {
@@ -2096,6 +2156,7 @@ export function installNodeCompat(
       const low = cleanId.toLowerCase();
       switch (low) {
         case 'fs': return fsMod;
+        case 'fs/promises': return (fsMod as any).promises;
         case 'path': return pathMod;
         case 'nw.gui': return nwGuiMod;
         case 'child_process': return childProcessMod;
@@ -2107,6 +2168,17 @@ export function installNodeCompat(
         case 'crypto': return cryptoMod;
         case 'zlib': return zlibMod;
         case 'buffer': return { Buffer: MiniBuffer };
+        case 'process': return proc;
+        case 'assert': {
+          const assertFn: any = (v: unknown, msg?: string) => { if (!v) throw new Error(msg || 'Assertion failed'); };
+          assertFn.ok = assertFn;
+          assertFn.strictEqual = (a: unknown, b: unknown, msg?: string) => { if (a !== b) throw new Error(msg || `Expected ${String(a)} === ${String(b)}`); };
+          assertFn.notStrictEqual = (a: unknown, b: unknown, msg?: string) => { if (a === b) throw new Error(msg || `Expected ${String(a)} !== ${String(b)}`); };
+          assertFn.equal = (a: unknown, b: unknown, msg?: string) => { if (a != b) throw new Error(msg || `Expected ${String(a)} == ${String(b)}`); };
+          assertFn.notEqual = (a: unknown, b: unknown, msg?: string) => { if (a == b) throw new Error(msg || `Expected ${String(a)} != ${String(b)}`); };
+          assertFn.fail = (msg?: string) => { throw new Error(msg || 'Assertion failed'); };
+          return assertFn;
+        }
         case 'pixi.js': return target.PIXI || {};
       }
       if (low.includes('greenworks') || low.includes('steamworks')) {

@@ -138,6 +138,8 @@ export function installSdSaves(
   };
 
   // Recover any interrupted journal left by an unexpected power loss.
+  // Verify the main save file is non-empty before discarding the journal, so a truncated
+  // write on crash restores the previous good save instead of deleting the backup.
   try {
     const entries = sw.readDirSync(`${cleanDir}/`) ?? [];
     for (const entry of entries) {
@@ -145,9 +147,14 @@ export function installSdSaves(
         const origName = entry.slice(0, -'.journal'.length);
         const origPath = filePath(origName);
         const journalPath = filePath(entry);
-        if (!existsFile(origPath)) {
+        const origData = existsFile(origPath) ? readText(origPath) : null;
+        const origValid = origData !== null && origData.trim().length > 0;
+        if (!origValid) {
           const data = readText(journalPath);
-          if (data !== null) sw.writeFileSync(origPath, data);
+          if (data !== null && data.trim().length > 0) {
+            sw.writeFileSync(origPath, data);
+            log(`[saves] restored journal for ${origName} (main save missing or empty)`);
+          }
         }
         removeFile(journalPath);
         log(`[saves] recovered journal for ${origName}`);

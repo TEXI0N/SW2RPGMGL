@@ -54,10 +54,31 @@ export function makeBitmapHiRes(bitmap: any, s: number): boolean {
   bitmap.__drHiRes = s;
   bitmap.__drLw = lw;
   bitmap.__drLh = lh;
+  const origSetTransform = ctx.setTransform.bind(ctx);
+  if (!ctx.__drHiResTransform) {
+    ctx.__drHiResTransform = true;
+    ctx.setTransform = function (a: any, b?: number, c?: number, d?: number, e?: number, f?: number) {
+      if (a && typeof a === 'object') {
+        return origSetTransform(
+          (a.a ?? 1) * s, (a.b ?? 0) * s, (a.c ?? 0) * s,
+          (a.d ?? 1) * s, (a.e ?? 0) * s, (a.f ?? 0) * s,
+        );
+      }
+      return origSetTransform(
+        (Number(a) || 0) * s, (Number(b) || 0) * s, (Number(c) || 0) * s,
+        (Number(d) || 0) * s, (Number(e) || 0) * s, (Number(f) || 0) * s,
+      );
+    };
+    if (typeof ctx.resetTransform === 'function') {
+      ctx.resetTransform = function () {
+        return origSetTransform(s, 0, 0, s, 0, 0);
+      };
+    }
+  }
   const apply = (w: number, h: number) => {
     canvas.width = w * s;
     canvas.height = h * s;
-    ctx.setTransform(s, 0, 0, s, 0, 0);
+    origSetTransform(s, 0, 0, s, 0, 0);
     setBaseTextureResolution(bitmap._baseTexture ?? bitmap.__baseTexture, w * s, h * s, s);
   };
   apply(lw, lh);
@@ -82,6 +103,16 @@ export function makeBitmapHiRes(bitmap: any, s: number): boolean {
     this.__drLw = w;
     this.__drLh = h;
     apply(w, h);
+  };
+  // Custom Bitmap.clear() (e.g. `_createCanvas(this.width, this.height)`) would shrink a hi-res canvas
+  // back to 1x and wipe its 2x transform; clear the full backing canvas in place instead.
+  bitmap.clear = function () {
+    ctx.save();
+    origSetTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.restore();
+    if (typeof this._setDirty === 'function') this._setDirty();
+    else (this._baseTexture ?? this.__baseTexture)?.update?.();
   };
   // pixel reads use canvas pixels
   bitmap.getPixel = function (x: number, y: number) {

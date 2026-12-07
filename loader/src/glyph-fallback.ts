@@ -122,24 +122,34 @@ function covers(cov: Coverage, cp: number): boolean {
   return false;
 }
 
-/** Whitespace and control characters never need another font (an empty glyph is right). */
+/** Non-printing control characters never need another font. */
+function isControl(cp: number): boolean {
+  return cp < 0x20 || cp === 0xfeff;
+}
+
+/** Printable whitespace: stays in the primary font when covered, falls back to system-ui when missing (avoids .notdef boxes). */
+function isSpace(cp: number): boolean {
+  return cp === 0x20 || cp === 0xa0 || cp === 0x3000 || (cp >= 0x2000 && cp <= 0x200f);
+}
+
 function isBlank(cp: number): boolean {
-  return cp <= 0x20 || cp === 0xa0 || cp === 0x3000 || (cp >= 0x2000 && cp <= 0x200f) || cp === 0xfeff;
+  return isControl(cp) || isSpace(cp);
 }
 
 interface ParsedFont { prefix: string; primary: string; }
-let lastFontString = '';
-let lastParsed: ParsedFont | null = null;
+const parsedFontCache = new Map<string, ParsedFont | null>();
 
 /** "italic bold 28px "GameFont", sans-serif" -> prefix "italic bold 28px ", primary family "gamefont". */
 export function parseCanvasFont(font: string): ParsedFont | null {
-  if (font === lastFontString) return lastParsed;
-  lastFontString = font;
+  const cached = parsedFontCache.get(font);
+  if (cached !== undefined) return cached;
   const m = /^(.*?\d+(?:\.\d+)?(?:px|pt|em|rem|%)(?:\s*\/\s*\S+)?\s+)(.+)$/.exec(String(font ?? '').trim());
-  lastParsed = m
+  const parsed = m
     ? { prefix: m[1], primary: m[2].split(',')[0].replace(/["']/g, '').trim().toLowerCase() }
     : null;
-  return lastParsed;
+  if (parsedFontCache.size >= 64) parsedFontCache.clear();
+  parsedFontCache.set(font, parsed);
+  return parsed;
 }
 
 /** Characters that look alike: a missing one is drawn as the first of these the font has. */
@@ -162,39 +172,64 @@ function lookalikeFor(cov: Coverage, cp: number): number {
 /** Replaces characters the font lacks by look-alikes it has (￥ -> ¥). Returns `text` itself when nothing changed. */
 export function substituteLookalikes(text: string, primary: string): string {
   const cov = coverageByFamily.get(primary);
-  if (!cov) return text;
-  let out: string[] | null = null;
-  let i = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    if (!isBlank(cp) && !covers(cov, cp)) {
-      const alt = lookalikeFor(cov, cp);
-      if (alt) {
-        out ??= Array.from(text);
-        out[i] = String.fromCodePoint(alt);
+  if (!cov || !text) return text;
+  // Fast zero-allocation charCodeAt scan: 99%+ of strings have all characters covered.
+  const len = text.length;
+  let needsSub = false;
+  for (let idx = 0; idx < len; idx++) {
+    const cu = text.charCodeAt(idx);
+    let cp = cu;
+    if (cu >= 0xd800 && cu <= 0xdbff && idx + 1 < len) {
+      const lo = text.charCodeAt(idx + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        cp = ((cu - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+        idx++;
       }
     }
-    i++;
+    if (!isBlank(cp) && !covers(cov, cp) && lookalikeFor(cov, cp)) {
+      needsSub = true;
+      break;
+    }
   }
-  return out ? out.join('') : text;
+  if (!needsSub) return text;
+  const out = Array.from(text);
+  for (let i = 0; i < out.length; i++) {
+    const cp = out[i].codePointAt(0)!;
+    if (!isBlank(cp) && !covers(cov, cp)) {
+      const alt = lookalikeFor(cov, cp);
+      if (alt) out[i] = String.fromCodePoint(alt);
+    }
+  }
+  return out.join('');
 }
 
 /** Splits `text` into runs: [text, usesFallback]. Null when the font has every character (the usual case). */
 export function splitByCoverage(text: string, primary: string): Array<[string, boolean]> | null {
   const cov = coverageByFamily.get(primary);
-  if (!cov) return null;
+  if (!cov || !text) return null;
+  // Fast zero-allocation charCodeAt scan: avoids string iterator + 1-char string allocations on hit.
+  const len = text.length;
   let missing = false;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    if (!isBlank(cp) && !covers(cov, cp)) { missing = true; break; }
+  for (let idx = 0; idx < len; idx++) {
+    const cu = text.charCodeAt(idx);
+    let cp = cu;
+    if (cu >= 0xd800 && cu <= 0xdbff && idx + 1 < len) {
+      const lo = text.charCodeAt(idx + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        cp = ((cu - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+        idx++;
+      }
+    }
+    if (!isControl(cp) && !covers(cov, cp)) { missing = true; break; }
   }
   if (!missing) return null;
   const runs: Array<[string, boolean]> = [];
   for (const ch of text) {
     const cp = ch.codePointAt(0)!;
-    const fb = !isBlank(cp) && !covers(cov, cp);
+    const fb = !isControl(cp) && !covers(cov, cp);
+    const joinable = isControl(cp) || (isSpace(cp) && !fb);
     const last = runs[runs.length - 1];
-    if (last && (last[1] === fb || isBlank(cp))) last[0] += ch;
+    if (last && (last[1] === fb || joinable)) last[0] += ch;
     else runs.push([ch, fb]);
   }
   return runs;

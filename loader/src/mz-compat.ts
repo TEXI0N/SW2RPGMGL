@@ -355,6 +355,9 @@ export function createMzScriptPreparer(extraSkipPlugins?: string[]): ScriptFilte
     if (lower.includes('/plugins/')) {
       const base = (lower.split('/').pop() || '').replace(/\.js$/i, '');
       if (skipSet.has(base)) {
+        if (base === 'shiroin_tallgrass') {
+          return 'window.ShiroinTallGrass={start(){},stop(){},dispose(){},resetGrowth(){},lootLeft(){return 0;},dropLoot(){return [];},glowSource(){},stats(){return{};}};if(window.QJ&&QJ.MPMZ&&QJ.MPMZ.tl){QJ.MPMZ.tl.ex_tallGrassTick=function(){};}';
+        }
         return null;
       }
       // a strict-mode script run through eval keeps its top-level vars to itself; as a <script> tag in
@@ -535,13 +538,19 @@ export async function installMzFontCompat(
   let fallbackFontName = '';
 
   const fontFiles = assets.readDirSync('fonts');
-  // Prefer .ttf/.otf first, then .woff (decompressed via pako -> TTF/OTF)
+  // Prefer .ttf/.otf first, then .woff (decompressed via native zlib/pako -> TTF/OTF)
   const ordered = [
     ...fontFiles.filter((f) => /\.(?:ttf|otf)$/i.test(f)),
     ...fontFiles.filter((f) => /\.woff$/i.test(f)),
   ];
+  const fileByLower = new Map<string, string>();
+  for (const f of ordered) fileByLower.set(f.toLowerCase(), f);
 
-  for (const file of ordered) {
+  // When a game ships many language/CJK fonts (> 4 files), only pre-register the default fallback
+  // font at boot and decode/register the rest lazily on demand via FontManager.load / FontFace
+  // (avoids 10+ seconds of synchronous boot-time font parsing & tens of MiB of unused CJK buffers).
+  const eagerList = ordered.length > 4 ? ordered.slice(0, 1) : ordered;
+  for (const file of eagerList) {
     const raw = await assets.read(`fonts/${file}`);
     const ab = decodeFont(raw, file);
     if (!ab) continue;
@@ -563,8 +572,10 @@ export async function installMzFontCompat(
     }
   }
   if (loadedBytesByFile.size > 0) {
+    const lazyCount = ordered.length - eagerList.length;
     log(
       `[mz-fonts] registered ${loadedBytesByFile.size} font file(s)` +
+      `${lazyCount > 0 ? ` (${lazyCount} deferred on-demand)` : ''}` +
       `${decodedWoffCount > 0 ? ` (${decodedWoffCount} WOFF1->SFNT)` : ''}` +
       `${fallbackFontName ? `, default=${fallbackFontName}` : ''}`,
     );
@@ -572,10 +583,17 @@ export async function installMzFontCompat(
 
   const registerFamilyFromUrl = async (family: string, url: string): Promise<boolean> => {
     const cleanUrl = String(url ?? '').replace(/^url\(["']?|["']?\)$/gi, '').trim();
-    const fileName = (cleanUrl.split('/').pop() || '').toLowerCase();
+    const rawName = cleanUrl.split('/').pop() || '';
+    const fileName = (() => {
+      try { return decodeURIComponent(rawName).toLowerCase(); } catch { return rawName.toLowerCase(); }
+    })();
     let ab = loadedBytesByFile.get(fileName) || null;
     if (!ab && cleanUrl && !/\.woff2$/i.test(cleanUrl)) {
-      const raw = await assets.read(cleanUrl);
+      let raw = await assets.read(cleanUrl);
+      if (!raw) {
+        const matched = fileByLower.get(fileName);
+        if (matched) raw = await assets.read(`fonts/${matched}`);
+      }
       const decoded = decodeFont(raw, fileName || cleanUrl);
       if (decoded) {
         ab = decoded;
@@ -1497,6 +1515,7 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
       cmpSrc.includes('a.y') &&
       cmpSrc.includes('spriteId')
     ) {
+      const origCompareChildOrder = TmProto._compareChildOrder;
       const fastCompare = (a: any, b: any): number => {
         const dz = (a.z || 0) - (b.z || 0);
         if (dz !== 0) return dz;
@@ -1505,6 +1524,11 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
         return (a.spriteId || 0) - (b.spriteId || 0);
       };
       TmProto._sortChildren = function () {
+        // Respect subclasses (e.g. VisuMZ_5_TiledMZ TiledTilemap) that override _compareChildOrder
+        // to sort by Tilemap.Layer / priority / x in addition to z and y.
+        if (this._compareChildOrder !== origCompareChildOrder) {
+          return origSortChildren.call(this);
+        }
         const children = this.children;
         const len = children ? children.length : 0;
         if (len <= 1) return;
@@ -1620,29 +1644,63 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
       log('[mz-compat] Drill_CoreOfEventFrame: fast O(N) Tilemap._sortChildren enabled');
     }
 
-    // Per-frame cache for Game_Map.prototype.events() (Drill_CoreOfEventManager copies the array on
-    // every call, and Community_Lighting_MZ / DotMoveSystem call $gameMap.events() 20-100x per frame).
+    // Per-frame cache for Game_Map.prototype.events() on heavy maps (> 64 events or Drill_CoreOfEventManager).
+    // Always bypassed during setup/setupEvents and inside Spriteset_Map.createCharacters so newly created
+    // events on the same frameCount are never missed.
     const GmProto = runtime.Game_Map?.prototype;
     if (GmProto && typeof GmProto.events === 'function' && !GmProto.__drEventsCached) {
       GmProto.__drEventsCached = true;
       const origEvents = GmProto.events;
+      const evCacheByMap = new WeakMap<object, { res: any[]; fc: number; mapId: number; evRef: any; evLen: number; tankLen: number }>();
+      const clearEvCache = (gm: any) => { if (gm && typeof gm === 'object') evCacheByMap.delete(gm); };
+      if (typeof GmProto.setup === 'function') {
+        const origSetup = GmProto.setup;
+        GmProto.setup = function () {
+          clearEvCache(this);
+          const r = origSetup.apply(this, arguments);
+          clearEvCache(this);
+          return r;
+        };
+      }
+      if (typeof GmProto.setupEvents === 'function') {
+        const origSetupEvents = GmProto.setupEvents;
+        GmProto.setupEvents = function () {
+          clearEvCache(this);
+          const r = origSetupEvents.apply(this, arguments);
+          clearEvCache(this);
+          return r;
+        };
+      }
+      const SsmEvProto = runtime.Spriteset_Map?.prototype;
+      if (SsmEvProto && typeof SsmEvProto.createCharacters === 'function') {
+        const origCreateChars = SsmEvProto.createCharacters;
+        SsmEvProto.createCharacters = function () {
+          clearEvCache(runtime.$gameMap);
+          return origCreateChars.apply(this, arguments);
+        };
+      }
       GmProto.events = function () {
+        const evRef = this._events;
+        const evLen = evRef ? evRef.length : 0;
+        const hasTank = Boolean(this._drill_COEM_availableEventTank);
+        if (!hasTank && evLen <= 64) {
+          return origEvents.call(this);
+        }
         const fc = runtime.Graphics?.frameCount ?? -1;
-        const evLen = this._events ? this._events.length : 0;
-        const tankLen = this._drill_COEM_availableEventTank ? this._drill_COEM_availableEventTank.length : -1;
+        const tankLen = hasTank ? this._drill_COEM_availableEventTank.length : -1;
+        const st = evCacheByMap.get(this);
         if (
-          this._drEvCache &&
-          this._drEvCacheFc === fc &&
-          this._drEvCacheLen === evLen &&
-          this._drEvCacheTankLen === tankLen
+          st &&
+          st.fc === fc &&
+          st.mapId === this._mapId &&
+          st.evRef === evRef &&
+          st.evLen === evLen &&
+          st.tankLen === tankLen
         ) {
-          return this._drEvCache;
+          return st.res;
         }
         const res = origEvents.call(this);
-        this._drEvCache = res;
-        this._drEvCacheFc = fc;
-        this._drEvCacheLen = evLen;
-        this._drEvCacheTankLen = tankLen;
+        evCacheByMap.set(this, { res, fc, mapId: this._mapId, evRef, evLen, tankLen });
         return res;
       };
     }
@@ -1686,6 +1744,16 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
       }
       if (typeof tg.updateSprites === 'function') {
         const origTgUpdateSprites = tg.updateSprites;
+        const SpriteUpdate = runtime.Sprite?.prototype?.update;
+        const stripNoopUpdate = (list: any[]) => {
+          if (!Array.isArray(list) || !SpriteUpdate) return;
+          for (let i = 0; i < list.length; i++) {
+            const sp = list[i];
+            if (sp && sp.update === SpriteUpdate && (!sp.children || sp.children.length === 0)) {
+              sp.update = null;
+            }
+          }
+        };
         tg.updateSprites = function (st: any) {
           if (st && st.ready) {
             const gm = (globalThis as any).$gameMap;
@@ -1695,24 +1763,267 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
             const zm = gs ? gs.zoomScale() || 1 : 1;
             const fr = st.frame | 0;
             const hasActive = (st.parts && st.parts.length > 0) || (st.flames && st.flames.length > 0);
-            if (
-              !hasActive &&
-              st._drSprDx === dx &&
-              st._drSprDy === dy &&
-              st._drSprZm === zm &&
-              st._drSprFr === fr
-            ) {
-              return;
+            if (!hasActive && st._drSprFr === fr && st._drSprZm === zm) {
+              if (st._drSprDx === dx && st._drSprDy === dy) return;
+              // Non-physics scroll frame (2 of 3 frames): shift active pool sprites directly instead
+              // of scanning all map strips + calling adjustX/adjustY/drawStrip every frame.
+              if (
+                gm &&
+                !gm.isLoopHorizontal?.() &&
+                !gm.isLoopVertical?.() &&
+                st._drSprDx !== undefined &&
+                Math.abs(dx - st._drSprDx) < 1 &&
+                Math.abs(dy - st._drSprDy) < 1
+              ) {
+                const offX = dx * 48;
+                const offY = dy * 48;
+                const invZ = 1 / zm;
+                const bases = st.bases;
+                if (Array.isArray(bases)) {
+                  for (let i = 0; i < bases.length; i++) {
+                    const sp = bases[i];
+                    const b = sp?._tgBase;
+                    if (b) {
+                      sp.x = Math.round((b.x0 - offX) * zm) * invZ;
+                      sp.y = Math.round((b.y0 - offY) * zm) * invZ;
+                    }
+                  }
+                }
+                const strips = st.strips;
+                if (Array.isArray(strips)) {
+                  for (let i = 0; i < strips.length; i++) {
+                    const sp = strips[i];
+                    const s = sp?._tgStrip;
+                    if (s) {
+                      sp.x = Math.round((s.x0 - offX) * zm) * invZ;
+                      sp.y = Math.round((s.y - offY) * zm) * invZ;
+                    }
+                  }
+                }
+                st._drSprDx = dx;
+                st._drSprDy = dy;
+                return;
+              }
             }
             st._drSprDx = dx;
             st._drSprDy = dy;
             st._drSprZm = zm;
             st._drSprFr = fr;
+            const r = origTgUpdateSprites.call(this, st);
+            stripNoopUpdate(st.bases);
+            stripNoopUpdate(st.strips);
+            return r;
           }
           return origTgUpdateSprites.call(this, st);
         };
       }
-      log('[mz-compat] Shiroin_TallGrass: disabled wading stencil masks & throttled grass tick to 20 Hz');
+      log('[mz-compat] Shiroin_TallGrass: disabled wading stencil masks, 20 Hz tick & fast scroll');
+    }
+
+    // O(1) per-frame spatial index for Game_Map.eventsXy / eventsXyNt (replaces O(N) filter+alloc per call)
+    const GmSpatialProto = runtime.Game_Map?.prototype;
+    const GcbProto = runtime.Game_CharacterBase?.prototype;
+    if (
+      GmSpatialProto &&
+      !GmSpatialProto.__drSpatialEvents &&
+      typeof GmSpatialProto.eventsXy === 'function' &&
+      String(GmSpatialProto.eventsXy).includes('this.events().filter') &&
+      typeof GmSpatialProto.eventsXyNt === 'function' &&
+      String(GmSpatialProto.eventsXyNt).includes('this.events().filter') &&
+      GcbProto &&
+      String(GcbProto.pos ?? '').includes('this._x === x')
+    ) {
+      GmSpatialProto.__drSpatialEvents = true;
+      // Keep spatial index in a WeakMap (never on $gameMap itself) so JsonEx never serializes it into save files.
+      const gridStateByMap = new WeakMap<object, { grid: Map<number, any[]>; fc: number; mapId: number; len: number }>();
+      const ensureGrid = (gm: any) => {
+        const fc = runtime.Graphics?.frameCount ?? 0;
+        const evs = gm._events;
+        const len = evs?.length || 0;
+        let st = gridStateByMap.get(gm);
+        if (st && st.fc === fc && st.mapId === gm._mapId && st.len === len) {
+          return st.grid;
+        }
+        if (!st) {
+          st = { grid: new Map<number, any[]>(), fc: -1, mapId: -1, len: -1 };
+          gridStateByMap.set(gm, st);
+        }
+        const grid = st.grid;
+        grid.clear();
+        if (Array.isArray(evs)) {
+          for (let i = 0, n = evs.length; i < n; i++) {
+            const ev = evs[i];
+            if (!ev) continue;
+            const key = (((ev._x | 0) & 0x7fff) << 15) | ((ev._y | 0) & 0x7fff);
+            let bucket = grid.get(key);
+            if (!bucket) {
+              bucket = [ev];
+              grid.set(key, bucket);
+            } else {
+              bucket.push(ev);
+            }
+          }
+        }
+        st.fc = fc;
+        st.mapId = gm._mapId;
+        st.len = len;
+        return grid;
+      };
+      const origLocate = GcbProto.locate;
+      if (typeof origLocate === 'function' && !GcbProto.__drGridLocate) {
+        GcbProto.__drGridLocate = true;
+        GcbProto.locate = function () {
+          const gm = runtime.$gameMap;
+          const st = gm ? gridStateByMap.get(gm) : undefined;
+          if (st) st.fc = -1;
+          return origLocate.apply(this, arguments);
+        };
+      }
+      GmSpatialProto.eventsXy = function (x: number, y: number) {
+        const bucket = ensureGrid(this).get((((x | 0) & 0x7fff) << 15) | ((y | 0) & 0x7fff));
+        if (!bucket) return [];
+        const out: any[] = [];
+        for (let i = 0; i < bucket.length; i++) {
+          const ev = bucket[i];
+          if (ev._x === x && ev._y === y) out.push(ev);
+        }
+        return out;
+      };
+      GmSpatialProto.eventsXyNt = function (x: number, y: number) {
+        const bucket = ensureGrid(this).get((((x | 0) & 0x7fff) << 15) | ((y | 0) & 0x7fff));
+        if (!bucket) return [];
+        const out: any[] = [];
+        for (let i = 0; i < bucket.length; i++) {
+          const ev = bucket[i];
+          if (ev._x === x && ev._y === y && !ev.isThrough()) out.push(ev);
+        }
+        return out;
+      };
+      log('[mz-compat] Game_Map.eventsXy/eventsXyNt: O(1) spatial index enabled');
+    }
+
+    // VisuMZ_5_TiledMZ hot-path optimizations:
+    // 1. O(1) cached lookup in TiledTilemap._getTileData (replaces O(N) linear scan per tile per repaint).
+    // 2. Skip redundant per-frame setInitialAnimation()/setFrame() on static Sprite_TiledObject instances.
+    // 3. Skip unused hidden _priorityTiles (layerId < 0) in _updateLayerPositions and Tilemap.update.
+    // 4. Reuse empty reflections/mirrors arrays in Game_CharacterBase instead of allocating [] every frame.
+    const TiledTmProto = runtime.TiledTilemap?.prototype;
+    if (TiledTmProto && !TiledTmProto.__drTiledFast) {
+      TiledTmProto.__drTiledFast = true;
+      if (typeof TiledTmProto._getTileData === 'function') {
+        const tileByIdCache = new WeakMap<object, Map<number, any>>();
+        TiledTmProto._getTileData = function (tiles: any, tileId: number) {
+          if (!tiles || typeof tiles !== 'object') return null;
+          let map = tileByIdCache.get(tiles);
+          if (!map) {
+            map = new Map<number, any>();
+            for (let i = 0; i < tiles.length; i++) {
+              const t = tiles[i];
+              if (t && t.id !== undefined) map.set(t.id, t);
+            }
+            tileByIdCache.set(tiles, map);
+          }
+          return map.get(tileId) || null;
+        };
+      }
+      if (typeof TiledTmProto._updateLayerPositions === 'function') {
+        TiledTmProto._updateLayerPositions = function (startX: number, startY: number, ox: number, oy: number) {
+          const tw = this._tileWidth;
+          const th = this._tileHeight;
+          const baseX = startX * tw - ox;
+          const baseY = startY * th - oy;
+          const layers = this._layers;
+          for (let i = 0; i < layers.length; i++) {
+            layers[i].x = baseX;
+            layers[i].y = baseY;
+          }
+          const ptiles = this._priorityTiles;
+          const tdLayers = this.tiledData?.layers;
+          for (let i = 0; i < ptiles.length; i++) {
+            const sprite = ptiles[i];
+            if (sprite.layerId < 0) continue;
+            const layerData = tdLayers?.[sprite.layerId];
+            const offsetX = layerData ? layerData.offsetx || 0 : 0;
+            const offsetY = layerData ? layerData.offsety || 0 : 0;
+            sprite.x = sprite.origX + baseX + offsetX + sprite.width / 2;
+            sprite.y = sprite.origY + baseY + offsetY + sprite.height;
+          }
+        };
+      }
+      if (typeof TiledTmProto.update === 'function') {
+        TiledTmProto.update = function () {
+          this.animationCount++;
+          this.animationFrame = Math.floor(this.animationCount / 30);
+          const children = this.children;
+          for (let i = 0; i < children.length; i++) {
+            const child = children[i];
+            if (child.layerId === -1 && !child.visible) continue;
+            if (child.update) child.update();
+          }
+          if (typeof this._updateAnimation === 'function') this._updateAnimation();
+        };
+      }
+      const TiledObjProto = runtime.Sprite_TiledObject?.prototype;
+      if (TiledObjProto && typeof TiledObjProto.updateAnim === 'function' && !TiledObjProto.__drTiledObjFast) {
+        TiledObjProto.__drTiledObjFast = true;
+        const origUpdateAnim = TiledObjProto.updateAnim;
+        TiledObjProto.updateAnim = function () {
+          if (!this._data || !this._data._animData) {
+            if (!this.__drInitAnimDone && this.bitmap && this.bitmap.isReady()) {
+              this.__drInitAnimDone = true;
+              this.setInitialAnimation();
+            }
+            return;
+          }
+          return origUpdateAnim.call(this);
+        };
+      }
+      const GcbTiledProto = runtime.Game_CharacterBase?.prototype;
+      if (GcbTiledProto && typeof GcbTiledProto.updateReflection === 'function' && !GcbTiledProto.__drReflFast) {
+        GcbTiledProto.__drReflFast = true;
+        GcbTiledProto.updateReflection = function () {
+          const gm = runtime.$gameMap;
+          if (!gm || !gm.isOnReflection(this)) {
+            if (this.reflections && this.reflections.length > 0) this.reflections.length = 0;
+            else if (!this.reflections) this.reflections = [];
+            return;
+          }
+          this.reflections = gm.getReflections(this);
+        };
+        if (typeof GcbTiledProto.updateMirrors === 'function') {
+          GcbTiledProto.updateMirrors = function () {
+            const gm = runtime.$gameMap;
+            if (!gm || !gm.isInfrontOfMirror(this)) {
+              if (this.mirrors && this.mirrors.length > 0) this.mirrors.length = 0;
+              else if (!this.mirrors) this.mirrors = [];
+              return;
+            }
+            this.mirrors = gm.getMirrors(this);
+          };
+        }
+      }
+      log('[mz-compat] TiledMZ fast paths enabled (O(1) tile lookup, static object/priority-tile skip)');
+    }
+
+    // Guard ImageManager.loadBitmap(folder, filename) against missing trailing '/' on `folder`
+    // (e.g. Visual_Novel_Busts passing 'img/pictures/Busts/01_Goldia' + '01_Base' -> '.../01_Goldia01_Base.png').
+    const IM = runtime.ImageManager;
+    if (IM && typeof IM.loadBitmap === 'function' && !IM.__drSlashGuard) {
+      IM.__drSlashGuard = true;
+      const origLoadBitmap = IM.loadBitmap;
+      IM.loadBitmap = function (folder: string, filename: string) {
+        if (
+          typeof folder === 'string' &&
+          folder.length > 0 &&
+          !folder.endsWith('/') &&
+          typeof filename === 'string' &&
+          filename.length > 0 &&
+          !filename.startsWith('/')
+        ) {
+          folder = `${folder}/`;
+        }
+        return origLoadBitmap.call(this, folder, filename);
+      };
     }
 
     // Shiroin_GpuLighting: forces Community_Lighting_MZ._updateMask to run every frame (bypassing
@@ -1825,7 +2136,12 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
                 if (cw <= 0 || ch <= 0) continue;
                 const cx = c.x || 0;
                 const cy = c.y || 0;
-                if (gw > 0 && gh > 0 && (cx >= gw || cy >= gh || cx + cw <= 0 || cy + ch <= 0)) {
+                if (
+                  gw > 0 &&
+                  gh > 0 &&
+                  (!c.children || c.children.length <= 5) &&
+                  (cx >= gw || cy >= gh || cx + cw <= 0 || cy + ch <= 0)
+                ) {
                   continue;
                 }
               }
@@ -2022,6 +2338,7 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
           gh > 0 &&
           this.parent &&
           (this.parent === curScene?._windowLayer || this.parent === curScene) &&
+          (!this.children || this.children.length <= 5) &&
           (this._width <= 0 ||
             this._height <= 0 ||
             this.x >= gw ||
@@ -2184,9 +2501,77 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
         ) {
           return;
         }
-        return origCharUpdate.call(this);
+        const res = origCharUpdate.call(this);
+        // TF_Shadow attaches a live PIXI.filters.BlurFilter to every character's static ellipse shadow,
+        // forcing per-character render-target swaps and hundreds of WebGL draw calls per frame.
+        // Pre-bake the soft shadow once into a shared Bitmap so all shadows batch into 1 draw call.
+        const sh = this.shadow;
+        if (
+          sh &&
+          !sh.__drBakedShadow &&
+          sh.constructor?.name === 'Sprite_Shadow' &&
+          Array.isArray(sh.filters) &&
+          sh.filters.length === 1 &&
+          sh.bitmap
+        ) {
+          bakeTfShadow(sh);
+        }
+        return res;
       };
     }
+    const tfShadowCache = new Map<string, any>();
+    let tfShadowLogged = false;
+    const bakeTfShadow = (sh: any) => {
+      const BitmapCtor = runtime.Bitmap;
+      if (typeof BitmapCtor !== 'function') return;
+      const proto = Object.getPrototypeOf(sh);
+      if (proto && !proto.__drBakeRefreshHooked && typeof proto.refresh === 'function') {
+        proto.__drBakeRefreshHooked = true;
+        const origRefresh = proto.refresh;
+        proto.refresh = function () {
+          if (this.__drBakedShadow) {
+            this.bitmap = new BitmapCtor(1, 1);
+            this.__drBakedShadow = false;
+          }
+          return origRefresh.call(this);
+        };
+      }
+      const rX = Math.max(1, Math.round((Number(sh.bitmap.width) || 36) / 2));
+      const rY = Math.max(1, Math.round((Number(sh.bitmap.height) || 18) / 2));
+      const color = String(sh.color || '#0006');
+      const blur = Math.max(0, Number(sh.blurStrength) || 0);
+      const key = `${rX}|${rY}|${color}|${blur}`;
+      let baked = tfShadowCache.get(key);
+      if (!baked) {
+        const pad = Math.ceil(blur * 2.5) + 2;
+        const w = rX * 2 + pad * 2;
+        const h = rY * 2 + pad * 2;
+        baked = new BitmapCtor(w, h);
+        const ctx = baked.context;
+        if (ctx) {
+          ctx.save();
+          if (blur > 0) {
+            ctx.shadowColor = color;
+            ctx.shadowBlur = blur * 2;
+          }
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.ellipse(w / 2, h / 2, rX, rY, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+          baked._baseTexture?.update?.();
+        }
+        tfShadowCache.set(key, baked);
+      }
+      sh.bitmap = baked;
+      sh.setFrame(0, 0, baked.width, baked.height);
+      sh.filters = null;
+      sh.__drBakedShadow = true;
+      if (!tfShadowLogged) {
+        tfShadowLogged = true;
+        log('[mz-compat] TF_Shadow: pre-baked shared shadow texture active');
+      }
+    };
     const origCharUpdTr = ScProto.updateTransform;
     if (typeof origCharUpdTr === 'function') {
       ScProto.updateTransform = function () {
@@ -2194,6 +2579,126 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
         return origCharUpdTr.call(this);
       };
     }
+  }
+
+  // 7b. Keke_LoopBalloon: getBalloonByComment scans every non-balloon event's leading comments + regex
+  // every single frame because `_loopBalloonCommentKe` stays null. Cache negative pages via `_loopBalloonDeletedKe`
+  // (which only skips comment polling, never plugin-command balloons) and reset on page change.
+  const hasKekeLoopBalloon = Array.isArray(runtime.$plugins) &&
+    runtime.$plugins.some((p: any) => p?.status && p.name === 'Keke_LoopBalloon');
+  const GeProto = runtime.Game_Event?.prototype;
+  if (hasKekeLoopBalloon && GeProto && !GeProto.__drKekeLoopCached) {
+    GeProto.__drKekeLoopCached = true;
+    const balloonTagRe = /<balloon:\s*[^>]+>/i;
+    const pageHasBalloonTag = (page: any): boolean => {
+      const list = page?.list;
+      if (!Array.isArray(list) || !list[0] || list[0].code !== 108) return false;
+      for (let i = 0; i < list.length; i++) {
+        const cmd = list[i];
+        if (!cmd || (cmd.code !== 108 && cmd.code !== 408)) break;
+        if (typeof cmd.parameters?.[0] === 'string' && balloonTagRe.test(cmd.parameters[0])) return true;
+      }
+      return false;
+    };
+    const checkKekeBalloonPage = (ev: any) => {
+      const idx = ev._pageIndex;
+      if (ev._drKekeCheckedPage === idx) return;
+      ev._drKekeCheckedPage = idx;
+      if (ev._drKekeAutoSkip) {
+        ev._loopBalloonDeletedKe = false;
+        ev._drKekeAutoSkip = false;
+      }
+      if (ev._loopBalloonDeletedKe || ev._loopBalloonCommentKe) return;
+      const curPage = typeof ev.page === 'function' ? ev.page() : null;
+      const page0 = idx !== 0 ? ev.event?.()?.pages?.[0] : null;
+      if (!pageHasBalloonTag(curPage) && !pageHasBalloonTag(page0)) {
+        ev._loopBalloonDeletedKe = true;
+        ev._drKekeAutoSkip = true;
+      }
+    };
+    const origSetupPage = GeProto.setupPage;
+    if (typeof origSetupPage === 'function') {
+      GeProto.setupPage = function () {
+        this._drKekeCheckedPage = -999;
+        const r = origSetupPage.call(this);
+        checkKekeBalloonPage(this);
+        return r;
+      };
+    }
+    const origEvUpdate = GeProto.update;
+    if (typeof origEvUpdate === 'function') {
+      GeProto.update = function () {
+        if (this._drKekeCheckedPage !== this._pageIndex) checkKekeBalloonPage(this);
+        return origEvUpdate.call(this);
+      };
+    }
+    log('[mz-compat] Keke_LoopBalloon: per-page non-balloon event cache active');
+  }
+
+  // 7c. ARTM_PlayerSensorMZ (MZ port of MKR_PlayerSensor): avoid per-frame event-list scans in
+  // Spriteset_Map.updateViewRange, fast-exit sensorUpdate when inactive, and bounding-box pre-check
+  // isFoundPlayer before running rangeSearch/sensorFan.
+  const SmapProto = runtime.Spriteset_Map?.prototype;
+  let sensorFastLogged = false;
+  if (SmapProto && typeof SmapProto.updateViewRange === 'function' && !SmapProto.__drViewRangeFast) {
+    SmapProto.__drViewRangeFast = true;
+    const origUpdVR = SmapProto.updateViewRange;
+    SmapProto.updateViewRange = function () {
+      const gm = runtime.$gameMap;
+      const evs = gm?._events;
+      if (gm && evs) {
+        if (
+          this._drVrMapId === gm._mapId &&
+          this._drVrEvLen === evs.length &&
+          ((runtime.Graphics?.frameCount || 0) & 31) !== 0
+        ) {
+          return;
+        }
+        let needCreate = false;
+        for (let i = 0, len = evs.length; i < len; i++) {
+          const ev = evs[i];
+          if (ev && ev._sensorType && !ev.isCreateRange?.()) {
+            needCreate = true;
+            break;
+          }
+        }
+        this._drVrMapId = gm._mapId;
+        this._drVrEvLen = evs.length;
+        if (!needCreate) return;
+      }
+      return origUpdVR.call(this);
+    };
+    sensorFastLogged = true;
+  }
+  if (GeProto && typeof GeProto.sensorUpdate === 'function' && !GeProto.__drSensorUpdFast) {
+    GeProto.__drSensorUpdFast = true;
+    const origSensorUpdate = GeProto.sensorUpdate;
+    GeProto.sensorUpdate = function () {
+      if (this._sensorStatus != 1) return;
+      return origSensorUpdate.call(this);
+    };
+    sensorFastLogged = true;
+  }
+  if (GeProto && typeof GeProto.isFoundPlayer === 'function' && !GeProto.__drSensorFast) {
+    GeProto.__drSensorFast = true;
+    const origIsFoundPlayer = GeProto.isFoundPlayer;
+    GeProto.isFoundPlayer = function () {
+      const player = runtime.$gamePlayer;
+      if (player && typeof this.getSensorRange === 'function') {
+        const range = (Number(this.getSensorRange()) || 12) + 2;
+        if (
+          Math.abs(player._realX - this._realX) > range ||
+          Math.abs(player._realY - this._realY) > range
+        ) {
+          return false;
+        }
+      }
+      return origIsFoundPlayer.call(this);
+    };
+    sensorFastLogged = true;
+  }
+  if (sensorFastLogged) {
+    log('[mz-compat] ARTM_PlayerSensorMZ: fast view-range & bounding-box sensor pre-check active');
   }
 
   // 8. Unused Sprite_Picture slots (100 picture sprites exist in both Scene_Map and Scene_Battle)
@@ -2551,6 +3056,18 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
         };
       }
       return res;
+    };
+  }
+
+  // 16. VisuMZ_5_LanguageProcessor: TextManager.replaceDatabaseText runs on every String.prototype.format()
+  //     call (including hot per-frame 'Map%1-Event%2'.format(...) keys). Short-circuit when no '{' is present.
+  const TM = runtime.TextManager;
+  if (TM && typeof TM.replaceDatabaseText === 'function' && !TM.__drFastReplaceDbText) {
+    TM.__drFastReplaceDbText = true;
+    const origReplaceDbText = TM.replaceDatabaseText;
+    TM.replaceDatabaseText = function (text: any) {
+      if (typeof text === 'string' && !text.includes('{')) return text;
+      return origReplaceDbText.apply(this, arguments);
     };
   }
 
@@ -3018,7 +3535,9 @@ export function installMzCompat(
   let perfLogCount = 0;
   // Lightweight per-tick update sub-phase profiler for [mz-hitch] diagnosis (active only while
   // hitch details are still being logged, zero work after 60 hitches).
+  // 7d. Also promote proven v0.3.10 MZ wins to perf breakdown (avg upd sub-phases when update >= 10ms)
   const updProf = { map: 0, ev: 0, qj: 0, pl: 0, ss: 0, tm: 0, ch: 0 };
+  const winUpdProf = { map: 0, ev: 0, qj: 0, pl: 0, ss: 0, tm: 0, ch: 0 };
   let updProfInstalled = false;
   const installUpdProf = () => {
     if (updProfInstalled) return;
@@ -3027,10 +3546,12 @@ export function installMzCompat(
       if (!proto || typeof proto[method] !== 'function') return;
       const orig = proto[method];
       proto[method] = function () {
-        if (hitchDetailsLogged >= 60) return orig.apply(this, arguments);
+        if (hitchDetailsLogged >= 60 && perfLogCount >= 24) return orig.apply(this, arguments);
         const t = performance.now();
         const r = orig.apply(this, arguments);
-        updProf[key] += performance.now() - t;
+        const dt = performance.now() - t;
+        updProf[key] += dt;
+        winUpdProf[key] += dt;
         return r;
       };
     };
@@ -3039,7 +3560,11 @@ export function installMzCompat(
     wrap(runtime.Game_Map?.prototype, 'updateProjectilesQJ', 'qj');
     wrap(runtime.Game_Player?.prototype, 'update', 'pl');
     wrap(runtime.Spriteset_Map?.prototype, 'update', 'ss');
-    wrap(runtime.Tilemap?.prototype, 'update', 'tm');
+    if (runtime.TiledTilemap?.prototype && Object.prototype.hasOwnProperty.call(runtime.TiledTilemap.prototype, 'update')) {
+      wrap(runtime.TiledTilemap.prototype, 'update', 'tm');
+    } else {
+      wrap(runtime.Tilemap?.prototype, 'update', 'tm');
+    }
     wrap(runtime.Scene_Base?.prototype, 'updateChildren', 'ch');
   };
 
@@ -3557,7 +4082,17 @@ export function installMzCompat(
               ` texUpload=${(perfTexMs / perfFrames).toFixed(1)}ms` +
               ` hitch=${perfHitches}(max ${Math.round(perfHitchMax)}ms)`
             : '';
-          log(`[mz-perf] fps=${fps.toFixed(1)}${split} scene=${sceneName}${extra}`);
+          const avgUpd = perfFrames > 0 ? perfUpdMs / perfFrames : 0;
+          let updPart = '';
+          if (perfFrames > 0 && avgUpd >= 10) {
+            const parts: string[] = [];
+            for (const k of ['map', 'ev', 'qj', 'pl', 'ss', 'tm', 'ch'] as const) {
+              const v = winUpdProf[k] / perfFrames;
+              if (v >= 0.5) parts.push(`${k}=${v.toFixed(1)}`);
+            }
+            if (parts.length) updPart = ` upd[${parts.join(' ')}]`;
+          }
+          log(`[mz-perf] fps=${fps.toFixed(1)}${split}${updPart} scene=${sceneName}${extra}`);
         }
         perfFrames = 0;
         perfLastLog = now;
@@ -3567,6 +4102,7 @@ export function installMzCompat(
         perfHitchMax = 0;
         perfTexMs = 0;
         hitchDetailsThisWindow = 0;
+        winUpdProf.map = winUpdProf.ev = winUpdProf.qj = winUpdProf.pl = winUpdProf.ss = winUpdProf.tm = winUpdProf.ch = 0;
       }
     };
   }

@@ -55,7 +55,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.9"
+#define SW2RPGMGL_VERSION "0.3.10"
 #endif
 
 namespace {
@@ -169,7 +169,8 @@ std::string wasmCStr(u32 ptr) {
 }
 
 u32 writeWasmCStr(const std::string& s, u32 ptr, u32 maxBytes) {
-  if (!ptr || maxBytes == 0 || ptr + maxBytes > g_inst.w2c_memory.size) return 0;
+  if (!ptr || maxBytes == 0 || !g_inst.w2c_memory.data ||
+      static_cast<uint64_t>(ptr) + static_cast<uint64_t>(maxBytes) > g_inst.w2c_memory.size) return 0;
   size_t copyLen = std::min<size_t>(s.size(), maxBytes - 1);
   if (copyLen > 0) memcpy(wasmPtr(ptr), s.data(), copyLen);
   wasmMem()[ptr + copyLen] = 0;
@@ -201,7 +202,7 @@ u32 staticWasmStr(const char* s) {
   if (it != g_staticStrCache.end()) return it->second;
   u32 len = static_cast<u32>(key.size() + 1);
   u32 p = w2c_woditor_malloc(&g_inst, len);
-  if (p) memcpy(wasmPtr(p), key.c_str(), len);
+  if (p && wasmRange(p, len)) memcpy(wasmPtr(p), key.c_str(), len);
   g_staticStrCache[key] = p;
   return p;
 }
@@ -708,10 +709,10 @@ void shutdownEgl() {
   }
 }
 
-// pixels: w x h RGBA (default: g_uiPixels)
+// pixels: w x h RGBA (default: g_uiPixels). If customTex != 0, binds it without re-uploading.
 void drawOverlayBuffer(int w, int h, float x0Ndc, float y0Ndc, float x1Ndc, float y1Ndc,
-                       const uint32_t* pixels = nullptr) {
-  if (!pixels) pixels = g_uiPixels.data();
+                       const uint32_t* pixels = nullptr, GLuint customTex = 0) {
+  if (!customTex && !pixels) pixels = g_uiPixels.data();
   GLint prevProg = 0, prevArrBuf = 0, prevActTex = 0, prevTex2d = 0, prevVp[4] {};
   GLboolean wasBlend = glIsEnabled(GL_BLEND);
   GLboolean wasDepth = glIsEnabled(GL_DEPTH_TEST);
@@ -736,12 +737,16 @@ void drawOverlayBuffer(int w, int h, float x0Ndc, float y0Ndc, float x1Ndc, floa
   glEnable(GL_BLEND);
   glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-  glBindTexture(GL_TEXTURE_2D, g_uiTex);
-  if (g_uiTexW != w || g_uiTexH != h) {
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    g_uiTexW = w; g_uiTexH = h;
+  if (customTex != 0) {
+    glBindTexture(GL_TEXTURE_2D, customTex);
   } else {
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glBindTexture(GL_TEXTURE_2D, g_uiTex);
+    if (g_uiTexW != w || g_uiTexH != h) {
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+      g_uiTexW = w; g_uiTexH = h;
+    } else {
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    }
   }
 
   const float verts[] = {
@@ -1541,12 +1546,25 @@ void drawMouseCursor(const ViewRect& vr) {
       }
     }
   }
+  static GLuint cursorTex = 0;
+  if (!cursorTex) {
+    glGenTextures(1, &cursorTex);
+    GLint prevTex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    glBindTexture(GL_TEXTURE_2D, cursorTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, CW, CH, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+  }
   if (g_cursorHidden || g_cursorX < 0.0f || g_gameW <= 0 || g_gameH <= 0) return;
   const float sx = (vr.x + g_cursorX * vr.w / g_gameW) * SCREEN_W / static_cast<float>(g_screenW);
   const float sy = (vr.y + g_cursorY * vr.h / g_gameH) * SCREEN_H / static_cast<float>(g_screenH);
   const float x0 = -1.0f + 2.0f * (sx / SCREEN_W), x1 = -1.0f + 2.0f * ((sx + CW) / SCREEN_W);
   const float y1 = 1.0f - 2.0f * (sy / SCREEN_H), y0 = 1.0f - 2.0f * ((sy + CH) / SCREEN_H);
-  drawOverlayBuffer(CW, CH, x0, y0, x1, y1, px.data());
+  drawOverlayBuffer(CW, CH, x0, y0, x1, y1, nullptr, cursorTex);
 }
 int g_pendingF12ReleaseFrames = 0;
 
@@ -2009,6 +2027,13 @@ u64 applyButtonMap(u64 bits) {
 
 // Presses / releases the keyboard keys of the buttons that have one (`held`: the real buttons).
 void updateCustomKeys(u64 held, bool minusPulse) {
+  bool anyBound = !g_buttonKey[kMinusSrc].empty() || !g_customKeyDown.empty();
+  if (!anyBound) {
+    for (int k = 0; k < kButtonMapCount; k++) {
+      if (!g_buttonKey[k].empty()) { anyBound = true; break; }
+    }
+    if (!anyBound) return;
+  }
   std::map<std::string, bool> want;
   for (int k = 0; k < kButtonMapCount; k++) {
     if (!g_buttonKey[k].empty()) want[g_buttonKey[k]] = want[g_buttonKey[k]] || (held & kButtonMapEntries[k].bit);
@@ -2262,6 +2287,12 @@ u32 w2c_env_emscripten_async_wget2_data(struct w2c_env*, u32 urlP, u32, u32,
   if (bytes) {
     u32 sz = static_cast<u32>(bytes->size());
     u32 buf = w2c_woditor_malloc(&g_inst, sz ? sz : 1u);
+    if (!buf || (sz > 0 && !wasmRange(buf, sz))) {
+      logMsg("[wget2] OOM allocating %u bytes for %s", sz, url.c_str());
+      if (buf) w2c_woditor_free(&g_inst, buf);
+      if (onerror) w2c_woditor_dynCall_viiii(&g_inst, onerror, 1, arg, 500, 0);
+      return 1;
+    }
     if (sz > 0) memcpy(wasmPtr(buf), bytes->data(), sz);
     if (onload) w2c_woditor_dynCall_viiii(&g_inst, onload, 1, arg, buf, sz);
     if (freeBuf && buf) w2c_woditor_free(&g_inst, buf);
@@ -2837,16 +2868,20 @@ u32 w2c_wasi__snapshot__preview1_fd_seek(struct w2c_wasi__snapshot__preview1*,
   if (it == g_fds.end()) return 8;
   int64_t delta = static_cast<int64_t>(offset);
   if (it->second.isDir) {
-    if (whence == 0) it->second.pos = delta;
-    else if (whence == 1) it->second.pos += delta;
-    writeWasmU64(newOffP, static_cast<uint64_t>(std::max<int64_t>(0, it->second.pos)));
+    int64_t next = it->second.pos;
+    if (whence == 0) next = delta;
+    else if (whence == 1) next += delta;
+    it->second.pos = std::max<int64_t>(0, next);
+    writeWasmU64(newOffP, static_cast<uint64_t>(it->second.pos));
     return 0;
   }
   const size_t fsz = fdBytes(it->second).size();
-  if (whence == 0) it->second.pos = delta;
-  else if (whence == 1) it->second.pos += delta;
-  else if (whence == 2) it->second.pos = static_cast<int64_t>(fsz) + delta;
-  writeWasmU64(newOffP, static_cast<uint64_t>(std::max<int64_t>(0, it->second.pos)));
+  int64_t next = it->second.pos;
+  if (whence == 0) next = delta;
+  else if (whence == 1) next += delta;
+  else if (whence == 2) next = static_cast<int64_t>(fsz) + delta;
+  it->second.pos = std::max<int64_t>(0, next);
+  writeWasmU64(newOffP, static_cast<uint64_t>(it->second.pos));
   return 0;
 }
 
@@ -2980,7 +3015,9 @@ void w2c_env_glBindBuffer(struct w2c_env*, u32 target, u32 buf) {
   glBindBuffer(target, buf);
 }
 void w2c_env_glBindFramebuffer(struct w2c_env*, u32 target, u32 fbo) {
-  g_wasmFbo = fbo;
+  if (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) {
+    g_wasmFbo = fbo;
+  }
   glBindFramebuffer(target, fbo == 0 ? g_gameFbo : fbo);
 }
 void w2c_env_glBindRenderbuffer(struct w2c_env*, u32 target, u32 rbo) { glBindRenderbuffer(target, rbo); }
@@ -3006,6 +3043,7 @@ u32 w2c_env_glCreateProgram(struct w2c_env*) { return glCreateProgram(); }
 u32 w2c_env_glCreateShader(struct w2c_env*, u32 type) { return glCreateShader(type); }
 void w2c_env_glCullFace(struct w2c_env*, u32 mode) { glCullFace(mode); }
 void w2c_env_glDeleteBuffers(struct w2c_env*, u32 n, u32 ptr) {
+  if (n == 0 || !wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(GLuint))) return;
   const auto* ids = reinterpret_cast<const GLuint*>(wasmPtr(ptr));
   for (u32 i = 0; i < n; i++) {
     if (ids[i] == g_wasmArrayBuf) g_wasmArrayBuf = 0;
@@ -3014,6 +3052,7 @@ void w2c_env_glDeleteBuffers(struct w2c_env*, u32 n, u32 ptr) {
   glDeleteBuffers(static_cast<GLsizei>(n), ids);
 }
 void w2c_env_glDeleteFramebuffers(struct w2c_env*, u32 n, u32 ptr) {
+  if (n == 0 || !wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(GLuint))) return;
   const auto* ids = reinterpret_cast<const GLuint*>(wasmPtr(ptr));
   for (u32 i = 0; i < n; i++) {
     if (ids[i] == g_wasmFbo) g_wasmFbo = 0;
@@ -3425,11 +3464,11 @@ int main(int argc, char* argv[]) {
 
   logMsg("[wasm2c] Calling __wasm_call_ctors + main(0, 0) (mem=%llu MiB)...",
          static_cast<unsigned long long>(g_inst.w2c_memory.size / (1024 * 1024)));
-  w2c_woditor_0x5F_wasm_call_ctors(&g_inst);
 
   g_hasTopJmp = true;
   int bootJmp = setjmp(g_topJmp);
   if (bootJmp == 0) {
+    w2c_woditor_0x5F_wasm_call_ctors(&g_inst);
     w2c_woditor_main(&g_inst, 0, 0);
   } else if (bootJmp == JMP_MAIN_LOOP_UNWIND) {
     logMsg("[wasm2c] Main loop registered (fn=%u); entering 60 Hz Switch 2 frame loop", g_mainLoopFn);

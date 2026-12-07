@@ -793,6 +793,8 @@ void nx_canvas_rotate_hue(const FunctionCallbackInfo<Value> &info) {
 		return;
 	}
 	const float offset6 = (float)(off / 60.0);
+	if (c->surface)
+		c->surface->notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);
 	uint8_t *px = c->data;
 	const size_t n = (size_t)c->width * (size_t)c->height;
 	for (size_t i = 0; i < n; ++i) {
@@ -832,6 +834,128 @@ void nx_canvas_rotate_hue(const FunctionCallbackInfo<Value> &info) {
 }
 """
         s = s.replace(anchor, helpers + anchor)
+        changed = True
+
+    if "void nx_canvas_rotate_hue(" in s and "c->surface->notifyContentWillChange" not in s:
+        rh_old = "\tconst float offset6 = (float)(off / 60.0);\n\tuint8_t *px = c->data;\n"
+        if rh_old in s:
+            s = s.replace(
+                rh_old,
+                "\tconst float offset6 = (float)(off / 60.0);\n"
+                "\tif (c->surface)\n"
+                "\t\tc->surface->notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);\n"
+                "\tuint8_t *px = c->data;\n",
+            )
+            changed = True
+
+    if "void nx_canvas_tint_rect(" not in s:
+        anchor = "size_t nx_text_stats(double *out, size_t n) {"
+        assert s.count(anchor) == 1, ("canvas.cc tint_rect", s.count(anchor))
+        tint_helper = """// Fast single-pass MV Sprite._executeTint directly on premultiplied BGRA8 raster canvases.
+// Replaces 3-7 Skia software composite passes (copy, saturation, lighter, difference, source-atop,
+// destination-in) with a single per-pixel pass. Returns false if either canvas is GPU-backed or OOB.
+void nx_canvas_tint_rect(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	if (info.Length() < 14) {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+	nx_canvas_t *src = nx_get_canvas(iso, info[0]);
+	nx_canvas_t *dst = nx_get_canvas(iso, info[1]);
+	if (!src || !dst || src->gpu || dst->gpu || src->surface_dirty || dst->surface_dirty ||
+	    !src->data || !dst->data) {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+	double args[12];
+	if (!get_doubles(info, args, 12, 2)) {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+	const int sx = (int)args[0], sy = (int)args[1], w = (int)args[2], h = (int)args[3];
+	if (w <= 0 || h <= 0 || sx < 0 || sy < 0 ||
+	    (uint64_t)sx + (uint64_t)w > (uint64_t)src->width ||
+	    (uint64_t)sy + (uint64_t)h > (uint64_t)src->height ||
+	    (uint64_t)w > (uint64_t)dst->width || (uint64_t)h > (uint64_t)dst->height) {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+	const float tR = (float)args[4], tG = (float)args[5], tB = (float)args[6];
+	const float gray = args[7] > 0.0 ? (args[7] > 255.0 ? 1.0f : (float)(args[7] / 255.0)) : 0.0f;
+	const float cR = args[8] > 0.0 ? (args[8] > 255.0 ? 255.0f : (float)args[8]) : 0.0f;
+	const float cG = args[9] > 0.0 ? (args[9] > 255.0 ? 255.0f : (float)args[9]) : 0.0f;
+	const float cB = args[10] > 0.0 ? (args[10] > 255.0 ? 255.0f : (float)args[10]) : 0.0f;
+	const float cA = args[11] > 0.0 ? (args[11] > 255.0 ? 1.0f : (float)(args[11] / 255.0)) : 0.0f;
+	const float invCA = 1.0f - cA;
+	if (dst->surface)
+		dst->surface->notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);
+	const size_t srcStride = (size_t)src->width * 4;
+	const size_t dstStride = (size_t)dst->width * 4;
+	for (int row = 0; row < h; ++row) {
+		const uint8_t *sp = src->data + (size_t)(sy + row) * srcStride + (size_t)sx * 4;
+		uint8_t *dp = dst->data + (size_t)row * dstStride;
+		for (int col = 0; col < w; ++col, sp += 4, dp += 4) {
+			const uint32_t a = sp[3];
+			if (a == 0) {
+				dp[0] = dp[1] = dp[2] = dp[3] = 0;
+				continue;
+			}
+			float b, g, r;
+			if (a == 255) {
+				b = (float)sp[0]; g = (float)sp[1]; r = (float)sp[2];
+			} else {
+				const float invA = 255.0f / (float)a;
+				b = (float)sp[0] * invA; if (b > 255.0f) b = 255.0f;
+				g = (float)sp[1] * invA; if (g > 255.0f) g = 255.0f;
+				r = (float)sp[2] * invA; if (r > 255.0f) r = 255.0f;
+			}
+			if (gray > 0.0f) {
+				const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+				r += (luma - r) * gray;
+				g += (luma - g) * gray;
+				b += (luma - b) * gray;
+			}
+			r += tR; if (r < 0.0f) r = 0.0f; else if (r > 255.0f) r = 255.0f;
+			g += tG; if (g < 0.0f) g = 0.0f; else if (g > 255.0f) g = 255.0f;
+			b += tB; if (b < 0.0f) b = 0.0f; else if (b > 255.0f) b = 255.0f;
+			if (cA > 0.0f) {
+				r = r * invCA + cR * cA;
+				g = g * invCA + cG * cA;
+				b = b * invCA + cB * cA;
+			}
+			if (a == 255) {
+				dp[0] = (uint8_t)(b + 0.5f);
+				dp[1] = (uint8_t)(g + 0.5f);
+				dp[2] = (uint8_t)(r + 0.5f);
+				dp[3] = 255;
+			} else {
+				const float fa = (float)a * (1.0f / 255.0f);
+				dp[0] = (uint8_t)(b * fa + 0.5f);
+				dp[1] = (uint8_t)(g * fa + 0.5f);
+				dp[2] = (uint8_t)(r * fa + 0.5f);
+				dp[3] = (uint8_t)a;
+			}
+		}
+	}
+	info.GetReturnValue().Set(true);
+}
+
+void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info) {
+	nx_canvas_context_2d_measure_text_width(info);
+}
+"""
+        s = s.replace(anchor, tint_helper + anchor)
+        changed = True
+
+    if "void nx_canvas_measure_text_width(" not in s:
+        anchor = "size_t nx_text_stats(double *out, size_t n) {"
+        assert s.count(anchor) == 1, ("canvas.cc measure_text_width export", s.count(anchor))
+        s = s.replace(
+            anchor,
+            "void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info) {\n"
+            "\tnx_canvas_context_2d_measure_text_width(info);\n"
+            "}\n\n" + anchor,
+        )
         changed = True
 
     # Scale canvas external-memory reporting to 1/8th if full buf_size was reported
@@ -899,6 +1023,31 @@ void nx_canvas_rotate_hue(const FunctionCallbackInfo<Value> &info) {
 };""",
             )
             w_changed = True
+            # Also switch apply_unpack_emulation / tex_image_2d_common / tex_image_2d_source_common
+            # from std::vector::resize (zero-fill) to st->ensure_scratch().
+            s = s.replace(
+                "                                      GLenum format, GLenum type,\n"
+                "                                      std::vector<uint8_t> &tmp) {",
+                "                                      GLenum format, GLenum type) {",
+            )
+            s = s.replace(
+                "\ttmp.resize(stride * height);\n",
+                "\tsize_t total_bytes = stride * height;\n"
+                "\tuint8_t *tmp = st->ensure_scratch(total_bytes);\n"
+                "\tif (!tmp)\n\t\treturn src;\n",
+            )
+            s = s.replace("tmp.data()", "tmp")
+            s = s.replace("\tstd::vector<uint8_t> tmp;\n", "")
+            s = s.replace("bpp, format, type, tmp);", "bpp, format, type);")
+            s = s.replace(
+                "\tst->scratch_buf.resize(total);\n",
+                "\tuint8_t *scratch = st->ensure_scratch(total);\n"
+                "\tif (!scratch) {\n\t\tinfo.GetReturnValue().Set(false);\n\t\treturn;\n\t}\n",
+            )
+            s = s.replace("st->scratch_buf.data()", "scratch")
+    if "\t\t*ptr = tmp;\n" in s:
+        s = s.replace("\t\t*ptr = tmp;\n", "\t\t*ptr = tmp.data();\n")
+        w_changed = True
     if "st->scratch_buf" in s and "st->scratch_small_uploads = 0;" not in s.split("nx_webgl_exit")[1]:
         s = s.replace(
             "void nx_webgl_exit(void) {\n\tif (!st)\n\t\treturn;\n\twebgl_teardown_egl();\n",
@@ -911,29 +1060,23 @@ void nx_canvas_rotate_hue(const FunctionCallbackInfo<Value> &info) {
             "\t}\n",
         )
         w_changed = True
-    if w_changed:
-        # Also switch apply_unpack_emulation / tex_image_2d_common / tex_image_2d_source_common
-        # from std::vector::resize (zero-fill) to st->ensure_scratch().
-        s = s.replace(
-            "                                      GLenum format, GLenum type,\n"
-            "                                      std::vector<uint8_t> &tmp) {",
-            "                                      GLenum format, GLenum type) {",
+    if "if (st->ctx)\n\t\t\tglFinish();" not in s and "void webgl_teardown_egl() {" in s:
+        old_teardown = (
+            "void webgl_teardown_egl() {\n"
+            "\tif (st && st->dpy) {\n"
+            "\t\teglMakeCurrent(st->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);\n"
         )
-        s = s.replace(
-            "\ttmp.resize(stride * height);\n",
-            "\tsize_t total_bytes = stride * height;\n"
-            "\tuint8_t *tmp = st->ensure_scratch(total_bytes);\n"
-            "\tif (!tmp)\n\t\treturn src;\n",
-        )
-        s = s.replace("tmp.data()", "tmp")
-        s = s.replace("\tstd::vector<uint8_t> tmp;\n", "")
-        s = s.replace("bpp, format, type, tmp);", "bpp, format, type);")
-        s = s.replace(
-            "\tst->scratch_buf.resize(total);\n",
-            "\tuint8_t *scratch = st->ensure_scratch(total);\n"
-            "\tif (!scratch) {\n\t\tinfo.GetReturnValue().Set(false);\n\t\treturn;\n\t}\n",
-        )
-        s = s.replace("st->scratch_buf.data()", "scratch")
+        if old_teardown in s:
+            s = s.replace(
+                old_teardown,
+                "void webgl_teardown_egl() {\n"
+                "\tif (st && st->dpy) {\n"
+                "\t\tif (st->ctx)\n"
+                "\t\t\tglFinish();\n"
+                "\t\teglMakeCurrent(st->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);\n",
+                1,
+            )
+            w_changed = True
 
     if "vdivq_f32(v255, af)" not in s and "convert_bgra_premul_to_gl" in s:
         old_neon = (
@@ -988,15 +1131,50 @@ void nx_canvas_rotate_hue(const FunctionCallbackInfo<Value> &info) {
         p.write_text(s, encoding="utf-8", newline="\n")
         print("[patched] webgl.cc (perf v0.3.9)")
 
-    # 4. image.cc: avoid reporting full decoded RGBA bytes to V8 external memory
+    # 4. image.cc: scale decoded RGBA bytes to 1/8th for V8 external memory (like canvas.cc)
+    # so V8 GC still feels pressure on image-heavy games without thrashing on every decode.
     p = SRC / "image.cc"
     s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
-    if "AdjustAmountOfExternalAllocatedMemory" in s:
+    if "AdjustAmountOfExternalAllocatedMemory" in s and "/* switch2 1/8 */" not in s:
         import re
-        s2 = re.sub(r"\t+[^\n]*AdjustAmountOfExternalAllocatedMemory[^\n]*\n", "", s)
+        s2 = re.sub(
+            r"AdjustAmountOfExternalAllocatedMemory\(([^)]+)\)",
+            r"AdjustAmountOfExternalAllocatedMemory((/* switch2 1/8 */ (\1)) >> 3)",
+            s,
+        )
         if s2 != s:
             p.write_text(s2, encoding="utf-8", newline="\n")
-            print("[patched] image.cc (removed V8 external memory thrashing)")
+            print("[patched] image.cc (scaled V8 external memory to 1/8th)")
+
+    # 5. main.cc: clear global text/outline caches before FT_Done_FreeType and
+    # horizon_mman_teardown() so their destructors do not free large maps after main() returns.
+    p = SRC / "main.cc"
+    s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    m_changed = False
+    if "\tstruct hb_font_t;\n\textern void nx_text_font_gone(hb_font_t *hb, uint32_t typeface_id);\n" in s:
+        s = s.replace(
+            "\tstruct hb_font_t;\n\textern void nx_text_font_gone(hb_font_t *hb, uint32_t typeface_id);\n",
+            "",
+        )
+        m_changed = True
+    if "void nx_text_font_gone(hb_font_t *hb, uint32_t typeface_id);" not in s and "int main(" in s:
+        s = s.replace(
+            "int main(",
+            "struct hb_font_t;\nvoid nx_text_font_gone(hb_font_t *hb, uint32_t typeface_id);\n\nint main(",
+            1,
+        )
+        m_changed = True
+    if "nx_text_font_gone(nullptr, 0);" not in s and "FT_Done_FreeType(nx_ctx->ft_library);" in s:
+        s = s.replace(
+            "\tif (nx_ctx->ft_library) {\n\t\tFT_Done_FreeType(nx_ctx->ft_library);\n\t}\n",
+            "\tnx_text_font_gone(nullptr, 0);\n"
+            "\tif (nx_ctx->ft_library) {\n\t\tFT_Done_FreeType(nx_ctx->ft_library);\n\t}\n",
+            1,
+        )
+        m_changed = True
+    if m_changed:
+        p.write_text(s, encoding="utf-8", newline="\n")
+        print("[patched] main.cc (clear text cache before exit)")
 
 
 patch_perf_v039()

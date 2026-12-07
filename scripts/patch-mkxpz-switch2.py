@@ -232,9 +232,15 @@ static bool isValidUtf8Bytes(const char *s, size_t len) {
 		} else if ((c & 0xF0) == 0xE0) {
 			if (i + 2 >= len || ((unsigned char)s[i + 1] & 0xC0) != 0x80 || ((unsigned char)s[i + 2] & 0xC0) != 0x80)
 				return false;
+			unsigned char c1 = (unsigned char)s[i + 1];
+			if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0))
+				return false;
 			i += 3;
 		} else if ((c & 0xF8) == 0xF0) {
 			if (i + 3 >= len || ((unsigned char)s[i + 1] & 0xC0) != 0x80 || ((unsigned char)s[i + 2] & 0xC0) != 0x80 || ((unsigned char)s[i + 3] & 0xC0) != 0x80)
+				return false;
+			unsigned char c1 = (unsigned char)s[i + 1];
+			if (c > 0xF4 || (c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90))
 				return false;
 			i += 4;
 		} else {
@@ -245,6 +251,10 @@ static bool isValidUtf8Bytes(const char *s, size_t len) {
 }
 
 static void normalizeRgssEntryName(char *nameBuf, uint32_t &nameLen, size_t bufCap) {
+	if (bufCap == 0)
+		return;
+	if (nameLen >= bufCap)
+		nameLen = (uint32_t)(bufCap - 1);
 	bool hasHigh = false;
 	for (uint32_t i = 0; i < nameLen; ++i) {
 		if ((unsigned char)nameBuf[i] >= 0x80) {
@@ -271,16 +281,16 @@ static void normalizeRgssEntryName(char *nameBuf, uint32_t &nameLen, size_t bufC
 			nameBuf[i] = '/';
 	}
 	nameBuf[nameLen] = '\\0';
-	iconv_t cd = iconv_open("UTF-8", "CP932");
+	static iconv_t cd = iconv_open("UTF-8", "CP932");
 	if (cd == (iconv_t)-1)
 		return;
+	iconv(cd, nullptr, nullptr, nullptr, nullptr);
 	char outBuf[512];
 	char *inPtr = nameBuf;
 	size_t inLeft = nameLen;
 	char *outPtr = outBuf;
 	size_t outLeft = sizeof(outBuf) - 1;
 	size_t res = iconv(cd, &inPtr, &inLeft, &outPtr, &outLeft);
-	iconv_close(cd);
 	if (res != (size_t)-1 && inLeft == 0) {
 		size_t outLen = (sizeof(outBuf) - 1) - outLeft;
 		if (outLen < bufCap) {
@@ -793,12 +803,12 @@ def patch_audio_missing_graceful() -> None:
         [
             (
                 '#include "exception.h"\n',
-                '#include "exception.h"\n#include "debugwriter.h"\n#include <unordered_set>\n// [switch2-audio-graceful-v2]\nstatic std::unordered_set<std::string> missingAudioStreams;\n',
+                '#include "exception.h"\n#include "debugwriter.h"\n#include <mutex>\n#include <unordered_set>\n// [switch2-audio-graceful-v2]\nstatic std::mutex missingAudioStreamsMut;\nstatic std::unordered_set<std::string> missingAudioStreams;\nstatic bool isMissingAudioStream(const std::string &f) { std::lock_guard<std::mutex> g(missingAudioStreamsMut); return missingAudioStreams.count(f) != 0; }\nstatic void markMissingAudioStream(const std::string &f) { std::lock_guard<std::mutex> g(missingAudioStreamsMut); missingAudioStreams.insert(f); }\n',
             ),
             (
                 "                       double offset)\n{\n	finiFadeOutInt();\n\n	lockStream();\n",
                 "                       double offset)\n{\n	finiFadeOutInt();\n\n	lockStream();\n"
-                "	if (missingAudioStreams.count(filename)) {\n"
+                "	if (isMissingAudioStream(filename)) {\n"
                 "		unlockStream();\n"
                 "		return;\n"
                 "	}\n",
@@ -812,7 +822,7 @@ def patch_audio_missing_graceful() -> None:
                 "		catch (const Exception &e)\n"
                 "		{\n"
                 "			if (e.type == Exception::NoFileError) {\n"
-                "				missingAudioStreams.insert(filename);\n"
+                "				markMissingAudioStream(filename);\n"
                 "				unlockStream();\n"
                 "				Debug() << \"[audio] Skipping missing audio stream:\" << filename;\n"
                 "				return;\n"
@@ -5029,7 +5039,7 @@ def patch_gc_exists_rtp() -> None:
                 "    // [switch2-ruby-gc-params] fewer full GCs in big games (read by ruby_options below)\n"
                 "#ifdef __SWITCH__\n"
                 "    setenv(\"RUBY_GC_HEAP_INIT_SLOTS\", \"600000\", 0);\n"
-                "    setenv(\"RUBY_GC_HEAP_FREE_SLOTS\", \"40000\", 0);\n"
+                "    setenv(\"RUBY_GC_HEAP_FREE_SLOTS\", \"100000\", 0);\n"
                 "    setenv(\"RUBY_GC_MALLOC_LIMIT\", \"67108864\", 0);\n"
                 "    setenv(\"RUBY_GC_MALLOC_LIMIT_MAX\", \"134217728\", 0);\n"
                 "    setenv(\"RUBY_GC_OLDMALLOC_LIMIT\", \"134217728\", 0);\n"
@@ -5320,7 +5330,7 @@ struct SW2AsyncOpenHandler : FileSystem::OpenHandler
                 "\tfiniFadeOutInt();\n"
                 "\n"
                 "\tlockStream();\n"
-                "\tif (missingAudioStreams.count(filename)) {\n"
+                "\tif (isMissingAudioStream(filename)) {\n"
                 "\t\tunlockStream();\n"
                 "\t\treturn;\n"
                 "\t}\n",
@@ -5379,16 +5389,16 @@ void AudioStream::play(const std::string &filename,
 	/* [switch2-audio-async-fade] A running fade-out is ended without waiting for its thread (it sleeps
 	 * between steps and then stops the old stream: 10-20 ms). The old track is muted at once; the worker
 	 * joins the thread and switches the stream. */
+	lockStream();
 	if (fade.thread)
 	{
-		lockStream();
 		fade.reqTerm.set();
 		asyncZombies.push_back(fade.thread);
 		fade.thread = 0;
 		setVolume(FadeOut, 0);
 		asyncMutedOld = true;
-		unlockStream();
 	}
+	unlockStream();
 	if (fadeIn.thread)
 	{
 		fadeIn.rqFini.set();
@@ -5400,7 +5410,7 @@ void AudioStream::play(const std::string &filename,
 	float _pitch  = clamp<int>(pitch, 50, 150) / 100.0f;
 
 	lockStream();
-	if (missingAudioStreams.count(filename)) {
+	if (isMissingAudioStream(filename)) {
 		stopMutedOldLocked();
 		unlockStream();
 		return;
@@ -5430,8 +5440,8 @@ void AudioStream::play(const std::string &filename,
 	catch (const Exception &e)
 	{
 		if (e.type == Exception::NoFileError) {
+			markMissingAudioStream(filename);
 			lockStream();
-			missingAudioStreams.insert(filename);
 			stopMutedOldLocked();
 			unlockStream();
 			Debug() << "[audio] Skipping missing audio stream:" << filename;
@@ -6675,8 +6685,10 @@ def patch_switch2_perf_v0310() -> None:
             (
                 "    setenv(\"RUBY_GC_OLDMALLOC_LIMIT_GROWTH_FACTOR\", \"1.5\", 0);\n",
                 "    setenv(\"RUBY_GC_OLDMALLOC_LIMIT_GROWTH_FACTOR\", \"1.5\", 0);\n"
-                "    // [switch2-ruby-gc-params-v2] fewer major GCs over 1-3M live objects\n"
-                "    setenv(\"RUBY_GC_HEAP_OLDOBJECT_LIMIT_FACTOR\", \"2.5\", 0);\n",
+                "    // [switch2-ruby-gc-params-v2] fewer major & minor GCs over 1-3M live objects\n"
+                "    setenv(\"RUBY_GC_HEAP_OLDOBJECT_LIMIT_FACTOR\", \"2.5\", 0);\n"
+                "    setenv(\"RUBY_GC_HEAP_FREE_SLOTS_MIN_RATIO\", \"0.50\", 0);\n"
+                "    setenv(\"RUBY_GC_HEAP_FREE_SLOTS_MAX_RATIO\", \"0.75\", 0);\n",
             ),
         ],
     )
@@ -6813,6 +6825,12 @@ def patch_switch2_perf_v0310() -> None:
                 "{\n"
                 "\tif (asyncEnabled)\n"
                 "\t{\n"
+                "\t\tif (fadeIn.thread)\n"
+                "\t\t{\n"
+                "\t\t\tfadeIn.rqFini.set();\n"
+                "\t\t\tSDL_WaitThread(fadeIn.thread, 0);\n"
+                "\t\t\tfadeIn.thread = 0;\n"
+                "\t\t}\n"
                 "\t\tlockStream();\n"
                 "\t\tif (fade.thread)\n"
                 "\t\t{\n"
@@ -6848,7 +6866,8 @@ def patch_switch2_perf_v0310() -> None:
     )
 
 
-    # 5. Native Sprite#sw2_set_pos(x, y) to halve Ruby->C++ calls in TilemapRenderer#refresh_tile_coordinates.
+    # 5. Native Sprite#sw2_set_pos(x, y), sw2_set_pos_z(x, y, z), sw2_set_z_if_changed(z)
+    # to cut Ruby->C++ calls and avoid @sw2_z ivar lookups in TilemapRenderer / CustomTilemap.
     patch_file(
         "binding/sprite-binding.cpp",
         "// [switch2-sprite-set-pos]",
@@ -6856,7 +6875,10 @@ def patch_switch2_perf_v0310() -> None:
             (
                 "    INIT_PROP_BIND(Sprite, X, \"x\");\n",
                 "    INIT_PROP_BIND(Sprite, X, \"x\");\n"
-                "    _rb_define_method(klass, \"sw2_set_pos\", spriteSw2SetPos); // [switch2-sprite-set-pos]\n",
+                "    _rb_define_method(klass, \"sw2_set_pos\", spriteSw2SetPos); // [switch2-sprite-set-pos]\n"
+                "    _rb_define_method(klass, \"sw2_set_pos_z\", spriteSw2SetPosZ);\n"
+                "    _rb_define_method(klass, \"sw2_set_z_if_changed\", spriteSw2SetZIfChanged);\n"
+                "    _rb_define_method(klass, \"sw2_set_tile\", spriteSw2SetTile);\n",
             ),
             (
                 "void spriteBindingInit() {\n",
@@ -6867,6 +6889,47 @@ def patch_switch2_perf_v0310() -> None:
                 "    rb_get_args(argc, argv, \"ii\", &x, &y);\n"
                 "    Sprite *s = getPrivateData<Sprite>(self);\n"
                 "    GFX_GUARD_EXC( s->setX(x); s->setY(y); );\n"
+                "    return Qnil;\n"
+                "}\n\n"
+                "RB_METHOD(spriteSw2SetPosZ)\n"
+                "{\n"
+                "    int x, y, z;\n"
+                "    rb_get_args(argc, argv, \"iii\", &x, &y, &z);\n"
+                "    Sprite *s = getPrivateData<Sprite>(self);\n"
+                "    GFX_GUARD_EXC(\n"
+                "        s->setX(x);\n"
+                "        s->setY(y);\n"
+                "        if (s->getZ() != z) s->setZ(z);\n"
+                "    );\n"
+                "    return Qnil;\n"
+                "}\n\n"
+                "RB_METHOD(spriteSw2SetZIfChanged)\n"
+                "{\n"
+                "    int z;\n"
+                "    rb_get_args(argc, argv, \"i\", &z);\n"
+                "    Sprite *s = getPrivateData<Sprite>(self);\n"
+                "    GFX_GUARD_EXC( if (s->getZ() != z) s->setZ(z); );\n"
+                "    return Qnil;\n"
+                "}\n\n"
+                "RB_METHOD(spriteSw2SetTile)\n"
+                "{\n"
+                "    VALUE bmpObj;\n"
+                "    int sw, sh;\n"
+                "    double zx, zy;\n"
+                "    rb_get_args(argc, argv, \"oiiff\", &bmpObj, &sw, &sh, &zx, &zy);\n"
+                "    Sprite *s = getPrivateData<Sprite>(self);\n"
+                "    Bitmap *b = NIL_P(bmpObj) ? 0 : getPrivateDataCheck<Bitmap>(bmpObj, BitmapType);\n"
+                "    GFX_GUARD_EXC(\n"
+                "        if (s->getBitmap() != b) {\n"
+                "            rb_iv_set(self, \"bitmap\", bmpObj);\n"
+                "            s->setBitmap(b);\n"
+                "        }\n"
+                "        Rect &r = s->getSrcRect();\n"
+                "        if (r.x != 0 || r.y != 0 || r.width != sw || r.height != sh)\n"
+                "            r.set(0, 0, sw, sh);\n"
+                "        if (s->getZoomX() != zx) s->setZoomX(zx);\n"
+                "        if (s->getZoomY() != zy) s->setZoomY(zy);\n"
+                "    );\n"
                 "    return Qnil;\n"
                 "}\n\n"
                 "void spriteBindingInit() {\n",

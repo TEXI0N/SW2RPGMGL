@@ -77,14 +77,30 @@ function buttonsFor(mode: StickMouseMode) {
   };
 }
 
+const EMPTY_PAD_BTN = Object.freeze({ pressed: false, touched: false, value: 0 });
+const usedButtonsCache = new Map<string, Set<number>>();
+
+function usedButtonsFor(mode: StickMouse['mode']): Set<number> {
+  let s = usedButtonsCache.get(mode);
+  if (!s) {
+    const b = buttonsFor(mode);
+    s = new Set([...b.click, ...b.right, ...b.speed, ...b.hide]);
+    usedButtonsCache.set(mode, s);
+  }
+  return s;
+}
+
 /** A copy of `pad` without what the pointer uses (its buttons and, for the left stick, the stick). */
 export function maskGamepadForMouse(sm: StickMouse, pad: any): any {
   if (sm.mode === 'off' || !pad) return pad;
   const b = buttonsFor(sm.mode);
-  const used = new Set([...b.click, ...b.right, ...b.speed, ...b.hide]);
-  const buttons = Array.from(pad.buttons ?? [], (btn: any, i: number) =>
-    used.has(i) ? { pressed: false, touched: false, value: 0 } : btn);
-  const axes = Array.from(pad.axes ?? [], (v: any, i: number) => (i === b.ax || i === b.ay ? 0 : v));
+  const used = usedButtonsFor(sm.mode);
+  const srcBtns = pad.buttons ?? [];
+  const buttons = new Array(srcBtns.length);
+  for (let i = 0; i < srcBtns.length; i++) buttons[i] = used.has(i) ? EMPTY_PAD_BTN : srcBtns[i];
+  const srcAxes = pad.axes ?? [];
+  const axes = new Array(srcAxes.length);
+  for (let i = 0; i < srcAxes.length; i++) axes[i] = (i === b.ax || i === b.ay) ? 0 : srcAxes[i];
   return {
     id: pad.id, index: pad.index, connected: pad.connected, mapping: pad.mapping, timestamp: pad.timestamp,
     buttons, axes,
@@ -151,7 +167,7 @@ export function releaseStickMouse(sm: StickMouse, TouchInput: any): void {
   sm.right = false;
 }
 
-const joycon = { opened: false, ready: false };
+const joycon = { opened: false, ready: false, buf: new Int32Array(8) };
 
 /**
  * Pointer position from the Joy-Con 2 mouse sensor (game coordinates) and how many new samples came since the
@@ -174,7 +190,7 @@ function readJoyConMouse(gw: number, gh: number): { x: number; y: number; fresh:
   }
   if (!joycon.ready) return null;
   let s: Int32Array | null = null;
-  try { s = n.nmouseRead(Math.round(gw), Math.round(gh)); } catch { s = null; }
+  try { s = n.nmouseRead(Math.round(gw), Math.round(gh), joycon.buf); } catch { s = null; }
   if (!s) return null;
   if (s[0] < 0) return null;
   return { x: Math.max(0, Math.min(gw - 1, s[0])), y: Math.max(0, Math.min(gh - 1, s[1])), fresh: s[5] };

@@ -43,6 +43,8 @@ cmp_start = src.find("#define DEFINE_ATOMIC_CMP_XCHG(name, t1, t2)")
 if cmp_start < 0:
     sys.exit(f"[patch-wasm2c-atomics] ERROR: DEFINE_ATOMIC_CMP_XCHG not found in {path}")
 shared_start = src.find("name##_shared", cmp_start)
+if shared_start < 0:
+    sys.exit(f"[patch-wasm2c-atomics] ERROR: name##_shared not found after DEFINE_ATOMIC_CMP_XCHG in {path}")
 body = src[cmp_start:shared_start]
 if "return (t1)expected_wrapped;" in body:
     body = body.replace("return (t1)expected_wrapped;", "return (t1)ret;              ", 1)

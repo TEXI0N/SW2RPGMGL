@@ -5,7 +5,7 @@
 # --- Structured MKXP-Z diagnostic summary written to sdmc:/switch/SW2RPGMGL/log/mkxpz.log at boot
 begin
 	module SW2Diag
-		VERSION = "0.3.9"
+		VERSION = "0.3.10"
 		RGSS_NAMES = {
 			1 => "RPG Maker XP (RGSS1)",
 			2 => "RPG Maker VX (RGSS2)",
@@ -202,8 +202,9 @@ end
 	c.singleton_class.send(:alias_method, :exists?, :exist?) if !c.respond_to?(:exists?) && c.respond_to?(:exist?)
 end
 SW2PathFix.wrap(File, [:open, :new, :exist?, :exists?, :file?, :directory?, :size, :size?, :zero?,
-	:readable?, :writable?, :read, :readlines, :binread, :foreach, :mtime, :atime, :ctime, :stat, :lstat])
-SW2PathFix.wrap(File, [:delete, :unlink, :rename, :binwrite, :write, :utime], true)
+	:readable?, :writable?, :read, :readlines, :binread, :foreach, :mtime, :atime, :ctime, :stat, :lstat,
+	:binwrite, :write])
+SW2PathFix.wrap(File, [:delete, :unlink, :rename, :utime], true)
 SW2PathFix.wrap(Dir, [:mkdir, :exist?, :exists?, :entries, :glob, :[], :rmdir, :delete, :unlink, :chdir,
 	:foreach, :children, :each_child, :empty?])
 SW2PathFix.wrap(FileTest, [:exist?, :exists?, :file?, :directory?, :size, :size?, :zero?])
@@ -277,8 +278,7 @@ module Kernel
 	private :open
 	module_function :open
 end
-SW2PathFix.wrap(IO, [:read, :readlines, :foreach, :binread, :sysopen])
-SW2PathFix.wrap(IO, [:write, :binwrite], true)
+SW2PathFix.wrap(IO, [:read, :readlines, :foreach, :binread, :sysopen, :write, :binwrite])
 
 # --- Ruby 1.8 semantics XP (RGSS1) scripts rely on (same as the official mkxp ruby18_comp.rb).
 if defined?(RPG::Cache)
@@ -514,14 +514,15 @@ module SW2ExistCache
 
 	def self.get(kind, path)
 		return yield unless path.is_a?(String) && PATH.match?(path)
-		key = norm(path)
+		rel = norm(path)
+		key = "#{Dir.pwd}\0#{rel}"
 		h = @cache[kind]
 		v = h[key]
 		return v unless v.nil?
 		# Fast path: consult C++ pathCache (O(1) positive + negative) for unmodified Graphics/Audio paths
 		# instead of hitting the SD card with POSIX stat() on every battle/cry/overworld check.
 		if (kind == :exist || kind == :file) && !@written[key] && defined?(System) && System.respond_to?(:file_exist?)
-			ce = System.file_exist?(key)
+			ce = System.file_exist?(rel)
 			if ce == false
 				h[key] = false
 				return false
@@ -542,7 +543,7 @@ module SW2ExistCache
 	def self.invalidate(path)
 		if path.is_a?(String)
 			return unless PATH.match?(path)
-			key = norm(path)
+			key = "#{Dir.pwd}\0#{norm(path)}"
 			@written[key] = true
 			@cache.each_value { |h| h.delete(key) }
 		else

@@ -914,17 +914,23 @@ module SW2FastTilemap
 
 		if tr.const_defined?(:DISPLAY_TILE_HEIGHT)
 			th = tr::DISPLAY_TILE_HEIGHT
+			has_set_z = Sprite.method_defined?(:sw2_set_z_if_changed)
+			ts_cls = tr.const_defined?(:TileSprite) ? tr::TileSprite : Sprite
+			has_underwater = ts_cls.method_defined?(:underwater_tile)
+			has_bridge = ts_cls.method_defined?(:bridge)
 			tr.class_eval do
 				define_method(:refresh_tile_z) do |tile, map, y, layer, tile_id|
-					if tile.underwater_tile
+					if has_underwater && tile.underwater_tile
 						new_z = -5
-					elsif tile.bridge && $PokemonGlobal && $PokemonGlobal.bridge > 0
+					elsif has_bridge && tile.bridge && $PokemonGlobal && $PokemonGlobal.bridge > 0
 						new_z = 0
 					else
 						priority = tile.priority
 						new_z = (priority == 0) ? 0 : y * th + priority * 32 + 32
 					end
-					if tile.instance_variable_get(:@sw2_z) != new_z
+					if has_set_z
+						tile.sw2_set_z_if_changed(new_z)
+					elsif tile.instance_variable_get(:@sw2_z) != new_z
 						tile.instance_variable_set(:@sw2_z, new_z)
 						tile.z = new_z
 					end
@@ -953,25 +959,37 @@ module SW2FastTilemap
 		   tr.const_defined?(:ZOOM_X) && tr.const_defined?(:ZOOM_Y)
 			sw = tr::SOURCE_TILE_WIDTH
 			sh = tr::SOURCE_TILE_HEIGHT
-			zx = tr::ZOOM_X
-			zy = tr::ZOOM_Y
+			zx = tr::ZOOM_X.to_f
+			zy = tr::ZOOM_Y.to_f
+			has_set_tile = Sprite.method_defined?(:sw2_set_tile)
 			tr::TileSprite.class_eval do
-				define_method(:set_bitmap) do |filename, tile_id, autotile, animated, priority, bitmap|
-					unless @sw2_bmp.equal?(bitmap)
-						@sw2_bmp = bitmap
-						self.bitmap = bitmap
+				if has_set_tile
+					define_method(:set_bitmap) do |filename, tile_id, autotile, animated, priority, bitmap|
+						self.sw2_set_tile(bitmap, sw, sh, zx, zy)
+						@filename = filename
+						@tile_id = tile_id
+						@is_autotile = autotile
+						@animated = animated
+						@priority = priority
 					end
-					self.src_rect.set(0, 0, sw, sh)
-					unless @sw2_zoom_set
-						@sw2_zoom_set = true
-						self.zoom_x = zx
-						self.zoom_y = zy
+				else
+					define_method(:set_bitmap) do |filename, tile_id, autotile, animated, priority, bitmap|
+						unless @sw2_bmp.equal?(bitmap)
+							@sw2_bmp = bitmap
+							self.bitmap = bitmap
+						end
+						self.src_rect.set(0, 0, sw, sh)
+						unless @sw2_zoom_set
+							@sw2_zoom_set = true
+							self.zoom_x = zx
+							self.zoom_y = zy
+						end
+						@filename = filename
+						@tile_id = tile_id
+						@is_autotile = autotile
+						@animated = animated
+						@priority = priority
 					end
-					@filename = filename
-					@tile_id = tile_id
-					@is_autotile = autotile
-					@animated = animated
-					@priority = priority
 				end
 			end
 		end
@@ -1029,11 +1047,21 @@ module SW2FastCustomTilemap
 					sprite = tiles[count]
 					tiles[count + 1] = is_reg ? 0 : 1
 					sprite.visible = @visible if sprite.visible != @visible
-					if has_set_pos
-						sprite.sw2_set_pos(xpos, ypos)
+					prio = @priorities[id]
+					sz = (!prio || prio == 0) ? 0 : ypos + prio * 32 + 32
+					if sprite.respond_to?(:sw2_set_pos_z)
+						sprite.sw2_set_pos_z(xpos, ypos, sz)
 					else
-						sprite.x = xpos
-						sprite.y = ypos
+						if has_set_pos
+							sprite.sw2_set_pos(xpos, ypos)
+						else
+							sprite.x = xpos
+							sprite.y = ypos
+						end
+						if sprite.instance_variable_get(:@sw2_z) != sz
+							sprite.z = sz
+							sprite.instance_variable_set(:@sw2_z, sz)
+						end
 					end
 					if is_reg
 						if sprite.instance_variable_get(:@sw2_tid) != id ||
@@ -1045,12 +1073,6 @@ module SW2FastCustomTilemap
 					else
 						getAutotile(sprite, id)
 						sprite.instance_variable_set(:@sw2_tid, nil)
-					end
-					prio = @priorities[id]
-					sz = (!prio || prio == 0) ? 0 : ypos + prio * 32 + 32
-					if sprite.instance_variable_get(:@sw2_z) != sz
-						sprite.z = sz
-						sprite.instance_variable_set(:@sw2_z, sz)
 					end
 				end
 				count + 2

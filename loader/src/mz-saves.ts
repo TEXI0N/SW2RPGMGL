@@ -72,12 +72,74 @@ export function installMzNativeSaveZip(runtime: Record<string, any>, log?: LogFn
   const SM = runtime.StorageManager;
   const CS = (globalThis as any).CompressionStream;
   const DS = (globalThis as any).DecompressionStream;
-  if (!SM || SM.__drNativeZip || typeof CS !== 'function' || typeof DS !== 'function') return false;
+  const native = (globalThis as any).__drNative;
+  const hasNativeZlib = typeof native?.zlibDeflate === 'function' && typeof native?.zlibInflate === 'function';
+  const hasStreams = typeof CS === 'function' && typeof DS === 'function';
+
+  // Accelerate pako.deflate / pako.inflate directly via native C++ zlib when available, so save
+  // plugins that wrap or replace StorageManager.jsonToZip/zipToJson (e.g. VisuMZ_1_SaveCore)
+  // still get native save/load speed instead of pure-JS pako on --jitless V8.
+  let pakoPatched = false;
+  const pako = runtime.pako;
+  if (hasNativeZlib && pako && !pako.__drNativeZlib && typeof pako.deflate === 'function' && typeof pako.inflate === 'function') {
+    pako.__drNativeZlib = true;
+    const origDeflate = pako.deflate;
+    const origInflate = pako.inflate;
+    let loggedPako = false;
+    pako.deflate = function (data: any, opts?: any) {
+      if (
+        (!opts || (!opts.raw && !opts.gzip && !opts.dictionary && !opts.chunkSize && opts.windowBits === undefined)) &&
+        (typeof data === 'string' || data instanceof Uint8Array || ArrayBuffer.isView(data))
+      ) {
+        try {
+          const t0 = performance.now();
+          const input = typeof data === 'string'
+            ? new TextEncoder().encode(data)
+            : data instanceof Uint8Array
+              ? data
+              : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+          const level = typeof opts?.level === 'number' ? opts.level : 6;
+          const packed = nativeDeflate(input, level, 'zlib');
+          if (packed) {
+            const out = opts?.to === 'string' ? bytesToBinaryString(packed) : packed;
+            if (!loggedPako && input.byteLength >= 4096) {
+              loggedPako = true;
+              log?.(`[mz-saves] pako.deflate native (${input.byteLength} -> ${packed.byteLength} bytes in ${(performance.now() - t0).toFixed(0)}ms)`);
+            }
+            return out;
+          }
+        } catch { /* fall back to JS pako */ }
+      }
+      return origDeflate.apply(this, arguments);
+    };
+    pako.inflate = function (data: any, opts?: any) {
+      if (
+        (!opts || (!opts.raw && !opts.dictionary && !opts.chunkSize && opts.windowBits === undefined)) &&
+        (typeof data === 'string' || data instanceof Uint8Array || ArrayBuffer.isView(data))
+      ) {
+        try {
+          const input = typeof data === 'string'
+            ? binaryStringToBytes(data)
+            : data instanceof Uint8Array
+              ? data
+              : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+          const unpacked = nativeInflate(input, 'auto');
+          if (unpacked) {
+            return opts?.to === 'string' ? new TextDecoder().decode(unpacked) : unpacked;
+          }
+        } catch { /* fall back to JS pako */ }
+      }
+      return origInflate.apply(this, arguments);
+    };
+    pakoPatched = true;
+  }
+
+  if (!SM || SM.__drNativeZip || (!hasNativeZlib && !hasStreams)) return pakoPatched;
   const origZip = SM.jsonToZip;
   const origUnzip = SM.zipToJson;
   // only the stock versions (a plugin with its own format is left alone)
   if (typeof origZip !== 'function' || !/pako\.deflate/.test(String(origZip)) ||
-    typeof origUnzip !== 'function' || !/pako\.inflate/.test(String(origUnzip))) return false;
+    typeof origUnzip !== 'function' || !/pako\.inflate/.test(String(origUnzip))) return pakoPatched;
   SM.__drNativeZip = true;
   let logged = false;
   SM.jsonToZip = async function (this: any, json: string) {

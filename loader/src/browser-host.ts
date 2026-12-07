@@ -66,6 +66,12 @@ const TOP_LEVEL_CLASS_RE = /^class\s+([A-Za-z_$][\w$]*)/gm;
  * those). Top-level classes also go on globalThis, as the eval rewrite did, for code that looks them up there.
  */
 export function runGameScript(code: string, url: string): void {
+  if (code.includes('import.meta.url')) {
+    if (!(globalThis as any).__drImportMetaUrl) {
+      (globalThis as any).__drImportMetaUrl = 'file:///index.html';
+    }
+    code = code.replace(/\bimport\.meta\.url\b/g, 'globalThis.__drImportMetaUrl');
+  }
   const run = nativeScriptRunner();
   if (!run) {
     (0, eval)(`${code}\n//# sourceURL=${url}`);
@@ -295,12 +301,22 @@ export function installFontLeakGuard(ctx: any): void {
             return;
           }
           const clean = dropBadFontFamilies(stripUndeclaredFontFamilies(raw.replace(
-            /\b(?:italic|oblique|bold|bolder|lighter|[1-9]00)\s+/gi,
+            /\b(?:italic|oblique|bold|bolder|lighter|small-caps|[1-9]00)\s+/gi,
             '',
           )));
           inNativeSetFont = true;
           try {
             origSetFont.call(this, clean);
+            // nx.js's native `set font` silently returns without changing the font size when none of the
+            // listed families is registered and neither 'sans-serif' nor 'system-ui' is in the list
+            // (e.g. `22px messageFont` or `24px Arial`), leaving newly created canvases stuck at 10px.
+            // Match browser CSS behavior: fall back to `sans-serif` at the requested size.
+            if (origGetFont && origGetFont.call(this) !== clean) {
+              const m = FONT_SIZE_PREFIX_RE.exec(clean);
+              if (m) {
+                try { origSetFont.call(this, `${m[1]}sans-serif`); } catch { /* keep previous font */ }
+              }
+            }
           } catch (err) {
             // nx.js throws "invalid font face" when a registered font file cannot be used (a 20+ MB font in
             // A Simple Life): try the list's families one by one, remember the ones that fail, and use the
@@ -972,28 +988,32 @@ export function createBrowserHost(
       const FRAMEBUFFER = gl.FRAMEBUFFER ?? 0x8d40;
       const DRAW_FRAMEBUFFER = gl.DRAW_FRAMEBUFFER ?? 0x8ca9;
 
-      const getGlScreenSize = (): [number, number] => [
-        gl.drawingBufferWidth > 0 ? gl.drawingBufferWidth : (screenSurface.width || 1280),
-        gl.drawingBufferHeight > 0 ? gl.drawingBufferHeight : (screenSurface.height || 720),
-      ];
+      const getGlScreenW = (): number =>
+        gl.drawingBufferWidth > 0 ? gl.drawingBufferWidth : (screenSurface.width || 1280);
+      const getGlScreenH = (): number =>
+        gl.drawingBufferHeight > 0 ? gl.drawingBufferHeight : (screenSurface.height || 720);
 
+      const mappedRect: [number, number, number, number] = [0, 0, 0, 0];
       const mapScreenRect = (x: number, y: number, w: number, h: number): [number, number, number, number] => {
         const gameVp = refreshViewport();
-        const [fullW, fullH] = getGlScreenSize();
-        const vp = webglFullScreenOverlay ? { ...gameVp, x: 0, y: 0, w: fullW, h: fullH } : gameVp;
-        const gw = Math.max(1, vp.gw);
-        const gh = Math.max(1, vp.gh);
-        const sx = vp.w / gw;
-        const sy = vp.h / gh;
-        const [, sh] = getGlScreenSize();
-        const glBaseY = sh - (vp.y + vp.h);
+        const fullW = getGlScreenW();
+        const fullH = getGlScreenH();
+        const vpx = webglFullScreenOverlay ? 0 : gameVp.x;
+        const vpy = webglFullScreenOverlay ? 0 : gameVp.y;
+        const vpw = webglFullScreenOverlay ? fullW : gameVp.w;
+        const vph = webglFullScreenOverlay ? fullH : gameVp.h;
+        const gw = Math.max(1, gameVp.gw);
+        const gh = Math.max(1, gameVp.gh);
+        const sx = vpw / gw;
+        const sy = vph / gh;
+        const glBaseY = fullH - (vpy + vph);
         const cw = Math.max(0, Number(w) || 0);
         const ch = Math.max(0, Number(h) || 0);
-        const rx = Math.round(vp.x + (Number(x) || 0) * sx);
-        const ry = Math.round(glBaseY + (Number(y) || 0) * sy);
-        const rw = cw > 0 ? Math.max(1, Math.round(cw * sx)) : 0;
-        const rh = ch > 0 ? Math.max(1, Math.round(ch * sy)) : 0;
-        return [rx, ry, rw, rh];
+        mappedRect[0] = Math.round(vpx + (Number(x) || 0) * sx);
+        mappedRect[1] = Math.round(glBaseY + (Number(y) || 0) * sy);
+        mappedRect[2] = cw > 0 ? Math.max(1, Math.round(cw * sx)) : 0;
+        mappedRect[3] = ch > 0 ? Math.max(1, Math.round(ch * sy)) : 0;
+        return mappedRect;
       };
 
       const syncViewportForCurrentFbo = () => {
@@ -1054,8 +1074,7 @@ export function createBrowserHost(
           webglDrawFbo = null;
           if (origDisable) origDisable(SCISSOR_TEST);
           else gl.disable(SCISSOR_TEST);
-          const [sw, sh] = getGlScreenSize();
-          origViewport(0, 0, sw, sh);
+          origViewport(0, 0, getGlScreenW(), getGlScreenH());
           gl.clearColor(0, 0, 0, 1);
           gl.clear((gl.COLOR_BUFFER_BIT ?? 0x4000) | (gl.DEPTH_BUFFER_BIT ?? 0x0100) | (gl.STENCIL_BUFFER_BIT ?? 0x0400));
         } finally {
@@ -1591,6 +1610,37 @@ export function createBrowserHost(
       fontWeight: 'normal',
       fontSize: '16px',
       fontFamily: '',
+      transform: '',
+      transformOrigin: '',
+      transformStyle: '',
+      perspective: '',
+      perspectiveOrigin: '',
+      backfaceVisibility: '',
+      opacity: '',
+      visibility: '',
+      display: '',
+      position: '',
+      left: '',
+      top: '',
+      right: '',
+      bottom: '',
+      width: '',
+      height: '',
+      margin: '',
+      padding: '',
+      zIndex: '',
+      color: '',
+      backgroundColor: '',
+      filter: '',
+      transition: '',
+      animation: '',
+      pointerEvents: '',
+      userSelect: '',
+      overflow: '',
+      cssText: '',
+      getPropertyValue(prop: string) { return String(st[prop] ?? ''); },
+      setProperty(prop: string, val: unknown) { st[prop] = String(val ?? ''); },
+      removeProperty(prop: string) { const old = String(st[prop] ?? ''); st[prop] = ''; return old; },
     };
     Object.defineProperty(st, 'font', {
       configurable: true,
@@ -2111,29 +2161,61 @@ export function createBrowserHost(
     get width(): number { return this._w; }
     set width(v: number) {
       const n = Math.max(0, Number(v) | 0);
-      if (n === this._w) return;
-      if (this.preserveSize && n === this._w) return;
-      this._w = n;
-      this.revision++;
       if (this.direct) {
+        if (n === this._w) return;
+        this._w = n;
+        this.revision++;
         viewportDirty = true;
         return;
       }
-      if (this._canvas) this._canvas.width = Math.max(1, n);
+      if (this.preserveSize && n === this._w) return;
+      const changed = n !== this._w;
+      this._w = n;
+      this.revision++;
+      if (this._canvas) {
+        if (changed) {
+          this._canvas.width = Math.max(1, n);
+        } else {
+          // HTML5 Canvas spec: assigning `canvas.width = canvas.width` clears the canvas and resets
+          // 2D context state even when dimensions are unchanged (used by custom `Bitmap.clear()`).
+          const c2d = this._canvas.getContext?.('2d');
+          if (c2d) {
+            c2d.setTransform?.(1, 0, 0, 1, 0, 0);
+            c2d.clearRect?.(0, 0, this._canvas.width, this._canvas.height);
+            c2d.globalAlpha = 1;
+            c2d.globalCompositeOperation = 'source-over';
+          }
+        }
+      }
     }
 
     get height(): number { return this._h; }
     set height(v: number) {
       const n = Math.max(0, Number(v) | 0);
-      if (n === this._h) return;
-      if (this.preserveSize && n === this._h) return;
-      this._h = n;
-      this.revision++;
       if (this.direct) {
+        if (n === this._h) return;
+        this._h = n;
+        this.revision++;
         viewportDirty = true;
         return;
       }
-      if (this._canvas) this._canvas.height = Math.max(1, n);
+      if (this.preserveSize && n === this._h) return;
+      const changed = n !== this._h;
+      this._h = n;
+      this.revision++;
+      if (this._canvas) {
+        if (changed) {
+          this._canvas.height = Math.max(1, n);
+        } else {
+          const c2d = this._canvas.getContext?.('2d');
+          if (c2d) {
+            c2d.setTransform?.(1, 0, 0, 1, 0, 0);
+            c2d.clearRect?.(0, 0, this._canvas.width, this._canvas.height);
+            c2d.globalAlpha = 1;
+            c2d.globalCompositeOperation = 'source-over';
+          }
+        }
+      }
     }
 
     surface(): any {
@@ -2244,7 +2326,10 @@ export function createBrowserHost(
         }
         target.fillRect(x, y, w, h);
       };
-      wrapper.drawImage = (img: any, ...args: any[]) => {
+      wrapper.drawImage = function (
+        img: any,
+        a?: any, b?: any, c?: any, d?: any, e?: any, f?: any, g?: any, h?: any,
+      ) {
         owner.revision++;
         const src = img instanceof CanvasNode
           ? img.surface()
@@ -2252,7 +2337,11 @@ export function createBrowserHost(
             ? img.nativeVideo
             : img;
         if (!src) return;
-        return target.drawImage(src, ...args);
+        const n = arguments.length;
+        if (n === 3) return target.drawImage(src, a, b);
+        if (n === 5) return target.drawImage(src, a, b, c, d);
+        if (n === 9) return target.drawImage(src, a, b, c, d, e, f, g, h);
+        return target.drawImage.apply(target, [src, ...Array.prototype.slice.call(arguments, 1)]);
       };
       wrapper.fillText = (text: any, x: number, y: number, maxWidth?: number) => {
         owner.revision++;
@@ -2263,14 +2352,21 @@ export function createBrowserHost(
         return maxWidth === undefined ? target.strokeText(text, x, y) : target.strokeText(text, x, y, maxWidth);
       };
 
-      // Fast scalar HarfBuzz text width binding (`$.canvasContext2dMeasureTextWidth`) + memoized
+      // Fast scalar HarfBuzz text width binding (`__drNative.canvasContext2dMeasureTextWidth`) + memoized
       // `ctx.measureText` so direct canvas text measurement (CBR_Status_main, PIXI.Text, MV Bitmap)
       // avoids double HarfBuzz shaping, SkFont::getBounds, and 12-property V8 TextMetrics allocs,
       // while deferring to plugin text renderers (e.g. OpenTypePixelFont.js) when installed!
-      const nativeMeasureWidth = typeof (globalThis as any).$?.canvasContext2dMeasureTextWidth === 'function'
-        ? (globalThis as any).$.canvasContext2dMeasureTextWidth.bind((globalThis as any).$)
-        : null;
+      const drNat = (globalThis as any).__drNative;
+      const nativeMeasureWidth = typeof drNat?.canvasContext2dMeasureTextWidth === 'function'
+        ? drNat.canvasContext2dMeasureTextWidth
+        : (typeof (globalThis as any).$?.canvasContext2dMeasureTextWidth === 'function'
+          ? (globalThis as any).$.canvasContext2dMeasureTextWidth.bind((globalThis as any).$)
+          : null);
       if (nativeMeasureWidth) {
+        if (!(globalThis as any).__drNativeMeasureWidthLogged) {
+          (globalThis as any).__drNativeMeasureWidthLogged = true;
+          log('[text] native HarfBuzz measureTextWidth active');
+        }
         wrapper.__drMeasureTextWidth = (text: string): number => {
           if (typeof (target as any)._groupTextForDrawing === 'function') {
             return Number((target as any).measureText(text)?.width) || 0;
@@ -3232,8 +3328,12 @@ export function createBrowserHost(
   Object.assign(g, {
     window: g,
     self: g,
+    name: '',
     document,
     XMLHttpRequest: LocalXHR,
+    Node: DomNode,
+    Element: DomNode,
+    DocumentFragment: DomNode,
     HTMLElement: DomNode,
     HTMLCanvasElement: CanvasNode,
     HTMLImageElement: g.Image,
@@ -3253,6 +3353,110 @@ export function createBrowserHost(
     },
     devicePixelRatio: 1,
   });
+  // Shim unimplemented BaseAudioContext node factories when nx.js throws "Method not implemented."
+  // (e.g. MZ audio limiter / channel-splitter panner / filter / convolver plugins).
+  if (g.AudioNode?.prototype && typeof g.AudioNode.prototype.connect === 'function' && !g.AudioNode.prototype.__drConnectWrapped) {
+    g.AudioNode.prototype.__drConnectWrapped = true;
+    const origNodeConnect = g.AudioNode.prototype.connect;
+    g.AudioNode.prototype.connect = function (this: any, dest: any, output?: number, input?: number) {
+      if (this?.__drPassthroughAudio || dest?.__drPassthroughAudio) {
+        return origNodeConnect.call(this, dest, 0, 0);
+      }
+      return origNodeConnect.apply(this, arguments);
+    };
+  }
+  const mkAudioParam = (v: number) => ({
+    value: v,
+    defaultValue: v,
+    setValueAtTime(x: number) { this.value = x; return this; },
+    linearRampToValueAtTime(x: number) { this.value = x; return this; },
+    exponentialRampToValueAtTime(x: number) { this.value = x; return this; },
+    setTargetAtTime(x: number) { this.value = x; return this; },
+    setValueCurveAtTime() { return this; },
+    cancelScheduledValues() { return this; },
+  });
+  const AUDIO_FALLBACK_FACTORIES = [
+    'createDynamicsCompressor',
+    'createChannelSplitter',
+    'createChannelMerger',
+    'createBiquadFilter',
+    'createConvolver',
+    'createDelay',
+    'createWaveShaper',
+    'createAnalyser',
+    'createStereoPanner',
+  ] as const;
+  for (const Ctor of [g.BaseAudioContext, g.AudioContext]) {
+    const proto = Ctor?.prototype;
+    if (!proto || proto.__drAudioFactoriesShimmed) continue;
+    proto.__drAudioFactoriesShimmed = true;
+    for (const method of AUDIO_FALLBACK_FACTORIES) {
+      const origFn = proto[method];
+      if (typeof origFn !== 'function') continue;
+      proto[method] = function (this: any) {
+        try {
+          return origFn.apply(this, arguments);
+        } catch {
+          const node = typeof this.createGain === 'function' ? this.createGain() : { connect() {}, disconnect() {} };
+          node.__drPassthroughAudio = true;
+          if (method === 'createDynamicsCompressor') {
+            if (!node.threshold) node.threshold = mkAudioParam(-24);
+            if (!node.knee) node.knee = mkAudioParam(30);
+            if (!node.ratio) node.ratio = mkAudioParam(12);
+            if (!node.attack) node.attack = mkAudioParam(0.003);
+            if (!node.release) node.release = mkAudioParam(0.25);
+            if (node.reduction === undefined) node.reduction = 0;
+          } else if (method === 'createBiquadFilter') {
+            node.type = 'lowpass';
+            if (!node.frequency) node.frequency = mkAudioParam(350);
+            if (!node.detune) node.detune = mkAudioParam(0);
+            if (!node.Q) node.Q = mkAudioParam(1);
+            if (!node.getFrequencyResponse) node.getFrequencyResponse = () => {};
+          } else if (method === 'createConvolver') {
+            node.buffer = null;
+            node.normalize = true;
+          } else if (method === 'createDelay') {
+            if (!node.delayTime) node.delayTime = mkAudioParam(0);
+          } else if (method === 'createWaveShaper') {
+            node.curve = null;
+            node.oversample = 'none';
+          } else if (method === 'createAnalyser') {
+            node.fftSize = 2048;
+            node.frequencyBinCount = 1024;
+            node.minDecibels = -100;
+            node.maxDecibels = -30;
+            node.smoothingTimeConstant = 0.8;
+            node.getByteFrequencyData = (a: Uint8Array) => a?.fill?.(0);
+            node.getByteTimeDomainData = (a: Uint8Array) => a?.fill?.(128);
+            node.getFloatFrequencyData = (a: Float32Array) => a?.fill?.(-100);
+            node.getFloatTimeDomainData = (a: Float32Array) => a?.fill?.(0);
+          } else if (method === 'createStereoPanner') {
+            if (!node.pan) node.pan = mkAudioParam(0);
+          }
+          return node;
+        }
+      };
+    }
+  }
+
+  if (typeof g.DOMParser !== 'function') {
+    g.DOMParser = class DOMParser {
+      parseFromString(str: string, _type?: string) {
+        const body = new DomNode('body') as any;
+        body.innerHTML = String(str ?? '');
+        body.textContent = String(str ?? '').replace(/<[^>]*>/g, '');
+        body.childNodes = [];
+        return {
+          body,
+          documentElement: body,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          getElementsByTagName: () => [],
+        };
+      }
+    };
+  }
+
   Object.defineProperty(g, 'innerWidth', {
     configurable: true,
     enumerable: true,

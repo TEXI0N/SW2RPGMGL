@@ -194,12 +194,31 @@ export function isStockExecuteTint(fn: unknown): boolean {
  * The copy, 'lighter' (it makes every pixel opaque, which the later passes and the final
  * destination-in depend on) and destination-in passes always run, as in MV.
  */
+let nativeTintLogged = false;
 export function executeTintSkippingNoOps(
   sprite: any, context: any, srcCanvas: any, x: number, y: number, w: number, h: number,
   graphics: any, utils: any,
 ): void {
   const tone = sprite._colorTone;
   const color = sprite._blendColor;
+  const nativeTint = (globalThis as any).__drNative?.canvasTintRect;
+  if (typeof nativeTint === 'function') {
+    const srcSurf = typeof srcCanvas?.surface === 'function' ? srcCanvas.surface() : srcCanvas;
+    const dstCanvas = context?.canvas;
+    const dstSurf = typeof dstCanvas?.surface === 'function' ? dstCanvas.surface() : dstCanvas;
+    if (srcSurf && dstSurf && nativeTint(
+      srcSurf, dstSurf, x, y, w, h,
+      Number(tone[0]) || 0, Number(tone[1]) || 0, Number(tone[2]) || 0, Number(tone[3]) || 0,
+      Number(color[0]) || 0, Number(color[1]) || 0, Number(color[2]) || 0, Number(color[3]) || 0,
+    )) {
+      if (dstCanvas && typeof dstCanvas.revision === 'number') dstCanvas.revision++;
+      if (!nativeTintLogged) {
+        nativeTintLogged = true;
+        log('[mv-tint] native single-pass canvasTintRect active');
+      }
+      return;
+    }
+  }
   const css = (r: number, g: number, b: number) =>
     (utils?.rgbToCssColor ? utils.rgbToCssColor(r, g, b) : `rgb(${r},${g},${b})`);
   context.globalCompositeOperation = 'copy';
@@ -867,195 +886,261 @@ export function foldObfuscatedStringTable(code: string, pathLabel = ''): string 
   if (!code.includes('_0x')) return code;
   const t0 = performance.now();
 
-  // 1. Locate string table anywhere in script:
+  // 1. Locate ALL string tables anywhere in script (single plugin or multi-plugin bundle like FilterControllerMZ.js):
   //    - Modern hoisted function table: `function _0xTable(){ const a = [...]; _0xTable = function(){ return a; }; return _0xTable(); }`
   //    - Array literal table: `var/const/let _0xTable = [...];`
-  let tableName = '';
-  let tableCode = '';
-  let tableStart = -1;
-  let tableEnd = -1;
-  let isFnTable = false;
+  type TableEntry = {
+    tableName: string;
+    tableCode: string;
+    tableStart: number;
+    tableEnd: number;
+    isFnTable: boolean;
+    decName: string;
+    decCode: string;
+    fastDecCode: string;
+    decStart: number;
+    decEnd: number;
+    iifeStart: number;
+    iifeEnd: number;
+    decFn: (idx: number) => any;
+    rotatedArr: string[] | null;
+  };
+
+  const candidates: Array<{ name: string; code: string; start: number; end: number; isFn: boolean }> = [];
+  const seenTables = new Set<string>();
 
   const fnTableRe =
-    /function (_0x[0-9a-f]+)\(\)\{(?:const|var|let) (_0x[0-9a-f]+)=\[[\s\S]*?\];\1=function\(\)\{return \2;\};return \1\(\);\}/;
-  const fm = fnTableRe.exec(code);
-  if (fm) {
-    tableName = fm[1];
-    tableCode = fm[0];
-    tableStart = fm.index;
-    tableEnd = fm.index + fm[0].length;
-    isFnTable = true;
-  } else {
-    const arrTableRe =
-      /(?:const|var|let) (_0x[0-9a-f]+)=\[(?:'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"|\s|,){8,}\];/;
-    const am = arrTableRe.exec(code);
-    if (am) {
-      tableName = am[1];
-      tableCode = am[0];
-      tableStart = am.index;
-      tableEnd = am.index + am[0].length;
+    /function\s+(_0x[0-9a-f]+)\s*\(\s*\)\s*\{\s*(?:const|var|let)\s+(_0x[0-9a-f]+)\s*=\s*\[[\s\S]*?\];\s*\1\s*=\s*function\s*\(\s*\)\s*\{\s*return\s+\2;\s*\};\s*return\s+\1\(\);\s*\}/g;
+  let fm: RegExpExecArray | null;
+  while ((fm = fnTableRe.exec(code)) !== null) {
+    if (seenTables.has(fm[1])) continue;
+    seenTables.add(fm[1]);
+    candidates.push({ name: fm[1], code: fm[0], start: fm.index, end: fm.index + fm[0].length, isFn: true });
+  }
+  const arrTableRe =
+    /(?:const|var|let)\s+(_0x[0-9a-f]+)\s*=\s*\[(?:'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"|\s|,){8,}\];/g;
+  let arm: RegExpExecArray | null;
+  while ((arm = arrTableRe.exec(code)) !== null) {
+    if (seenTables.has(arm[1])) continue;
+    seenTables.add(arm[1]);
+    candidates.push({ name: arm[1], code: arm[0], start: arm.index, end: arm.index + arm[0].length, isFn: false });
+  }
+  if (candidates.length === 0) return code;
+
+  // 2 & 3. For each table, locate its decoder function and optional rotation IIFE, then evaluate safely
+  const entries: TableEntry[] = [];
+  for (const cand of candidates) {
+    const tableName = cand.name;
+    const escTable = tableName.replace(/\$/g, '\\$');
+    const selfOverwriteRe = new RegExp(
+      `function\\s+(_0x[0-9a-f]+)\\s*\\(\\s*(_0x[0-9a-f]+)\\s*,\\s*(_0x[0-9a-f]+)\\s*\\)\\s*\\{\\s*(?:const|var|let)\\s+(_0x[0-9a-f]+)\\s*=\\s*${escTable}\\(\\);\\s*return\\s+\\1\\s*=\\s*function\\s*\\(\\s*(_0x[0-9a-f]+)\\s*,\\s*(_0x[0-9a-f]+)\\s*\\)\\s*\\{([^}]{1,320})\\}\\s*,\\s*\\1\\(\\s*\\2\\s*,\\s*\\3\\s*\\);\\s*\\}`,
+    );
+    const directFnRe = new RegExp(
+      `function\\s+(_0x[0-9a-f]+)\\s*\\(\\s*_0x[0-9a-f]+\\s*,\\s*_0x[0-9a-f]+\\s*\\)\\s*\\{[^}]{1,320}\\b${escTable}\\(\\)[^}]{1,160}\\}`,
+    );
+    const varFnRe = new RegExp(
+      `(?:const|var|let)\\s+(_0x[0-9a-f]+)\\s*=\\s*function\\s*\\(\\s*_0x[0-9a-f]+\\s*,\\s*_0x[0-9a-f]+\\s*\\)\\s*\\{[^}]{1,320}\\b${escTable}\\[[^}]{1,160}\\};`,
+    );
+
+    let decName = '';
+    let decCode = '';
+    let fastDecCode = '';
+    let decStart = -1;
+    let decEnd = -1;
+
+    const sm = selfOverwriteRe.exec(code);
+    if (sm) {
+      decName = sm[1];
+      decCode = sm[0];
+      // Flatten self-overwriting wrapper so outer aliases (`const _0xAlias = _0xDec`) NEVER allocate closures!
+      fastDecCode = `function ${sm[1]}(${sm[5]},${sm[6]}){var ${sm[4]}=${tableName}();${sm[7]}}`;
+      decStart = sm.index;
+      decEnd = sm.index + sm[0].length;
+    } else {
+      const dm = directFnRe.exec(code) || varFnRe.exec(code);
+      if (dm) {
+        decName = dm[1];
+        decCode = dm[0];
+        fastDecCode = decCode;
+        decStart = dm.index;
+        decEnd = dm.index + dm[0].length;
+      }
     }
-  }
-  if (!tableName) return code;
+    if (!decName) continue;
 
-  // 2. Locate decoder function referencing `tableName`
-  const escTable = tableName.replace(/\$/g, '\\$');
-  const selfOverwriteRe = new RegExp(
-    `function (_0x[0-9a-f]+)\\((_0x[0-9a-f]+),(_0x[0-9a-f]+)\\)\\{(?:const|var|let) (_0x[0-9a-f]+)=${escTable}\\(\\);return \\1=function\\((_0x[0-9a-f]+),(_0x[0-9a-f]+)\\)\\{([^}]{1,260})\\},\\1\\(\\2,\\3\\);\\}`,
-  );
-  const directFnRe = new RegExp(
-    `function (_0x[0-9a-f]+)\\(_0x[0-9a-f]+,_0x[0-9a-f]+\\)\\{[^}]{1,260}\\b${escTable}\\(\\)[^}]{1,160}\\}`,
-  );
-  const varFnRe = new RegExp(
-    `(?:const|var|let) (_0x[0-9a-f]+)=function\\(_0x[0-9a-f]+,_0x[0-9a-f]+\\)\\{[^}]{1,260}\\b${escTable}\\[[^}]{1,160}\\};`,
-  );
-
-  let decName = '';
-  let decCode = '';
-  let fastDecCode = '';
-  let decStart = -1;
-  let decEnd = -1;
-
-  const sm = selfOverwriteRe.exec(code);
-  if (sm) {
-    decName = sm[1];
-    decCode = sm[0];
-    // Flatten self-overwriting wrapper so outer aliases (`const _0xAlias = _0xDec`) NEVER allocate closures!
-    fastDecCode = `function ${sm[1]}(${sm[5]},${sm[6]}){var ${sm[4]}=${tableName}();${sm[7]}}`;
-    decStart = sm.index;
-    decEnd = sm.index + sm[0].length;
-  } else {
-    const dm = directFnRe.exec(code) || varFnRe.exec(code);
-    if (dm) {
-      decName = dm[1];
-      decCode = dm[0];
-      fastDecCode = decCode;
-      decStart = dm.index;
-      decEnd = dm.index + dm[0].length;
+    // Locate optional rotation IIFE for this table by anchoring on its `}(_0xTable, ...)` tail
+    // and picking the nearest preceding `(function(_0x..., _0x...){` head (never bridges across plugins).
+    const tailRe = new RegExp(
+      `\\}\\s*(?:(\\(\\s*${escTable}\\s*,[0-9a-fx+\\-*()\\s]{1,160}\\)\\s*\\)|\\)\\s*\\(\\s*${escTable}\\s*,[0-9a-fx+\\-*()\\s]{1,160}\\))|(\\(\\s*${escTable}\\s*,[0-9a-fx+\\-*()\\s]{1,160}\\))(?=\\s*,))`,
+      'g',
+    );
+    const headRe = /(\(\s*)?function\s*\(\s*_0x[0-9a-f]+\s*,\s*_0x[0-9a-f]+\s*\)\s*\{/g;
+    let iifeCode = '';
+    let iifeEvalCode = '';
+    let iifeStart = -1;
+    let iifeEnd = -1;
+    let tm: RegExpExecArray | null;
+    while ((tm = tailRe.exec(code)) !== null) {
+      const isCommaForm = Boolean(tm[2]);
+      const winStart = Math.max(0, tm.index - 4000);
+      const prefix = code.slice(winStart, tm.index);
+      headRe.lastIndex = 0;
+      let lastHead: RegExpExecArray | null = null;
+      let hm: RegExpExecArray | null;
+      while ((hm = headRe.exec(prefix)) !== null) {
+        if (isCommaForm || Boolean(hm[1])) {
+          lastHead = hm;
+        }
+      }
+      if (lastHead) {
+        const startOff = winStart + lastHead.index + (isCommaForm && lastHead[1] ? lastHead[1].length : 0);
+        if (tm.index - startOff >= 40) {
+          iifeStart = startOff;
+          iifeEnd = tm.index + tm[0].length;
+          iifeCode = code.slice(iifeStart, iifeEnd);
+          iifeEvalCode = isCommaForm ? `(${iifeCode})` : iifeCode;
+          break;
+        }
+      }
     }
-  }
-  if (!decName) return code;
-
-  // 3. Locate optional rotation IIFE:
-  //    - Standalone: `(function(a,b){...}(tableName, expr))` or `(function(a,b){...})(tableName, expr)`
-  //    - Comma-grouped (`(function(a,b){...}(tableName, expr), mainIife())`): match without outer `(` so `(void 0, mainIife())` stays balanced!
-  const standaloneIifeRe = new RegExp(
-    `\\(function\\(_0x[0-9a-f]+,_0x[0-9a-f]+\\)\\{[\\s\\S]{40,4000}?\\}\\s*(?:\\(\\s*${escTable}\\s*,[0-9a-fx+\\-*()\\s]{1,160}\\)\\)|\\)\\s*\\(\\s*${escTable}\\s*,[0-9a-fx+\\-*()\\s]{1,160}\\))`,
-  );
-  const commaIifeRe = new RegExp(
-    `function\\(_0x[0-9a-f]+,_0x[0-9a-f]+\\)\\{[\\s\\S]{40,4000}?\\}\\s*\\(\\s*${escTable}\\s*,[0-9a-fx+\\-*()\\s]{1,160}\\)(?=\\s*,)`,
-  );
-  let iifeCode = '';
-  let iifeEvalCode = '';
-  let iifeStart = -1;
-  let iifeEnd = -1;
-  const sim = standaloneIifeRe.exec(code);
-  if (sim) {
-    iifeCode = sim[0];
-    iifeEvalCode = sim[0];
-    iifeStart = sim.index;
-    iifeEnd = sim.index + sim[0].length;
-  } else {
-    const cim = commaIifeRe.exec(code);
-    if (cim) {
-      iifeCode = cim[0];
-      iifeEvalCode = `(${cim[0]})`;
-      iifeStart = cim.index;
-      iifeEnd = cim.index + cim[0].length;
+    // Safety invariant: if `tableName` is passed as first argument to an unrecognized rotation call, skip this table!
+    if (!iifeCode && new RegExp(`\\(\\s*${escTable}\\s*,`).test(code)) {
+      continue;
     }
-  }
-  // Safety invariant: if `tableName` is passed as first argument to an unrecognized rotation call, never fold unrotated!
-  if (!iifeCode && new RegExp(`\\(\\s*${escTable}\\s*,`).test(code)) {
-    return code;
-  }
 
-  const evalBundle = `${tableCode}\n${fastDecCode}\n${iifeEvalCode ? iifeEvalCode + ';' : ''}`;
-  if (/\b(?:eval|Function|require|fetch|XMLHttpRequest|document|window|process)\b/.test(evalBundle)) {
-    return code;
-  }
-
-  let decFn: ((idx: number) => any) | null = null;
-  let rotatedArr: string[] | null = null;
-  try {
-    const res = new Function(
-      `${evalBundle}\nreturn { dec: ${decName}, tbl: ${isFnTable ? tableName + '()' : tableName} };`,
-    )() as { dec: (idx: number) => any; tbl: unknown };
-    decFn = res?.dec ?? null;
-    if (Array.isArray(res?.tbl) && res.tbl.every((x) => typeof x === 'string')) {
-      rotatedArr = res.tbl as string[];
+    const evalBundle = `${cand.code}\n${fastDecCode}\n${iifeEvalCode ? iifeEvalCode + ';' : ''}`;
+    if (/\b(?:eval|Function|require|fetch|XMLHttpRequest|document|window|process)\b/.test(evalBundle)) {
+      continue;
     }
-  } catch {
-    return code;
-  }
-  if (typeof decFn !== 'function') return code;
 
-  // 4. Propagate direct decoder aliases (`_0xAlias = _0xDec`) across all scopes
-  const aliases = new Set<string>([decName]);
+    let decFn: ((idx: number) => any) | null = null;
+    let rotatedArr: string[] | null = null;
+    try {
+      const res = new Function(
+        `${evalBundle}\nreturn { dec: ${decName}, tbl: ${cand.isFn ? tableName + '()' : tableName} };`,
+      )() as { dec: (idx: number) => any; tbl: unknown };
+      decFn = res?.dec ?? null;
+      if (Array.isArray(res?.tbl) && res.tbl.every((x) => typeof x === 'string')) {
+        rotatedArr = res.tbl as string[];
+      }
+    } catch {
+      continue;
+    }
+    if (typeof decFn !== 'function') continue;
+
+    entries.push({
+      tableName,
+      tableCode: cand.code,
+      tableStart: cand.start,
+      tableEnd: cand.end,
+      isFnTable: cand.isFn,
+      decName,
+      decCode,
+      fastDecCode,
+      decStart,
+      decEnd,
+      iifeStart,
+      iifeEnd,
+      decFn,
+      rotatedArr,
+    });
+  }
+  if (entries.length === 0) return code;
+
+  // 4. Propagate direct decoder aliases (`_0xAlias = _0xDec;`) across all scopes for ALL tables;
+  //    ONLY match bare identifier RHS (never `_0xVar = _0xDec(0x10)` or `_0xVar = _0xOther + ...`),
+  //    and drop any alias name that collides between two different decoders or has a non-alias assignment.
+  const aliasOwner = new Map<string, number>(); // alias -> entry index (-1 = ambiguous collision)
+  for (let ei = 0; ei < entries.length; ei++) {
+    const dn = entries[ei].decName;
+    if (aliasOwner.has(dn) && aliasOwner.get(dn) !== ei) aliasOwner.set(dn, -1);
+    else aliasOwner.set(dn, ei);
+  }
   const pairs: Array<[string, string]> = [];
-  const aliasRe = /\b(_0x[0-9a-f]+)\s*=\s*(_0x[0-9a-f]+)\b/g;
+  const poisonedAliases = new Set<string>();
+  const assignRe = /(?<![=!<>])\b(_0x[0-9a-f]+)\s*=(?!=)\s*(?:(_0x[0-9a-f]+)\b(?=\s*[;,\n\r})])|)/g;
   let am: RegExpExecArray | null;
-  while ((am = aliasRe.exec(code)) !== null) {
-    pairs.push([am[1], am[2]]);
+  while ((am = assignRe.exec(code)) !== null) {
+    if (am[2]) {
+      pairs.push([am[1], am[2]]);
+    } else {
+      poisonedAliases.add(am[1]);
+    }
+  }
+  // Never poison a real decoder name (its self-overwriting assignment `_0xDec = function(...)` matched the else branch)
+  for (let ei = 0; ei < entries.length; ei++) {
+    poisonedAliases.delete(entries[ei].decName);
   }
   let changed = true;
   while (changed) {
     changed = false;
     for (let i = 0; i < pairs.length; i++) {
       const [lhs, rhs] = pairs[i];
-      if (aliases.has(rhs) && !aliases.has(lhs)) {
-        aliases.add(lhs);
+      if (poisonedAliases.has(lhs)) continue;
+      const owner = aliasOwner.get(rhs);
+      if (owner === undefined) continue;
+      const cur = aliasOwner.get(lhs);
+      if (cur === undefined) {
+        aliasOwner.set(lhs, owner);
+        changed = true;
+      } else if (cur !== owner && cur !== -1) {
+        aliasOwner.set(lhs, -1);
         changed = true;
       }
     }
   }
+  const aliasToDec = new Map<string, (idx: number) => any>();
+  for (const [alias, ei] of aliasOwner) {
+    if (ei >= 0 && !poisonedAliases.has(alias)) aliasToDec.set(alias, entries[ei].decFn);
+  }
 
-  // Pre-bake rotated array + flattened decoder + elide rotation IIFE so script eval skips O(N) rotation
+  // Pre-bake rotated arrays + flattened decoders + elide rotation IIFEs in one pass
   let working = code;
   const protectedSpans: Array<{ start: number; end: number }> = [];
-  if (rotatedArr) {
-    const edits: Array<{ start: number; end: number; rep: string }> = [
-      {
-        start: tableStart,
-        end: tableEnd,
-        rep: isFnTable
-          ? `function ${tableName}(){var a=${JSON.stringify(rotatedArr)};${tableName}=function(){return a;};return a;}`
-          : `var ${tableName}=${JSON.stringify(rotatedArr)};`,
-      },
-    ];
-    if (fastDecCode !== decCode) {
-      edits.push({ start: decStart, end: decEnd, rep: fastDecCode });
-    } else {
-      edits.push({ start: decStart, end: decEnd, rep: decCode });
-    }
-    if (iifeStart >= 0) {
-      edits.push({ start: iifeStart, end: iifeEnd, rep: 'void 0' });
-    }
-    edits.sort((a, b) => a.start - b.start);
-    let overlapping = false;
-    for (let i = 1; i < edits.length; i++) {
-      if (edits[i].start < edits[i - 1].end) {
-        overlapping = true;
-        break;
+  const edits: Array<{ start: number; end: number; rep: string }> = [];
+  for (const e of entries) {
+    if (e.rotatedArr) {
+      edits.push({
+        start: e.tableStart,
+        end: e.tableEnd,
+        rep: e.isFnTable
+          ? `function ${e.tableName}(){var a=${JSON.stringify(e.rotatedArr)};${e.tableName}=function(){return a;};return a;}`
+          : `var ${e.tableName}=${JSON.stringify(e.rotatedArr)};`,
+      });
+      edits.push({ start: e.decStart, end: e.decEnd, rep: e.fastDecCode });
+      if (e.iifeStart >= 0) {
+        edits.push({ start: e.iifeStart, end: e.iifeEnd, rep: 'void 0' });
       }
-    }
-    if (!overlapping) {
-      let built = '';
-      let cur = 0;
-      for (const ed of edits) {
-        built += working.slice(cur, ed.start);
-        const ns = built.length;
-        built += ed.rep;
-        protectedSpans.push({ start: ns, end: built.length });
-        cur = ed.end;
-      }
-      built += working.slice(cur);
-      working = built;
+    } else if (e.fastDecCode !== e.decCode) {
+      edits.push({ start: e.decStart, end: e.decEnd, rep: e.fastDecCode });
     }
   }
-  if (protectedSpans.length === 0) {
-    protectedSpans.push({ start: tableStart, end: tableEnd });
-    protectedSpans.push({ start: decStart, end: decEnd });
-    if (iifeStart >= 0) protectedSpans.push({ start: iifeStart, end: iifeEnd });
+  edits.sort((a, b) => a.start - b.start);
+  let overlapping = false;
+  for (let i = 1; i < edits.length; i++) {
+    if (edits[i].start < edits[i - 1].end) {
+      overlapping = true;
+      break;
+    }
+  }
+  if (!overlapping && edits.length > 0) {
+    let built = '';
+    let cur = 0;
+    for (const ed of edits) {
+      built += working.slice(cur, ed.start);
+      const ns = built.length;
+      built += ed.rep;
+      protectedSpans.push({ start: ns, end: built.length });
+      cur = ed.end;
+    }
+    built += working.slice(cur);
+    working = built;
+  } else {
+    for (const e of entries) {
+      protectedSpans.push({ start: e.tableStart, end: e.tableEnd });
+      protectedSpans.push({ start: e.decStart, end: e.decEnd });
+      if (e.iifeStart >= 0) protectedSpans.push({ start: e.iifeStart, end: e.iifeEnd });
+    }
   }
 
   const inProtectedSpan = (off: number): boolean => {
@@ -1112,14 +1197,16 @@ export function foldObfuscatedStringTable(code: string, pathLabel = ''): string 
   let rewritten = working.replace(
     callRe,
     (full, quote, openBr, fnId, argStr, closeBr, offset, str) => {
-      if (quote || !fnId || !aliases.has(fnId) || inProtectedSpan(offset)) return full;
+      if (quote || !fnId || inProtectedSpan(offset)) return full;
+      const decFn = aliasToDec.get(fnId);
+      if (!decFn) return full;
       const rawArg =
         argStr.charCodeAt(0) === 39 || argStr.charCodeAt(0) === 34
           ? argStr.slice(1, -1)
           : argStr;
       let val: any;
       try {
-        val = decFn!(Number(rawArg));
+        val = decFn(Number(rawArg));
       } catch {
         return full;
       }
@@ -1178,7 +1265,7 @@ export function foldObfuscatedStringTable(code: string, pathLabel = ''): string 
     const dt = performance.now() - t0;
     if (replaced >= 2000 || dt >= 25) {
       log(
-        `[script] folded ${replaced} string-table calls (${dotProps} dot-props) in ${pathLabel} ` +
+        `[script] folded ${replaced} string-table calls (${dotProps} dot-props, ${entries.length} table(s)) in ${pathLabel} ` +
         `(${dt.toFixed(0)}ms)`,
       );
     }

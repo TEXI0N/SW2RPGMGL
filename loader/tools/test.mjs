@@ -3543,6 +3543,32 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   new Function('NEO', foldedComma.replace('var NEO = {};', '') + '\nreturn NEO;')(neoCtx);
   assert.equal(neoCtx.hello, 99);
 
+  // A3) Multi-table concatenated plugin bundle (multiple obfuscated VisuMZ plugins in one JS file)
+  const multiTableBundle = [
+    'var Out = {};',
+    // Plugin 1
+    'const _0x111111=_0x1001;(function(_0x3a,_0x53){const _0x3e=_0x1001,_0x4a=_0x3a();while(!![]){try{const _0x17=parseInt(_0x3e(0x100))/0x1+parseInt(_0x3e(0x101))/0x2;if(_0x17===_0x53)break;else _0x4a.push(_0x4a.shift());}catch(_0xe1){_0x4a.push(_0x4a.shift());}}}(_0x2001,0x3));',
+    'Out.p1 = function(o) { const _0xaa1 = _0x111111, _0xdead = _0x111111, _0xcafe = _0x111111(0x102); return o[_0xaa1(0x102)] + ":" + o[_0xdead(0x102)] + ":" + _0xcafe; };',
+    'Out.p3 = function() { const _0xcafe = function(n) { return n + 1; }; return _0xcafe(0x102); };',
+    'function _0x2001(){const _0xa2=["1a","4b","firstProp"];_0x2001=function(){return _0xa2;};return _0x2001();}',
+    'function _0x1001(_0x10,_0x20){const _0xd1=_0x2001();return _0x1001=function(_0xe2,_0xf3){_0xe2=_0xe2-0x100;let _0xc4=_0xd1[_0xe2];return _0xc4;},_0x1001(_0x10,_0x20);}',
+    // Plugin 2 (concatenated in the same file, with a colliding local alias `_0xdead`)
+    'const _0x222222=_0x1002;(function(_0x3b,_0x54){const _0x3f=_0x1002,_0x4b=_0x3b();while(!![]){try{const _0x18=parseInt(_0x3f(0x200))/0x1+parseInt(_0x3f(0x201))/0x2;if(_0x18===_0x54)break;else _0x4b.push(_0x4b.shift());}catch(_0xe2){_0x4b.push(_0x4b.shift());}}}(_0x2002,0x3));',
+    'Out.p2 = function(o) { const _0xbb2 = _0x222222, _0xdead = _0x222222; return o[_0xbb2(0x202)] + ":" + o[_0xdead(0x202)]; };',
+    'function _0x2002(){const _0xb2=["1a","4b","secondProp"];_0x2002=function(){return _0xb2;};return _0x2002();}',
+    'function _0x1002(_0x11,_0x21){const _0xd2=_0x2002();return _0x1002=function(_0xe3,_0xf4){_0xe3=_0xe3-0x200;let _0xc5=_0xd2[_0xe3];return _0xc5;},_0x1002(_0x11,_0x21);}',
+  ].join('\n');
+  const foldedMulti = mod.foldObfuscatedStringTable(multiTableBundle, 'js/plugins/BundledVisuMZ.js');
+  assert.ok(foldedMulti.includes('o.firstProp'), 'Must fold first table in concatenated bundle');
+  assert.ok(foldedMulti.includes('o.secondProp'), 'Must fold second table in concatenated bundle');
+  assert.ok(!foldedMulti.includes('while(!![])'), 'Must elide rotation IIFEs for all tables');
+  assert.ok(!foldedMulti.includes('return _0x1001=function') && !foldedMulti.includes('return _0x1002=function'), 'Must flatten self-overwriting decoders for all tables');
+  const multiCtx = {};
+  new Function('Out', foldedMulti.replace('var Out = {};', '') + '\nreturn Out;')(multiCtx);
+  assert.equal(multiCtx.p1({ firstProp: 'A' }), 'A:A:firstProp', 'Plugin 1 executes accurately including colliding alias');
+  assert.equal(multiCtx.p2({ secondProp: 'B' }), 'B:B', 'Plugin 2 executes accurately including colliding alias');
+  assert.equal(multiCtx.p3(), 0x103, 'Result of decoder call (_0xcafe = _0xDec(0x102)) must not poison _0xcafe into an alias');
+
   // B) DomNode.style.font shorthand parser (`OpenTypePixelFont.js` compatibility)
   const prevScreen = globalThis.screen;
   globalThis.screen = { width: 1280, height: 720, addEventListener() {}, removeEventListener() {}, getContext() { return { canvas: { width: 1280, height: 720 } }; } };
@@ -4384,7 +4410,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.9', 'SW2RPGMGL_VERSION must be bumped to 0.3.9');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.10', 'SW2RPGMGL_VERSION must be bumped to 0.3.10');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4474,7 +4500,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.9 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.10 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4513,7 +4539,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.9 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.10 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4522,7 +4548,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.9 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.10 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -5816,7 +5842,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 {
   const prevScreen = globalThis.screen;
   const built = await build({
-    entryPoints: [new URL('../src/output-size.ts', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')],
+    entryPoints: [fileURLToPath(new URL('../src/output-size.ts', import.meta.url))],
     bundle: true, format: 'esm', write: false, logLevel: 'silent',
   });
   const out = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
@@ -5842,7 +5868,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 // Per-game button map (launcher game settings): navigator.getGamepads() reports the remapped buttons
 {
   const built = await build({
-    entryPoints: [new URL('../src/button-map.ts', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')],
+    entryPoints: [fileURLToPath(new URL('../src/button-map.ts', import.meta.url))],
     bundle: true, format: 'esm', write: false, logLevel: 'silent',
   });
   const bm = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
@@ -5894,7 +5920,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 // Quick Menu Controls page: changes apply at once and are saved into sw2rpgmgl.json (other settings kept)
 {
   const built = await build({
-    entryPoints: [new URL('../src/quick-menu-ui.ts', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')],
+    entryPoints: [fileURLToPath(new URL('../src/quick-menu-ui.ts', import.meta.url))],
     bundle: true, format: 'esm', write: false, logLevel: 'silent',
   });
   const qm = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
@@ -6797,6 +6823,20 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     assert.deepEqual(calls[0], ['deflate', 1, 0], 'native deflate, level 1 like MZ');
     assert.equal(await SM.zipToJson(zip), json);
     assert.equal(calls[1][0], 'inflate');
+    // Plugin-wrapped StorageManager still gets native zlib via pako.deflate / pako.inflate
+    const fakePako = {
+      deflate: () => { throw new Error('JS pako should not run'); },
+      inflate: () => { throw new Error('JS pako should not run'); },
+    };
+    const wrappedSM = {
+      jsonToZip: (s) => Promise.resolve(fakePako.deflate(s, { to: 'string', level: 1 })),
+      zipToJson: (z) => Promise.resolve(fakePako.inflate(z, { to: 'string' })),
+    };
+    assert.ok(mod.installMzNativeSaveZip({ StorageManager: wrappedSM, pako: fakePako }));
+    calls.length = 0;
+    const zip2 = await wrappedSM.jsonToZip(json);
+    assert.deepEqual(calls[0], ['deflate', 1, 0], 'wrapped SM uses native pako.deflate');
+    assert.equal(await wrappedSM.zipToJson(zip2), json, 'wrapped SM round-trips via native pako.inflate');
   } finally {
     globalThis.__drNative = prev;
   }
