@@ -884,6 +884,7 @@ module SW2KeepTilesets
 			ensure_wrapped
 			SW2FastTilemap.ensure_installed
 			SW2FastCustomTilemap.ensure_installed
+			SW2LocationSigns.ensure_installed
 		end
 	end
 end
@@ -1082,6 +1083,144 @@ module SW2FastCustomTilemap
 		System.puts("[compat] CustomTilemap fast-path enabled (native pos, cached tile/z, zero redundant tone/color)") rescue nil
 	rescue StandardError => e
 		System.puts("[compat] CustomTilemap fast-path skipped: #{e.class}: #{e.message}") rescue nil
+	end
+end
+
+# --- Speed: Pokemon Essentials map name sign (LocationWindow; this fork family only):
+#     every map crossing built a new Window_AdvancedTextPokemon and drew the name three times
+#     (new, resizeToFit, text=): 12-20 ms per crossing. The last MAX signs are kept hidden when the
+#     game disposes them and shown again for the same name. Toward the game a kept window acts as
+#     disposed (dispose / disposed?), so its own update / dispose logic is unchanged. A kept window
+#     belongs to the sign that shows it (@sw2_owner): the game keeps old, closed signs in its sprite
+#     list and still calls disposed? / update / dispose on them, so every other sign object sees the
+#     window as gone and leaves it alone (else an old sign took over a reused window and closed it
+#     at once: the sign of a map visited before never showed again). Kept only when
+#     everything that changes the drawing is the same (name, screen size, frame / text skin / language
+#     options), never for a sign whose text the game changed or one made in speech-bubble mode.
+module SW2LocationSigns
+	MAX = 8
+	@installed = false
+	@pool = [] # [key, window], oldest first
+
+	def self.sys_key
+		ps = $PokemonSystem
+		return nil unless ps
+		[:@frame, :@textskin, :@language, :@screensize].map { |iv| ps.instance_variable_get(iv) }
+	rescue StandardError
+		nil
+	end
+
+	def self.key_for(text)
+		[text, Graphics.width, Graphics.height, sys_key]
+	end
+
+	def self.bubble_mode?
+		(($PokemonTemp && $PokemonTemp.respond_to?(:speechbubble_bubble) && $PokemonTemp.speechbubble_bubble).to_i rescue 0) > 0
+	end
+
+	def self.take(key)
+		idx = @pool.index { |k, _w| k == key }
+		return nil unless idx
+		@pool.delete_at(idx)[1]
+	end
+
+	# frees it for good (nil: our dispose / disposed? pass through to the game's)
+	def self.really_dispose(win)
+		win.instance_variable_set(:@sw2_released, nil)
+		vp = win.viewport
+		win.dispose
+		vp.dispose if vp && !vp.disposed?
+	rescue StandardError
+	end
+
+	def self.release(win)
+		key = win.instance_variable_get(:@sw2_sign_key)
+		if key.nil? || win.text != key[0] || key != key_for(key[0])
+			really_dispose(win)
+			return
+		end
+		# hide before marking it released: the game's visible= redraws nothing once disposed? is true
+		win.visible = false
+		win.instance_variable_set(:@sw2_released, true)
+		win.instance_variable_set(:@sw2_owner, nil)
+		@pool << [key, win]
+		really_dispose(@pool.shift[1]) while @pool.size > MAX
+	end
+
+	# The game's window: its dispose hides it for reuse, disposed? reports true until reused
+	def self.adopt(win, key, owner)
+		win.instance_variable_set(:@sw2_sign_key, key)
+		win.instance_variable_set(:@sw2_released, false)
+		win.instance_variable_set(:@sw2_owner, owner)
+		def win.dispose
+			return super if @sw2_released.nil?
+			return if @sw2_released
+			SW2LocationSigns.release(self)
+		end
+		def win.disposed?
+			@sw2_released ? true : super
+		end
+		win
+	end
+
+	def self.ensure_installed
+		return if @installed
+		return unless defined?(::LocationWindow) && defined?(::Window_AdvancedTextPokemon)
+		lw = ::LocationWindow
+		needed = %i[format_location_name set_close_automatically update dispose disposed?]
+		return unless needed.all? { |m| lw.method_defined?(m) } && lw.instance_method(:initialize).arity == 1
+		@installed = true
+		lw.prepend(Module.new do
+			def initialize(name)
+				text = (format_location_name(name) rescue nil)
+				if text.is_a?(String) && !SW2LocationSigns.bubble_mode?
+					key = SW2LocationSigns.key_for(text)
+					win = SW2LocationSigns.take(key)
+					if win
+						# same setup as the game's LocationWindow#initialize, without drawing the name again
+						win.instance_variable_set(:@sw2_released, false)
+						win.instance_variable_set(:@sw2_owner, self)
+						win.x = 0
+						win.y = -win.height
+						win.visible = true
+						@window = win
+						@currentmap = $game_map.map_id
+						@frames = 0
+						@close_automatically = true
+						return
+					end
+					super(name)
+					SW2LocationSigns.adopt(@window, key, self) if @window && @window.text == text
+					return
+				end
+				super(name)
+			end
+
+			# an older sign object whose window was kept and now shows another sign: gone, and hands off
+			def sw2_stale?
+				w = @window
+				w && w.instance_variable_defined?(:@sw2_owner) && !w.instance_variable_get(:@sw2_owner).equal?(self)
+			end
+
+			def disposed?
+				sw2_stale? ? true : super
+			end
+
+			def update
+				super unless sw2_stale?
+			end
+
+			def dispose
+				super unless sw2_stale?
+			end
+
+			def text=(value)
+				super unless sw2_stale?
+			end
+		end)
+		System.puts("[compat] map name signs are kept and shown again without redrawing") rescue nil
+	rescue StandardError => e
+		System.puts("[compat] map name sign reuse skipped: #{e.class}: #{e.message}") rescue nil
 	end
 end
 

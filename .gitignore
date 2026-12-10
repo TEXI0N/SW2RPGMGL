@@ -1,4 +1,3 @@
-# Built release artifacts & binaries (upload NROs via GitHub Releases instead of git history)
 dist/
 *.nro
 *.elf
@@ -8,29 +7,22 @@ dist/
 *.d
 *.a
 
-# Upstream source clones (fetched by scripts/wsl-setup-and-build.sh & scripts/wsl-build-mkxpz.sh)
 upstream/
 
-# Build & bundler outputs
 launcher/build-switch2/
 loader/romfs/main.js
 loader/romfs/mz-main.js
-# Copied from the BrowserWoditor download by scripts/wsl-build-wolf.sh
 wolf-engine/romfs/
 **/node_modules/
 **/__pycache__/
 *.pyc
-# LF copies of the build scripts for WSL (sed 's/\r$//' scripts/x.sh > scripts/.x.rf.sh)
 scripts/.*.rf.sh
 
-# Local editor & assistant settings
 .vscode/
 .idea/
 .claude/settings.local.json
-# Working notes with local paths (not for the public repo)
 CLAUDE.md
 
-# Logs & OS junk
 *.log
 *.tmp
 .DS_Store

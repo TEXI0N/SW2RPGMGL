@@ -5,6 +5,7 @@
 import type { AssetReader } from './assets';
 import { installGlyphFallback } from './glyph-fallback';
 import { decodeUtf8Safe, encodeUtf8Safe } from './node-compat';
+import type { PreparedScriptCache } from './script-cache';
 import { RepeatedPattern } from './repeated-pattern';
 import { log } from './log';
 
@@ -144,6 +145,8 @@ export interface BrowserHostOptions {
   displayMode?: DisplayMode;
   filterMode?: FilterMode;
   enableWebGL?: boolean;
+  /** prepared game scripts from earlier starts (script-cache.ts) */
+  scriptCache?: PreparedScriptCache | null;
 }
 
 /**
@@ -423,6 +426,7 @@ export function createBrowserHost(
   options?: BrowserHostOptions,
 ): BrowserHost {
   const enableWebGL = Boolean(options?.enableWebGL);
+  const scriptCache = options?.scriptCache ?? null;
   // before any game font is registered: per-character fallback to the Switch system font
   installGlyphFallback(log);
   const screenCtx = enableWebGL ? null : screenSurface.getContext('2d');
@@ -1461,6 +1465,12 @@ export function createBrowserHost(
 
   const rawFetch: typeof fetch = (globalThis as any).__drNativeFetch || globalThis.fetch.bind(globalThis);
   (globalThis as any).__drNativeFetch = rawFetch;
+  const NativeResponse: typeof Response = (globalThis as any).__drNativeResponse || globalThis.Response;
+  (globalThis as any).__drNativeResponse = NativeResponse;
+  const NativeRequest: typeof Request = (globalThis as any).__drNativeRequest || globalThis.Request;
+  (globalThis as any).__drNativeRequest = NativeRequest;
+  const NativeHeaders: typeof Headers = (globalThis as any).__drNativeHeaders || globalThis.Headers;
+  (globalThis as any).__drNativeHeaders = NativeHeaders;
 
   // Ordered script queue (preserves RPG Maker MV plugin load order)
   let scriptChain: Promise<void> = Promise.resolve();
@@ -1533,8 +1543,12 @@ export function createBrowserHost(
         return;
       }
       const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
-      const source = decodeScriptBytes(bytes);
-      const prepared = filter(path, source, { nativeGlobal: nativeScriptRunner() !== null });
+      const nativeGlobal = nativeScriptRunner() !== null;
+      let prepared = scriptCache?.lookup(path, bytes, nativeGlobal) ?? null;
+      if (prepared === null) {
+        prepared = filter(path, decodeScriptBytes(bytes), { nativeGlobal });
+        scriptCache?.store(path, bytes, prepared, performance.now() - tRead, nativeGlobal);
+      }
       const tPrep = performance.now();
       scriptTimes.prepare += tPrep - tRead;
       if (tPrep - tRead > scriptTimes.slowestMs) {
@@ -1567,6 +1581,15 @@ export function createBrowserHost(
             throw firstErr;
           }
         }
+        // Protect native resourceFetch / Response / Request / Headers from top-level `function fetch()` polyfills
+        // (e.g. whatwg-fetch in live2dcubismframework_custom.js) whose hoisted declarations clobber globalThis and break nx.js Image loading!
+        if ((globalThis as any).fetch !== resourceFetch && (globalThis as any).fetch?.polyfill === true) {
+          (globalThis as any).fetch = resourceFetch;
+          if (NativeResponse) (globalThis as any).Response = NativeResponse;
+          if (NativeRequest) (globalThis as any).Request = NativeRequest;
+          if (NativeHeaders) (globalThis as any).Headers = NativeHeaders;
+          log(`[script] restored native fetch/Response after whatwg-fetch polyfill in ${path}`);
+        }
         onDone?.();
       } catch (err) {
         let msg: string;
@@ -1594,9 +1617,14 @@ export function createBrowserHost(
       pendingCount--;
       if (pendingCount === 0 && scriptTimes.n >= 10) {
         const t = scriptTimes;
+        const cacheInfo = scriptCache && (scriptCache.hits > 0 || scriptCache.stored > 0)
+          ? `; prepared-script cache: ${scriptCache.hits} used (${Math.round(scriptCache.savedMs)}ms of preparing skipped), ` +
+            `${scriptCache.stored} stored`
+          : '';
         log(`[diag] ${t.n} scripts loaded in ${(performance.now() - t.start).toFixed(0)}ms: waiting for files ${t.wait.toFixed(0)}ms, ` +
-          `preparing ${t.prepare.toFixed(0)}ms (slowest ${t.slowest} ${t.slowestMs.toFixed(0)}ms), running ${t.run.toFixed(0)}ms`);
+          `preparing ${t.prepare.toFixed(0)}ms (slowest ${t.slowest} ${t.slowestMs.toFixed(0)}ms), running ${t.run.toFixed(0)}ms${cacheInfo}`);
       }
+      if (pendingCount === 0) scriptCache?.flush();
       if (pendingCount === 0) Object.assign(scriptTimes, { n: 0, wait: 0, prepare: 0, run: 0, slowest: '', slowestMs: 0 });
     });
     scriptChain = job.catch(() => {});
@@ -1731,9 +1759,7 @@ export function createBrowserHost(
         toString: () => node.className,
       };
     }
-    appendChild<T extends DomNode>(child: T): T {
-      child.parentNode = this;
-      this.children.push(child);
+    private _onChildInserted(child: DomNode): void {
       if (this === document.body && child instanceof CanvasNode && (child.id === 'GameCanvas' || child.id === 'gameCanvas')) {
         gameCanvas = child;
         viewportDirty = true;
@@ -1772,6 +1798,13 @@ export function createBrowserHost(
                     throw firstErr;
                   }
                 }
+                if ((globalThis as any).fetch !== resourceFetch && (globalThis as any).fetch?.polyfill === true) {
+                  (globalThis as any).fetch = resourceFetch;
+                  if (NativeResponse) (globalThis as any).Response = NativeResponse;
+                  if (NativeRequest) (globalThis as any).Request = NativeRequest;
+                  if (NativeHeaders) (globalThis as any).Headers = NativeHeaders;
+                  log(`[script] restored native fetch/Response after whatwg-fetch polyfill in ${vpath}`);
+                }
                 child._fireLoad();
               } catch (err) {
                 const msg = err instanceof Error ? (err.stack || `${err.name}: ${err.message}`) : String(err);
@@ -1784,6 +1817,11 @@ export function createBrowserHost(
           }
         }
       }
+    }
+    appendChild<T extends DomNode>(child: T): T {
+      child.parentNode = this;
+      this.children.push(child);
+      this._onChildInserted(child);
       return child;
     }
     insertBefore<T extends DomNode>(child: T, ref: DomNode | null): T {
@@ -1791,6 +1829,7 @@ export function createBrowserHost(
       if (idx < 0) return this.appendChild(child);
       child.parentNode = this;
       this.children.splice(idx, 0, child);
+      this._onChildInserted(child);
       return child;
     }
     removeChild<T extends DomNode>(child: T): T {
@@ -2777,7 +2816,31 @@ export function createBrowserHost(
     setRequestHeader() {}
     overrideMimeType() {}
     abort() {}
-    getResponseHeader() { return null; }
+    private _contentType(): string {
+      const clean = this._url.split(/[?#]/, 1)[0].toLowerCase();
+      if (clean.endsWith('.png') || clean.endsWith('.rpgmvp') || clean.endsWith('.png_')) return 'image/png';
+      if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+      if (clean.endsWith('.webp')) return 'image/webp';
+      if (clean.endsWith('.gif')) return 'image/gif';
+      if (clean.endsWith('.json')) return 'application/json';
+      if (clean.endsWith('.xml') || clean.endsWith('.svg')) return 'application/xml';
+      if (clean.endsWith('.txt') || clean.endsWith('.csv')) return 'text/plain';
+      if (clean.endsWith('.js')) return 'application/javascript';
+      if (clean.endsWith('.ogg') || clean.endsWith('.rpgmvo') || clean.endsWith('.ogg_')) return 'audio/ogg';
+      if (clean.endsWith('.m4a') || clean.endsWith('.rpgmvm') || clean.endsWith('.m4a_')) return 'audio/mp4';
+      if (clean.endsWith('.wav')) return 'audio/wav';
+      if (clean.endsWith('.mp3')) return 'audio/mpeg';
+      return 'application/octet-stream';
+    }
+    getResponseHeader(name?: string) {
+      if (this.status !== 200) return null;
+      if (String(name ?? '').toLowerCase() === 'content-type') return this._contentType();
+      return null;
+    }
+    getAllResponseHeaders() {
+      if (this.status !== 200) return '';
+      return `content-type: ${this._contentType()}\r\n`;
+    }
 
     private _fire(type: string) {
       const ev = new Event(type);
@@ -2822,7 +2885,7 @@ export function createBrowserHost(
           if (this.responseType === 'arraybuffer') {
             this.response = bytes;
           } else if (this.responseType === 'blob') {
-            this.response = new Blob([bytes]);
+            this.response = new Blob([bytes], { type: this._contentType() });
           } else if (this.responseType === 'json') {
             const text = new TextDecoder().decode(bytes);
             this.responseText = text;
@@ -2990,8 +3053,8 @@ export function createBrowserHost(
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     if (/^(?:blob|data):/i.test(url)) return rawFetch(input, init);
     const bytes = await assets.read(url);
-    if (!bytes) return new Response('Not Found', { status: 404 });
-    return new Response(bytes, { status: 200 });
+    if (!bytes) return new NativeResponse('Not Found', { status: 404 });
+    return new NativeResponse(bytes, { status: 200 });
   };
 
   // Fix nx.js's built-in TextEncoder.prototype.encode: upstream nx.js allocates only `1.5 * len` bytes
@@ -3208,6 +3271,10 @@ export function createBrowserHost(
       const origDispatch = img.dispatchEvent.bind(img);
       img.dispatchEvent = (ev: Event) => {
         if (ev.type === 'load' || ev.type === 'error') {
+          if (ev.type === 'error') {
+            const detail = (ev as any)?.message || (ev as any)?.error || '';
+            log(`[image] error (${String(img.src || '')})${detail ? `: ${String(detail)}` : ''}`);
+          }
           setTimeout(() => origDispatch(ev), 0);
           return true;
         }

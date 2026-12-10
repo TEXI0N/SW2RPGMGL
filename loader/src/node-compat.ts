@@ -1378,13 +1378,24 @@ export function installNodeCompat(
   pathMod.posix = pathMod;
   pathMod.win32 = pathMod;
 
+  const existsCache = new Map<string, boolean>();
+  const invalidateExistsCache = () => { if (existsCache.size > 0) existsCache.clear(); };
+
   const fsMod: Record<string, any> = {
     constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
     existsSync(raw: string): boolean {
       if (!sw) return false;
-      const p = resolveReadPath(raw);
-      if (!p) return false;
-      try { return sw.statSync(p) !== null; } catch { return false; }
+      const key = String(raw ?? '');
+      const cached = existsCache.get(key);
+      if (cached !== undefined) return cached;
+      const p = resolveReadPath(key);
+      let ok = false;
+      if (p) {
+        try { ok = sw.statSync(p) !== null; } catch { ok = false; }
+      }
+      if (existsCache.size > 4096) existsCache.clear();
+      existsCache.set(key, ok);
+      return ok;
     },
     exists(raw: string, cb?: (ok: boolean) => void): void {
       const ok = fsMod.existsSync(raw);
@@ -1485,6 +1496,7 @@ export function installNodeCompat(
       const parent = pathMod.dirname(p);
       ensureDir(sw, parent);
       dirCache.delete(parent);
+      invalidateExistsCache();
       if (typeof data === 'string') {
         const encoded = encodeUtf8Safe(data);
         sw.writeFileSync(p, encoded.buffer as ArrayBuffer);
@@ -1541,6 +1553,7 @@ export function installNodeCompat(
       if (p) {
         ensureDir(sw, p);
         dirCache.delete(pathMod.dirname(p));
+        invalidateExistsCache();
       }
     },
     mkdir(raw: string, optsOrCb?: any, maybeCb?: (err: Error | null) => void): void {
@@ -1560,6 +1573,7 @@ export function installNodeCompat(
         if (sw.statSync(p)) {
           sw.removeSync(p);
           dirCache.delete(pathMod.dirname(p));
+          invalidateExistsCache();
         }
       } catch { /* ignore */ }
     },
@@ -1583,6 +1597,7 @@ export function installNodeCompat(
       try { sw.removeSync(src); } catch { /* ignore */ }
       dirCache.delete(pathMod.dirname(src));
       dirCache.delete(pathMod.dirname(dst));
+      invalidateExistsCache();
     },
     // { withFileTypes: true } gives Node's Dirent objects (isFile / isDirectory): plugins that list folders with
     // it failed with "item.isFile is not a function"
@@ -1723,7 +1738,15 @@ export function installNodeCompat(
   };
 
   const nwGuiMod = {
-    Window: { get: () => fakeWindow },
+    Window: {
+      get: () => fakeWindow,
+      open: (_url?: string, _opts?: any, cb?: (win: any) => void) => {
+        if (typeof cb === 'function') {
+          try { cb(fakeWindow); } catch { /* ignore */ }
+        }
+        return fakeWindow;
+      },
+    },
     App: { argv: nwArgv, fullArgv: nwArgv, dataPath: cleanSaveDir, quit: () => { if (typeof target.close === 'function') target.close(); else sw?.exit(); } },
     Screen: nwScreenMod,
     Menu: class { items: any[] = []; append(x: any) { this.items.push(x); } createMacBuiltin() {} },
@@ -2087,7 +2110,7 @@ export function installNodeCompat(
     cwd: () => appRoot,
     hrtime: hrtimeFn,
     mainModule: { filename: `${cleanWww}/index.html` },
-    versions: { node: '18.0.0', nw: '0.29.4', 'nw-flavor': 'normal' },
+    versions: { node: '18.0.0', nw: '0.29.4', 'node-webkit': '0.29.4', 'nw-flavor': 'normal' },
     nextTick: (fn: (...a: any[]) => void, ...args: any[]) => Promise.resolve().then(() => fn(...args)),
   };
 

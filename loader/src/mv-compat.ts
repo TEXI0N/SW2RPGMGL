@@ -31,6 +31,7 @@ export const DEFAULT_SKIPPED_PLUGINS = new Set([
   '111_InputForm.js',       // Replaced by Switch 2 native swkbd (prompt()) hook below
   'MakeScreenMovie.js',     // PC Chrome/NW.js MediaRecorder screen video recorder
   'RecScene.js',            // PC Chrome/NW.js MediaRecorder screen video recorder
+  'FPSLimit.js',            // PC 120Hz+ setTimeout+rAF limiter; misses Switch 2's 60Hz VSync (~35 FPS cap)
 ]);
 
 export interface AudioSupport {
@@ -1299,6 +1300,12 @@ export function createScriptPreparer(extraSkipPlugins?: string[]): ScriptFilter 
       }
       return null;
     }
+    // Skip legacy core-js 2.x ES6 polyfill bundles (e.g. EISLive2D's `js/libs/core.min.js`):
+    // V8 15 already has all ES6+ built-ins natively, and core-js 2.x can clobber native Promise/URL internals.
+    if (base === 'core.min.js' && /core-js\s+2\./i.test(source.slice(0, 256))) {
+      log(`[script] skipped legacy core-js 2.x polyfill (native V8 ES6+): ${path}`);
+      return null;
+    }
     // a native classic script (runGameScript) keeps strict-mode top-level vars global, like a <script> tag
     let stripped = opts?.nativeGlobal ? source : stripTopLevelUseStrict(source);
     if (path.toLowerCase().includes('js/libs/')) return wrapAsmFactory(stripped);
@@ -2013,6 +2020,21 @@ export function installMvCompat(
       log(`[Graphics.printError] ${title}: ${detail}`);
       options?.onFatalError?.(title, detail);
     };
+    Graphics.printLoadingError = (url: string) => {
+      const cleanUrl = String(url || '(unknown)');
+      let extra = '';
+      try {
+        const fsReq = typeof runtime.require === 'function' ? runtime.require('fs') : null;
+        if (fsReq && typeof fsReq.existsSync === 'function') {
+          const exists = fsReq.existsSync(cleanUrl);
+          const sz = exists && typeof fsReq.statSync === 'function' ? fsReq.statSync(cleanUrl)?.size : -1;
+          extra = exists ? ` (exists on SD, ${sz} bytes)` : ' (NOT FOUND on SD)';
+        }
+      } catch { /* ignore */ }
+      const detail = `Failed to load: ${cleanUrl}${extra}`;
+      log(`[Graphics.printLoadingError] ${detail}`);
+      options?.onFatalError?.('Loading Error', detail);
+    };
 
     // WebGL-state compatibility shim on PIXI.CanvasRenderer for plugins (e.g. Khas Ultra/Advanced Lighting,
     // SubtractiveBlend, MPP_BlendMode) that hook Graphics._createRenderer and touch renderer.state.blendModes
@@ -2665,6 +2687,289 @@ export function installMvCompat(
       } catch { /* ignore */ }
       options?.onFatalError?.(header, msg);
     };
+  }
+
+  // 5b. EISLive2D: await async Live2DUtils.cacheModel() before Scene_Boot.start() so plugins
+  // calling Live2DUtils.getModel(...).adjustScale() in Scene_Boot.start() don't see an empty cache.
+  if (
+    runtime.Live2DUtils &&
+    typeof runtime.Live2DUtils.cacheModel === 'function' &&
+    typeof runtime.Live2DUtils.loadModelSettings === 'function' &&
+    runtime.Scene_Boot?.prototype &&
+    !runtime.Live2DUtils.__drBootAwait
+  ) {
+    runtime.Live2DUtils.__drBootAwait = true;
+    let pendingLive2DModels = 0;
+    const origLoadSettings = runtime.Live2DUtils.loadModelSettings;
+    runtime.Live2DUtils.loadModelSettings = function (this: any, ...args: any[]) {
+      pendingLive2DModels++;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        pendingLive2DModels = Math.max(0, pendingLive2DModels - 1);
+      };
+      try {
+        const p = origLoadSettings.apply(this, args);
+        if (p && typeof p.then === 'function') {
+          return p.then(
+            (v: any) => {
+              // Decrement on the microtask AFTER cacheModel's .then() adds the model to Live2DCache
+              Promise.resolve().then(finish);
+              return v;
+            },
+            (err: any) => {
+              finish();
+              throw err;
+            },
+          );
+        }
+        finish();
+        return p;
+      } catch (err) {
+        finish();
+        throw err;
+      }
+    };
+    const origBootReady = runtime.Scene_Boot.prototype.isReady;
+    if (typeof origBootReady === 'function') {
+      runtime.Scene_Boot.prototype.isReady = function (this: any) {
+        if (pendingLive2DModels > 0) return false;
+        return origBootReady.call(this);
+      };
+    }
+    log('[compat] EISLive2D: Scene_Boot.isReady waits for async Live2D model cache');
+  }
+
+  // 5b2. Live2D Cubism 4 LAppTextureManager: throttle bulk PNG decodes, cap 2048+ textures to 1024px (4x less VRAM;
+  // Live2D UVs are normalized 0..1), skip mipmaps on capped textures, and drop the retained CPU `textureInfo.img`
+  // reference after upload so games with 50+ 2048x2048 event CG textures don't OOM (ext 714MiB / GL_OUT_OF_MEMORY).
+  // Encrypted/non-.png paths (e.g. `.rpgmvp` handled by `enc_lv2d.js`) delegate directly to the original method.
+  if (
+    runtime.LAppTextureManager?.prototype &&
+    typeof runtime.LAppTextureManager.prototype.createTextureFromPngFile === 'function' &&
+    !runtime.LAppTextureManager.prototype.__drMemSafeTex
+  ) {
+    runtime.LAppTextureManager.prototype.__drMemSafeTex = true;
+    const origCreateTex = runtime.LAppTextureManager.prototype.createTextureFromPngFile;
+    const MAX_L2D_TEX_DIM = 1024;
+    const MAX_CONCURRENT_L2D_LOADS = 8;
+    const queue: Array<() => void> = [];
+    let activeLoads = 0;
+    let uploadedCount = 0;
+    let downscaleCanvas: any = null;
+    const pumpQueue = () => {
+      while (activeLoads < MAX_CONCURRENT_L2D_LOADS && queue.length > 0) {
+        const job = queue.shift()!;
+        activeLoads++;
+        job();
+      }
+    };
+    runtime.LAppTextureManager.prototype.createTextureFromPngFile = function (
+      this: any,
+      fileName: string,
+      usePremultiply: boolean,
+      callback: (info: any) => void,
+    ) {
+      if (typeof fileName !== 'string' || !/\.png(?:$|\?)/i.test(fileName)) {
+        return origCreateTex.apply(this, arguments);
+      }
+      const gl2d = runtime.$gameLive2d;
+      if (gl2d && !gl2d.gl && Graphics?._renderer) {
+        gl2d.gl = Graphics._renderer.gl;
+        gl2d.canvas = Graphics._renderer.view;
+      }
+      // Cache hit: reuse existing GL texture without re-decoding the PNG or retaining an Image
+      if (this._textures && typeof this._textures.begin === 'function') {
+        for (let ite = this._textures.begin(); ite.notEqual(this._textures.end()); ite.preIncrement()) {
+          const ptr = ite.ptr();
+          if (ptr && ptr.fileName == fileName && ptr.usePremultply == usePremultiply) {
+            setTimeout(() => { try { callback(ptr); } catch { /* ignore */ } }, 0);
+            return;
+          }
+        }
+      }
+      const self = this;
+      queue.push(() => {
+        const ImgCtor = (globalThis as any).Image;
+        const img = new ImgCtor();
+        let finished = false;
+        const done = () => {
+          if (finished) return;
+          finished = true;
+          try { img.onload = null; img.onerror = null; img.src = ''; } catch { /* ignore */ }
+          activeLoads = Math.max(0, activeLoads - 1);
+          uploadedCount++;
+          if (uploadedCount % 16 === 0 && typeof runtime.gc === 'function') {
+            try { runtime.gc(); } catch { /* ignore */ }
+          }
+          pumpQueue();
+        };
+        img.onload = () => {
+          let info: any = null;
+          try {
+            const gl = runtime.$gameLive2d?.gl || Graphics?._renderer?.gl;
+            if (gl) {
+              const iw = img.naturalWidth || img.width || 0;
+              const ih = img.naturalHeight || img.height || 0;
+              let uploadSrc: any = img;
+              let uw = iw;
+              let uh = ih;
+              let capped = false;
+              if ((iw > MAX_L2D_TEX_DIM || ih > MAX_L2D_TEX_DIM) && typeof OffscreenCanvas !== 'undefined') {
+                const scale = Math.min(MAX_L2D_TEX_DIM / iw, MAX_L2D_TEX_DIM / ih);
+                uw = Math.max(1, Math.round(iw * scale));
+                uh = Math.max(1, Math.round(ih * scale));
+                if (!downscaleCanvas || downscaleCanvas.width !== uw || downscaleCanvas.height !== uh) {
+                  downscaleCanvas = new OffscreenCanvas(uw, uh);
+                }
+                const dctx = downscaleCanvas.getContext('2d');
+                if (dctx) {
+                  dctx.clearRect(0, 0, uw, uh);
+                  dctx.drawImage(img, 0, 0, uw, uh);
+                  uploadSrc = downscaleCanvas;
+                  capped = true;
+                }
+              }
+              const tex = gl.createTexture();
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, capped ? gl.LINEAR : gl.LINEAR_MIPMAP_LINEAR);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+              if (usePremultiply) {
+                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+              }
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSrc);
+              if (!capped) {
+                gl.generateMipmap(gl.TEXTURE_2D);
+              }
+              gl.bindTexture(gl.TEXTURE_2D, null);
+              const TexInfoCtor = runtime.TextureInfo;
+              info = typeof TexInfoCtor === 'function' ? new TexInfoCtor() : {};
+              info.fileName = fileName;
+              info.width = uw;
+              info.height = uh;
+              info.id = tex;
+              info.img = null; // do not retain decoded CPU Image after GL upload
+              info.usePremultply = usePremultiply;
+              self._textures?.pushBack?.(info);
+            }
+          } catch (e) {
+            log(`[compat] LAppTextureManager upload error (${fileName}): ${String(e)}`);
+          } finally {
+            done();
+          }
+          if (info) {
+            try { callback(info); } catch { /* ignore */ }
+          }
+        };
+        img.onerror = () => {
+          done();
+        };
+        img.src = fileName;
+      });
+      pumpQueue();
+    };
+    log('[compat] Live2D Cubism 4 LAppTextureManager: throttled PNG decode, 1024px cap & CPU image release enabled');
+  }
+
+  // 5b3. Live2D Cubism 4 invisible-model draw skip & PIXI WebGL blend-state reset:
+  //      Customized Live2DInterfaceMV/live2dcubismframework_custom plugins often comment out the
+  //      `$gameLive2d.visible[i+1]` guard and draw ALL preloaded models every frame with `model._a = 0`
+  //      (1,000+ invisible draw calls/frame = 70ms/frame), and also forget to reset PIXI's cached
+  //      WebGL blendFunc after Live2D mutates `gl.blendFuncSeparate` (corrupting subsequent shadows/lights).
+  if (
+    runtime.LAppModel?.prototype &&
+    typeof runtime.LAppModel.prototype.draw === 'function' &&
+    !runtime.LAppModel.prototype.__drSkipInvisibleDraw
+  ) {
+    runtime.LAppModel.prototype.__drSkipInvisibleDraw = true;
+    const origLAppDraw = runtime.LAppModel.prototype.draw;
+    runtime.LAppModel.prototype.draw = function (this: any) {
+      if (typeof this._a === 'number' && this._a <= 0) return;
+      return origLAppDraw.apply(this, arguments);
+    };
+  }
+  const l2dSpriteNewProto = runtime.PIXI?.Live2DSprite_new?.prototype;
+  if (
+    l2dSpriteNewProto &&
+    typeof l2dSpriteNewProto._renderWebGL === 'function' &&
+    !l2dSpriteNewProto.__drSkipIdleRender
+  ) {
+    l2dSpriteNewProto.__drSkipIdleRender = true;
+    const origL2dRender = l2dSpriteNewProto._renderWebGL;
+    l2dSpriteNewProto._renderWebGL = function (this: any, renderer: any) {
+      const gl2d = runtime.$gameLive2d;
+      if (
+        this.modelReady &&
+        (!this.onModelReady || this.onModelReady.length === 0) &&
+        gl2d &&
+        Array.isArray(gl2d.visible)
+      ) {
+        let anyVisible = false;
+        const vis = gl2d.visible;
+        const alpha = gl2d.A;
+        for (let i = 0; i < vis.length; i++) {
+          if (vis[i] && (!Array.isArray(alpha) || alpha[i] === undefined || alpha[i] > 0)) {
+            anyVisible = true;
+            break;
+          }
+        }
+        if (!anyVisible) return;
+      }
+      const res = origL2dRender.call(this, renderer);
+      try {
+        renderer?.state?.resetToDefault?.();
+        // resetToDefault() also unbinds the vertex array object, but PIXI v4 keeps `_activeVao` cached:
+        // the next draw (e.g. message text) then skipped binding its VAO and drew nothing. Forget the
+        // cached VAO and shader (Live2D switched programs too) so the next draw binds its own again.
+        if (renderer && '_activeVao' in renderer) renderer._activeVao = null;
+        if (renderer && '_activeShader' in renderer) renderer._activeShader = null;
+      } catch { /* ignore */ }
+      return res;
+    };
+    log('[compat] Live2DInterfaceMV: invisible-model skip & WebGL state reset enabled');
+  }
+
+  // 5c. Aetherflow_PreloadEverything: never let a missing optional preload image or failed audio
+  // preload deadlock Scene_Boot.isReady() on the loading screen.
+  if (runtime.Aetherflow?.Preload && !runtime.Aetherflow.Preload.__drSafePreload) {
+    runtime.Aetherflow.Preload.__drSafePreload = true;
+    const AC = runtime.AudioCache?.prototype;
+    if (AC && typeof AC.isReady === 'function') {
+      AC.isReady = function (this: any) {
+        const items = this._items || {};
+        return !Object.keys(items).some((key) => {
+          const buf = items[key]?.buffer;
+          if (!buf) return false;
+          if (typeof buf.isError === 'function' && buf.isError()) return false;
+          if (buf._hasError) return false;
+          return typeof buf.isReady === 'function' && !buf.isReady();
+        });
+      };
+    }
+    const SB = runtime.Scene_Boot;
+    if (SB && typeof SB.loadGlobalContainer === 'function') {
+      const origLoadGlobal = SB.loadGlobalContainer;
+      SB.loadGlobalContainer = function (this: any) {
+        const gc = runtime.Aetherflow?.Preload?.GlobalContainer;
+        const imgs = gc?.Images;
+        const fsReq = typeof runtime.require === 'function' ? (() => { try { return runtime.require('fs'); } catch { return null; } })() : null;
+        if (Array.isArray(imgs) && fsReq && typeof fsReq.existsSync === 'function') {
+          const Dec = runtime.Decrypter;
+          const imgExt = Dec?.hasEncryptedImages ? '.rpgmvp' : '.png';
+          gc.Images = imgs.filter((image: any) => {
+            if (typeof image !== 'string') return false;
+            const parts = image.split('/');
+            if (parts.length < 2) return false;
+            const rel = `img/${parts[0]}/${parts[1]}${imgExt}`;
+            const ok = fsReq.existsSync(rel) || (imgExt !== '.png' && fsReq.existsSync(`img/${parts[0]}/${parts[1]}.png`));
+            if (!ok) log(`[compat] Aetherflow_PreloadEverything: skipped missing global preload ${rel}`);
+            return ok;
+          });
+        }
+        return origLoadGlobal.apply(this, arguments);
+      };
+    }
   }
 
   // 6. Direct GPU screen framing + universal MV performance optimizations for Switch 2
@@ -4488,6 +4793,13 @@ export function installMvCompat(
     canvas.width = halfW;
     canvas.height = halfH;
     canvas.__drSharpTile = false;
+    // The mask is drawn 2x: with MV's default nearest-pixel scaling every mask pixel became a 2x2 block
+    // (stepped edges around lights and dark areas). Linear scaling keeps the light edges smooth.
+    try {
+      bmp.smooth = true;
+      const linear = runtime.PIXI?.SCALE_MODES?.LINEAR;
+      if (bmp._baseTexture && linear !== undefined) bmp._baseTexture.scaleMode = linear;
+    } catch { /* ignore */ }
     try {
       if (bmp._baseTexture) {
         bmp._baseTexture.realWidth = halfW;
@@ -4592,8 +4904,7 @@ export function installMvCompat(
       const py = gp?._realY ?? 0;
       const moved = dx !== this._drLmDX || dy !== this._drLmDY || px !== this._drLmPX || py !== this._drLmPY;
       const fc = Graphics?.frameCount || 0;
-      const interval = moved ? 2 : 4;
-      if (this._drLmReady && (fc % interval) !== 0) {
+      if (!moved && this._drLmReady && (fc % 4) !== 0) {
         return;
       }
       this._drLmDX = dx;

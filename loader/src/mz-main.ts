@@ -9,6 +9,7 @@ import { installAsmNative } from './asm-native';
 import { installMzTilemapTrampoline } from './mz-tilemap';
 import { createAssetReader } from './assets';
 import { createBrowserHost, setNativeScripts } from './browser-host';
+import { createScriptCache } from './script-cache';
 import { discoverGames, inspectSingleMzGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
 import { installButtonMap } from './button-map';
@@ -30,6 +31,7 @@ import {
 import { mountIndexHtmlCanvases } from './mv-compat';
 import {
   createMzScriptPreparer,
+  extractMzMainExtraPlugins,
   extractMzMainScripts,
   installEffekseerShim,
   installMzCompat,
@@ -62,7 +64,10 @@ async function launchMzGame(
   installAsmNative(globalThis);
   setNativeScripts(game.config.nativeScripts !== false, log);
   const scriptPreparer = createMzScriptPreparer(game.config.skipPlugins);
+  const scriptCache = createScriptCache(sw, game.gameDir, 'mz',
+    'romfs:/mz-main.js', SW2RPGMGL_VERSION, game.config.skipPlugins);
   const host = createBrowserHost(assets, scriptPreparer, screen, {
+    scriptCache,
     gameTitle: game.title,
     displayMode: game.config.displayMode ?? 'fit',
     filterMode: game.config.filterMode ?? 'auto',
@@ -135,6 +140,17 @@ async function launchMzGame(
   }
 
   if (runtime.PluginManager && Array.isArray(runtime.$plugins)) {
+    const extraPlugins = extractMzMainExtraPlugins(mainJsSource);
+    const addedNames: string[] = [];
+    for (const ep of extraPlugins) {
+      if (!runtime.$plugins.some((p: any) => p?.name === ep.name)) {
+        runtime.$plugins.push(ep);
+        addedNames.push(ep.name);
+      }
+    }
+    if (addedNames.length > 0) {
+      log(`[mz] Added ${addedNames.length} extra plugin(s) from js/main.js: ${addedNames.join(', ')}`);
+    }
     const enabledCount = runtime.$plugins.filter((p: any) => p?.status).length;
     log(`[mz] Setting up plugins (${runtime.$plugins.length} entries, ${enabledCount} enabled)`);
     await splash?.draw(

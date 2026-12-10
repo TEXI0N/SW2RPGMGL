@@ -14,7 +14,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE   := SW2RPGMGL WOLF Engine
 APP_AUTHOR  := Texion
-APP_VERSION := 0.3.10
+APP_VERSION := 0.3.11
 APP_ICON    := ../loader/icon.jpg
 
 TARGET      := wolf-engine-switch2

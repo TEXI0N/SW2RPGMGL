@@ -51,6 +51,42 @@ export function extractMzMainScripts(mainJsSource: string): string[] {
   return urls.length >= 6 ? urls : [...DEFAULT_MZ_SCRIPTS];
 }
 
+/**
+ * Parse `$plugins.push({ name: "...", status: true, ... })` calls in a customized MZ `js/main.js`
+ * (e.g. translation fix plugins injected right before `PluginManager.setup($plugins)`).
+ */
+export function extractMzMainExtraPlugins(
+  mainJsSource: string,
+): Array<{ name: string; status: boolean; description: string; parameters: Record<string, any> }> {
+  if (!mainJsSource || !mainJsSource.includes('$plugins.push')) return [];
+  const out: Array<{ name: string; status: boolean; description: string; parameters: Record<string, any> }> = [];
+  const re = /\$plugins\.push\s*\(\s*(\{[\s\S]*?\})\s*\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(mainJsSource)) !== null) {
+    const body = m[1];
+    const nameMatch = /(?:["']?name["']?)\s*:\s*["']([^"']+)["']/.exec(body);
+    if (!nameMatch) continue;
+    const statusMatch = /(?:["']?status["']?)\s*:\s*(true|false)/.exec(body);
+    if (statusMatch && statusMatch[1] === 'false') continue;
+    const descMatch = /(?:["']?description["']?)\s*:\s*["']([^"']*)["']/.exec(body);
+    let parameters: Record<string, any> = {};
+    const paramMatch = /(?:["']?parameters["']?)\s*:\s*(\{[\s\S]*?\})/.exec(body);
+    if (paramMatch) {
+      try {
+        const parsed = JSON.parse(paramMatch[1]);
+        if (parsed && typeof parsed === 'object') parameters = parsed;
+      } catch { /* keep empty */ }
+    }
+    out.push({
+      name: nameMatch[1].trim(),
+      status: true,
+      description: descMatch ? descMatch[1] : '',
+      parameters,
+    });
+  }
+  return out;
+}
+
 const DEFAULT_SKIP_MZ_PLUGINS = [
   'makescreencapture',
   'makescreenmovie',
@@ -3357,6 +3393,102 @@ export function installPluginParamFastPaths(runtime: Record<string, any>): boole
 }
 
 /**
+ * UskUniqueLog's Window_USKLOG.update() calls refresh() unconditionally every frame, clearing the bitmap and
+ * calling drawTextEx 50-80+ times per frame even when the log is static (dropping Scene_Battle/Scene_Map to ~10 FPS).
+ * Skip refresh() when visibility, pressed hide-key state, contents bitmap, and displayed log entries are unchanged.
+ */
+export function installUskLogDirtyCheck(runtime: Record<string, any>): boolean {
+  const USKLOG = runtime.USKLOG;
+  const SceneBaseProto = runtime.Scene_Base?.prototype;
+  if (
+    !USKLOG ||
+    typeof USKLOG.getDisplayLog !== 'function' ||
+    !SceneBaseProto ||
+    typeof SceneBaseProto.start !== 'function' ||
+    USKLOG.__drDirtyHooked
+  ) {
+    return false;
+  }
+  USKLOG.__drDirtyHooked = true;
+  const origStart = SceneBaseProto.start;
+  let patchedProto = false;
+  const wrapProto = (win: any) => {
+    const proto = win ? Object.getPrototypeOf(win) : null;
+    if (!proto || proto.__drDirtyRefresh || typeof proto.refresh !== 'function') return;
+    proto.__drDirtyRefresh = true;
+    patchedProto = true;
+    const origRefresh = proto.refresh;
+    proto.refresh = function (this: any) {
+      try {
+        const swId = this._visibleSId;
+        const vis = !swId || Boolean(runtime.$gameSwitches?.value?.(swId));
+        let key: string;
+        let lineCount = -1;
+        let modeSig = '';
+        if (!vis) {
+          key = 'H';
+          modeSig = 'H';
+        } else {
+          let pressed = '';
+          const st = runtime.Input?._currentState;
+          if (st) {
+            for (const k in st) {
+              if (st[k]) pressed += k + ',';
+            }
+          }
+          const logs = USKLOG.getDisplayLog(this._lineNum);
+          if (!Array.isArray(logs)) return origRefresh.call(this);
+          lineCount = logs.length;
+          modeSig = `V|${pressed}`;
+          let sig = `${modeSig}|${lineCount}`;
+          for (let i = 0; i < lineCount; i++) {
+            const entry = logs[i];
+            sig += `\u0001${entry?.type ?? ''}\u0002${entry?.text ?? ''}`;
+          }
+          key = sig;
+        }
+        const sameContents = this.__drUskContents === this.contents;
+        if (sameContents && this.__drUskDrawnKey === key) {
+          this.__drUskLastKey = key;
+          return;
+        }
+        const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+        // While typewriter is actively revealing 1 char/frame on the same line (key changed since last frame),
+        // redraw at most every 100ms (10 Hz); the moment typing finishes (key === __drUskLastKey), flush immediately.
+        if (
+          sameContents &&
+          this.__drUskDrawnKey !== undefined &&
+          this.__drUskLastKey !== key &&
+          this.__drUskDrawnMode === modeSig &&
+          this.__drUskDrawnLen === lineCount &&
+          now - (this.__drUskLastDrawMs || 0) < 100
+        ) {
+          this.__drUskLastKey = key;
+          return;
+        }
+        this.__drUskDrawnKey = key;
+        this.__drUskLastKey = key;
+        this.__drUskDrawnMode = modeSig;
+        this.__drUskDrawnLen = lineCount;
+        this.__drUskLastDrawMs = now;
+        this.__drUskContents = this.contents;
+      } catch {
+        this.__drUskDrawnKey = undefined;
+      }
+      return origRefresh.call(this);
+    };
+  };
+  SceneBaseProto.start = function (this: any) {
+    const ret = origStart.apply(this, arguments);
+    if (!patchedProto && Array.isArray(this._USKLOGWindows) && this._USKLOGWindows.length > 0) {
+      wrapProto(this._USKLOGWindows[0]);
+    }
+    return ret;
+  };
+  return true;
+}
+
+/**
  * AdultStudioMZ shows dialogue choices as an HTML/CSS "tone wheel" over the canvas, which this engine cannot
  * draw (and it crashed on classList). Its own code uses the normal choice window when the wheel is not wanted,
  * so the wheel is switched off.
@@ -4190,6 +4322,7 @@ export function installMzCompat(
     if (dialogs.length) log(`[mz-compat] HTML pop-ups (${dialogs.join(', ')}) go to the log; the game keeps running`);
   }
   if (installPluginParamFastPaths(runtime)) log('[mz-compat] PluginCommonBase: plugin parameters read without repeated conversion');
+  if (installUskLogDirtyCheck(runtime)) log('[mz-compat] UskUniqueLog: skipped redundant per-frame log redraws when unchanged');
 
   try {
     const m: any = (getSwitch() as any)?.memoryUsage?.();

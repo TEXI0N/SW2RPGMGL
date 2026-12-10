@@ -36,6 +36,7 @@ const bundleRes = await build({
       export * from './src/node-compat.ts';
       export * from './src/saves.ts';
       export * from './src/browser-host.ts';
+      export * from './src/script-cache.ts';
       export * from './src/input.ts';
       export * from './src/png-decode.ts';
       export * from './src/perf-hud.ts';
@@ -759,6 +760,7 @@ assert.equal(lmInst._maskBitmap.width, 866);
 assert.equal(lmInst._maskBitmap._canvas.width, 433);
 assert.equal(lmInst._sprites[0].texture.frame.width, 433);
 assert.equal(lmInst._sprites[0].scale.x, 2);
+assert.equal(lmInst._maskBitmap.smooth, true, 'the 2x upscaled mask must use linear scaling (no blocky light edges)');
 console.log('[PASS] Half-res Lightmask GPU upscale + dynamic Sprite._refresh bounds safety');
 
 // 13. Verify Game_Interpreter compiled script cache (command111 / command122 / command355) & Weather cap
@@ -4410,7 +4412,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.10', 'SW2RPGMGL_VERSION must be bumped to 0.3.10');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.11', 'SW2RPGMGL_VERSION must be bumped to 0.3.11');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4500,7 +4502,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.10 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.11 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4539,7 +4541,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.10 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.11 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4548,7 +4550,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.10 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.11 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -6841,6 +6843,324 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.__drNative = prev;
   }
   console.log('[PASS] Native zlib helper');
+}
+
+// --- New compatibility & perf fixes (XHR headers, insertBefore scripts, NW.js version, existsSync cache, USKLOG dirty check)
+{
+  // 1) LocalXHR.getAllResponseHeaders() & getResponseHeader('content-type') + insertBefore(<script>)
+  const prevScreen = globalThis.screen;
+  globalThis.screen = { width: 1280, height: 720, addEventListener() {}, removeEventListener() {}, getContext() { return { canvas: { width: 1280, height: 720 } }; } };
+  try {
+    let insertedRan = false;
+    globalThis.__drTestInsertBeforeFlag = () => { insertedRan = true; };
+    const assets = {
+      async read(p) {
+        if (p.endsWith('.png')) return new Uint8Array([137, 80, 78, 71]).buffer;
+        if (p.endsWith('dyn.js')) return new TextEncoder().encode('__drTestInsertBeforeFlag();').buffer;
+        return null;
+      },
+      readSync(p) {
+        if (p.endsWith('.png')) return new Uint8Array([137, 80, 78, 71]).buffer;
+        return null;
+      },
+      async exists() { return false; },
+    };
+    const host = mod.createBrowserHost(assets, (_p, s) => s, globalThis.screen, { gameTitle: 'XhrInsertTest', enableWebGL: false });
+    const xhr = new globalThis.XMLHttpRequest();
+    xhr.open('GET', 'img/system/Window.png', false);
+    xhr.send();
+    assert.equal(xhr.status, 200);
+    assert.equal(xhr.getResponseHeader('Content-Type'), 'image/png');
+    assert.ok(xhr.getAllResponseHeaders().includes('content-type: image/png'));
+
+    const existing = globalThis.document.createElement('div');
+    globalThis.document.body.appendChild(existing);
+    const sc = globalThis.document.createElement('script');
+    sc.src = 'js/libs/dyn.js';
+    await new Promise((resolve, reject) => {
+      sc.onload = resolve;
+      sc.onerror = reject;
+      globalThis.document.body.insertBefore(sc, existing);
+    });
+    assert.equal(insertedRan, true, 'document.body.insertBefore(script, ref) must execute the script');
+
+    // Hoisted whatwg-fetch polyfill (`function fetch(){}; function Response(){}; fetch.polyfill = true;`) must NOT clobber resourceFetch/Response
+    const nativeFetchRef = globalThis.fetch;
+    const nativeRespRef = globalThis.Response;
+    const polySc = globalThis.document.createElement('script');
+    polySc.textContent = 'function Response() {} function fetch() { return Promise.resolve(new Response()); } fetch.polyfill = true;';
+    globalThis.document.body.appendChild(polySc);
+    assert.equal(globalThis.fetch, nativeFetchRef, 'native resourceFetch must be restored after whatwg-fetch polyfill');
+    assert.equal(globalThis.Response, nativeRespRef, 'native Response must be restored after whatwg-fetch polyfill');
+    delete globalThis.__drTestInsertBeforeFlag;
+  } finally {
+    globalThis.screen = prevScreen;
+  }
+
+  // 2) process.versions['node-webkit'] & nw.Window.open + fs.existsSync caching & invalidation
+  let statCalls = 0;
+  const files = new Map();
+  const fakeSw = {
+    statSync(p) {
+      statCalls++;
+      return files.has(p) ? { mode: 0o100644, size: files.get(p).byteLength } : null;
+    },
+    readDirSync() { return []; },
+    readFileSync(p) { return files.get(p) ?? null; },
+    writeFileSync(p, buf) { files.set(p, buf); },
+    mkdirSync() {},
+    removeSync(p) { files.delete(p); },
+  };
+  const ncTarget = {};
+  mod.installNodeCompat(ncTarget, fakeSw, 'sdmc:/switch/SW2RPGMGL/games/TestGame/www', 'sdmc:/switch/SW2RPGMGL/games/TestGame/save');
+  assert.ok(ncTarget.process.versions['node-webkit'] >= '0.13.0', 'process.versions["node-webkit"] must satisfy SRD_GameUpgrade');
+  let openedWin = null;
+  const winRet = ncTarget.require('nw.gui').Window.open('index.html', {}, (w) => { openedWin = w; });
+  assert.ok(winRet && winRet === openedWin, 'nw.Window.open must return fakeWindow and invoke callback');
+
+  const fsMod = ncTarget.require('fs');
+  statCalls = 0;
+  assert.equal(fsMod.existsSync('img/system/EN/Window.png'), false);
+  const firstMissStats = statCalls;
+  assert.ok(firstMissStats >= 1);
+  assert.equal(fsMod.existsSync('img/system/EN/Window.png'), false);
+  assert.equal(statCalls, firstMissStats, 'repeated fs.existsSync on missing file must hit cache (0 extra statSync)');
+  fsMod.writeFileSync('save/test.txt', 'hello');
+  assert.equal(fsMod.existsSync('save/test.txt'), true, 'writeFileSync must invalidate existsSync cache');
+  fsMod.unlinkSync('save/test.txt');
+  assert.equal(fsMod.existsSync('save/test.txt'), false, 'unlinkSync must invalidate existsSync cache');
+
+  // 3) installUskLogDirtyCheck: skips redundant refresh() when unchanged, re-runs on text / switch / key change
+  let refreshCount = 0;
+  let currentLogs = [{ type: 'log', text: 'Hello' }];
+  let swVal = true;
+  function MockUskWin() {
+    this._lineNum = 5;
+    this._visibleSId = 10;
+    this.contents = { id: 1 };
+  }
+  MockUskWin.prototype.refresh = function () { refreshCount++; };
+  function MockSceneBase() {
+    this._USKLOGWindows = [new MockUskWin()];
+  }
+  MockSceneBase.prototype.start = function () {};
+  const uskRt = {
+    USKLOG: { getDisplayLog: () => currentLogs.map((e) => ({ ...e })) },
+    Scene_Base: MockSceneBase,
+    $gameSwitches: { value: () => swVal },
+    Input: { _currentState: {} },
+  };
+  assert.equal(mod.installUskLogDirtyCheck(uskRt), true);
+  const sc = new MockSceneBase();
+  sc.start();
+  const win = sc._USKLOGWindows[0];
+  win.refresh();
+  win.refresh();
+  win.refresh();
+  assert.equal(refreshCount, 1, 'static log must only refresh once');
+  // Typewriter reveals 1 char/frame within 100ms: intermediate chars throttled, final char flushed as soon as typing stops
+  currentLogs = [{ type: 'log', text: 'Hello!' }];
+  win.refresh(); // throttled (<100ms since last draw, still typing)
+  assert.equal(refreshCount, 1, 'intermediate typewriter char within 100ms should be throttled');
+  win.refresh(); // same text as previous frame -> typing stopped -> flush immediately!
+  assert.equal(refreshCount, 2, 'completed typewriter text must flush on the very next frame');
+  uskRt.Input._currentState.shift = true;
+  win.refresh();
+  assert.equal(refreshCount, 3, 'pressed hide key must trigger refresh');
+  uskRt.Input._currentState.shift = false;
+  win.refresh();
+  assert.equal(refreshCount, 4, 'released hide key must trigger refresh');
+  swVal = false;
+  win.refresh();
+  win.refresh();
+  assert.equal(refreshCount, 5, 'hiding via switch refreshes once then skips');
+
+  // 4) FPSLimit.js skipped, Graphics.printLoadingError wired, EISLive2D boot-await, Aetherflow safe preload
+  assert.ok(mod.DEFAULT_SKIPPED_PLUGINS.has('FPSLimit.js'), 'FPSLimit.js must be skipped on 60Hz VSync Switch 2');
+  let loadErrDetail = '';
+  let resolveL2d = null;
+  const l2dCache = new Map();
+  let globalLoadedImgs = null;
+  function MockAudioCache() {
+    this._items = {
+      ok: { buffer: { isReady: () => true, isError: () => false } },
+      bad: { buffer: { isReady: () => false, isError: () => true } },
+    };
+  }
+  MockAudioCache.prototype.isReady = function () { return false; };
+  const mvFixRt = {
+    Graphics: { width: 816, height: 624 },
+    SceneManager: {},
+    Scene_Boot: Object.assign(function () {}, {
+      prototype: { isReady: () => true },
+      loadGlobalContainer() { globalLoadedImgs = mvFixRt.Aetherflow.Preload.GlobalContainer.Images.slice(); },
+    }),
+    Live2DCache: l2dCache,
+    Live2DUtils: {
+      loadModelSettings() { return new Promise((r) => { resolveL2d = r; }); },
+      cacheModel(k, p) { this.loadModelSettings(p).then((d) => l2dCache.set(k, d)); },
+    },
+    AudioCache: MockAudioCache,
+    Aetherflow: { Preload: { GlobalContainer: { Images: ['layers/ok', 'menu/missing/$x'] } } },
+    require: () => ({ existsSync: (p) => p === 'img/layers/ok.png' }),
+  };
+  mod.installMvCompat(mvFixRt, { isDirectGpu: () => false, getWebGLContext: () => null }, {
+    onFatalError: (_t, d) => { loadErrDetail = d; },
+  });
+  mvFixRt.Graphics.printLoadingError('img/missing.png');
+  assert.ok(loadErrDetail.includes('img/missing.png'), 'Graphics.printLoadingError must forward to onFatalError');
+
+  // EISLive2D: Scene_Boot.isReady stays false while cacheModel is in flight, then true after resolve
+  const sbInst = new mvFixRt.Scene_Boot();
+  mvFixRt.Live2DUtils.cacheModel('m1', 'a/b');
+  assert.equal(sbInst.isReady(), false, 'Scene_Boot.isReady must wait for pending Live2DUtils.loadModelSettings');
+  resolveL2d({ ok: 1 });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(l2dCache.has('m1'), true);
+  assert.equal(sbInst.isReady(), true, 'Scene_Boot.isReady must become true once Live2DCache is populated');
+
+  // Aetherflow_PreloadEverything: errored audio doesn't hang isReady; missing global preload image is filtered out
+  assert.equal(new MockAudioCache().isReady(), true, 'AudioCache.isReady must not hang on errored preload');
+  mvFixRt.Scene_Boot.loadGlobalContainer();
+  assert.deepEqual(globalLoadedImgs, ['layers/ok'], 'missing global preload images must be skipped');
+
+  // 5) extractMzMainExtraPlugins parses $plugins.push(...) from custom MZ js/main.js
+  const extraFromMain = mod.extractMzMainExtraPlugins(`
+    onScriptLoad() {
+      $plugins.push({ name: "DazedTL_Fixes", status: true, description: "Fixes", parameters: {"a":"1"} });
+      $plugins.push({ name: "DisabledOne", status: false, description: "", parameters: {} });
+      PluginManager.setup($plugins);
+    }
+  `);
+  assert.equal(extraFromMain.length, 1);
+  assert.equal(extraFromMain[0].name, 'DazedTL_Fixes');
+  assert.deepEqual(extraFromMain[0].parameters, { a: '1' });
+
+  // 6) LAppTextureManager memory-safe texture upload: serializes loads, releases img, reuses cache
+  let createdTexCount = 0;
+  const mockL2dGl = {
+    TEXTURE_2D: 0x0de1, TEXTURE_MIN_FILTER: 0x2801, TEXTURE_MAG_FILTER: 0x2800,
+    LINEAR: 0x2601, LINEAR_MIPMAP_LINEAR: 0x2703, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+    RGBA: 0x1908, UNSIGNED_BYTE: 0x1401,
+    createTexture: () => ({ id: ++createdTexCount }),
+    bindTexture() {}, texParameteri() {}, pixelStorei() {}, texImage2D() {}, generateMipmap() {},
+  };
+  const prevImg = globalThis.Image;
+  const spawnedImgs = [];
+  globalThis.Image = class MockL2dImg {
+    constructor() { this.naturalWidth = 512; this.naturalHeight = 512; this.width = 512; this.height = 512; spawnedImgs.push(this); }
+    set src(v) { this._src = v; if (v) setTimeout(() => this.onload?.(), 0); }
+    get src() { return this._src || ''; }
+  };
+  try {
+    function MockLAppTexMgr() {
+      const arr = [];
+      this._textures = {
+        pushBack: (x) => arr.push(x),
+        begin: () => ({ i: 0, notEqual: function () { return this.i < arr.length; }, preIncrement: function () { this.i++; }, ptr: function () { return arr[this.i]; } }),
+        end: () => ({}),
+      };
+    }
+    const origTexCalls = [];
+    MockLAppTexMgr.prototype.createTextureFromPngFile = function (f) { origTexCalls.push(f); };
+    const l2dTexRt = {
+      Graphics: { width: 1280, height: 720, _renderer: { gl: mockL2dGl } },
+      SceneManager: {},
+      LAppTextureManager: MockLAppTexMgr,
+      $gameLive2d: { gl: mockL2dGl },
+    };
+    mod.installMvCompat(l2dTexRt, { isDirectGpu: () => false, getWebGLContext: () => mockL2dGl }, {});
+    const mgr = new MockLAppTexMgr();
+    const got = [];
+    await new Promise((resolve) => {
+      mgr.createTextureFromPngFile('a.png', true, (info) => { got.push(info); });
+      mgr.createTextureFromPngFile('b.png', true, (info) => { got.push(info); resolve(); });
+    });
+    assert.equal(got.length, 2);
+    assert.equal(createdTexCount, 2);
+    assert.equal(got[0].img, null, 'CPU image reference must be released after GL upload');
+    assert.equal(got[1].img, null);
+    // Cache hit reuses existing texture without spawning a new Image or GL texture
+    const beforeImgs = spawnedImgs.length;
+    const hitInfo = await new Promise((resolve) => mgr.createTextureFromPngFile('a.png', true, resolve));
+    assert.equal(hitInfo, got[0]);
+    assert.equal(spawnedImgs.length, beforeImgs, 'cache hit must not decode PNG again');
+    // Encrypted textures (.rpgmvp, decrypted by the game's own plugin, e.g. enc_lv2d.js) stay with the game's loader:
+    // decoding them as an Image gave "Unsupported image format" and no Live2D models
+    assert.equal(origTexCalls.length, 0, 'plain .png textures are handled by the hook');
+    mgr.createTextureFromPngFile('live2dModel/M/M.1024/texture_00.rpgmvp', true, () => {});
+    assert.deepEqual(origTexCalls, ['live2dModel/M/M.1024/texture_00.rpgmvp'], '.rpgmvp must go to the game\'s own loader');
+    assert.equal(spawnedImgs.length, beforeImgs, '.rpgmvp must not be decoded as an image by the hook');
+
+    // 7) Live2D render hook: after its WebGL state reset (which unbinds the VAO), PIXI's cached VAO / shader
+    //    must be forgotten, or the next draw (message text) skips binding its VAO and draws nothing
+    let l2dResets = 0;
+    function MockL2dSprite() {}
+    MockL2dSprite.prototype._renderWebGL = function () {};
+    mod.installMvCompat(
+      { Graphics: { width: 1280, height: 720 }, SceneManager: {}, PIXI: { Live2DSprite_new: MockL2dSprite }, $gameLive2d: { visible: [true] } },
+      { isDirectGpu: () => false, getWebGLContext: () => mockL2dGl }, {},
+    );
+    const l2dRenderer = { state: { resetToDefault() { l2dResets++; } }, _activeVao: { id: 'textVao' }, _activeShader: { id: 'textShader' } };
+    new MockL2dSprite()._renderWebGL(l2dRenderer);
+    assert.equal(l2dResets, 1, 'Live2D draw still resets the WebGL state');
+    assert.equal(l2dRenderer._activeVao, null, 'cached VAO must be cleared after the reset');
+    assert.equal(l2dRenderer._activeShader, null, 'cached shader must be cleared after the Live2D draw');
+  } finally {
+    globalThis.Image = prevImg;
+  }
+
+  console.log('[PASS] XHR headers, insertBefore scripts, NW.js version, existsSync cache, USKLOG throttle, FPSLimit skip, EISLive2D boot-await, Aetherflow safe preload & MZ main.js extra plugins');
+}
+
+// --- Prepared-script cache (script-cache.ts): prepared plugin text reused on later starts
+{
+  const { createHash } = await import('node:crypto');
+  const prevNative = globalThis.__drNative;
+  globalThis.__drNative = {
+    ...(prevNative || {}),
+    sha256: (bytes, out) => { out.set(createHash('sha256').update(bytes).digest()); return true; },
+  };
+  try {
+    const files = new Map();
+    const enc = (s) => new TextEncoder().encode(s);
+    const memFs = {
+      readFileSync: (p) => (files.has(p) ? files.get(p).slice().buffer : null),
+      writeFileSync: (p, d) => { files.set(p, typeof d === 'string' ? enc(d) : new Uint8Array(d)); },
+      statSync: (p) => (files.has(p) || [...files.keys()].some((k) => k.startsWith(`${p}/`)) ? { mode: 0 } : null),
+      mkdirSync: () => {},
+    };
+    files.set('romfs:/main.js', enc('bundle v1'));
+    const make = (skip) => mod.createScriptCache(memFs, 'sdmc:/g/Game', 'mv', 'romfs:/main.js', '0.3.11', skip);
+    const src = enc('var a = _0x12("0x1");');
+    const path = 'js/plugins/Big.js';
+
+    const first = make([]);
+    assert.ok(first, 'cache available with a native SHA-256');
+    assert.equal(first.dir, 'sdmc:/g/Game/sw2rpgmgl-cache', 'cache lives in the game folder, next to sw2rpgmgl.json');
+    assert.equal(first.lookup(path, src, true), null, 'nothing cached on the first start');
+    first.store(path, src, 'var a = "folded";', 120, true);
+    first.store('js/plugins/Small.js', enc('x'), 'x2', 3, true);
+    first.store('js/plugins/Bad.js', enc('y'), 'bad \uD800 text', 90, true);
+    first.flush();
+    assert.equal(first.stored, 1, 'only the slow script is stored (fast ones and lone surrogates are not)');
+
+    const second = make([]);
+    assert.equal(second.lookup(path, src, true), 'var a = "folded";', 'the next start reuses the prepared text');
+    assert.equal(second.hits, 1);
+    assert.equal(second.savedMs, 120);
+    assert.equal(second.lookup(path, enc('var a = _0x12("0x2");'), true), null, 'a changed script file is prepared again');
+    assert.equal(second.lookup(path, src, false), null, 'another native-script mode is prepared again');
+    assert.equal(second.lookup('js/plugins/Small.js', enc('x'), true), null);
+
+    assert.equal(make(['SomePlugin']).lookup(path, src, true), null, 'other skipPlugins settings are prepared again');
+    files.set('romfs:/main.js', enc('bundle v2'));
+    assert.equal(make([]).lookup(path, src, true), null, 'a rebuilt loader prepares again');
+  } finally {
+    globalThis.__drNative = prevNative;
+  }
+  console.log('[PASS] Prepared-script cache');
 }
 
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

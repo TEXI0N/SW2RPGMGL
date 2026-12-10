@@ -9,6 +9,8 @@
 </p>
 
 > **Work in Progress:** This project is under active development. Compatibility varies by game and plugin set. Some games may experience graphical/audio glitches, lower performance, or crashes.
+>
+> **Game support is still limited:** about 100 games have been tested and work, but many games that haven't been tried yet still need small compatibility fixes.
 
 > **New to this?** Follow the short step-by-step guide: **[Setting up SW2RPGMGL on your Switch 2](docs/SETUP-SWITCH2.md)**.
 
@@ -127,6 +129,8 @@ They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit o
 `skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` (the default) or `advanced`. `input` is `mouse` (right stick), `mouse-left`, `mouse-joycon` or `gamepad`; WOLF games also take `keyboard` (their default).
 
 A few rarely needed MV / MZ options are only in `sw2rpgmgl.json`, not in the launcher: `audioFormat` (`auto`, `ogg` or `m4a`), `nativeScripts` (`false` loads the game's scripts the older, slower way, for a game that only works like that), and for MV `fastMenu` (`true` / `false`) and `live2dUpdateRate` (`auto`, `half` or `full`).
+
+MV / MZ games with big plugins also get a `sw2rpgmgl-cache` folder next to `sw2rpgmgl.json`: plugins already prepared for the Switch, so the next start is faster. It can be deleted at any time and is rebuilt after a game or SW2RPGMGL update.
 
 ---
 

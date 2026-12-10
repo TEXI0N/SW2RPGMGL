@@ -1178,3 +1178,43 @@ void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info) {
 
 
 patch_perf_v039()
+
+# Canvas gradients: the spec sorts color stops by offset (stable: equal offsets keep their order); nx.js handed
+# them to Skia in insertion order, and Skia clamps unsorted positions. A light drawn with stops added as
+# (0.45, flicker), (0, color), (1, black) became a dark disk with a lit rim instead of a lit disk.
+def patch_gradient_stop_order() -> None:
+    p = SRC / "canvas.cc"
+    s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    if "[sw2-gradient-stop-order]" in s:
+        return
+    old = (
+        "\tfor (size_t i = 0; i < n; i++) {\n"
+        "\t\tpositions[i] = (float)g->stops[i * 5 + 0];\n"
+        "\t\tcolors[i] = {(float)g->stops[i * 5 + 1], (float)g->stops[i * 5 + 2],\n"
+        "\t\t             (float)g->stops[i * 5 + 3], (float)g->stops[i * 5 + 4]};\n"
+        "\t}\n"
+    )
+    new = (
+        "\t// [sw2-gradient-stop-order] stops sorted by offset like the canvas spec (stable), Skia needs them ascending\n"
+        "\tstd::vector<size_t> order(n);\n"
+        "\tfor (size_t i = 0; i < n; i++)\n"
+        "\t\torder[i] = i;\n"
+        "\tstd::stable_sort(order.begin(), order.end(),\n"
+        "\t                 [g](size_t a, size_t b) { return g->stops[a * 5] < g->stops[b * 5]; });\n"
+        "\tfor (size_t k = 0; k < n; k++) {\n"
+        "\t\tconst size_t i = order[k];\n"
+        "\t\tpositions[k] = (float)g->stops[i * 5 + 0];\n"
+        "\t\tcolors[k] = {(float)g->stops[i * 5 + 1], (float)g->stops[i * 5 + 2],\n"
+        "\t\t             (float)g->stops[i * 5 + 3], (float)g->stops[i * 5 + 4]};\n"
+        "\t}\n"
+    )
+    assert s.count(old) == 1, ("canvas.cc gradient stops", s.count(old))
+    s = s.replace(old, new)
+    inc = "#include <unordered_set>\n"
+    assert s.count(inc) == 1, ("canvas.cc include anchor", s.count(inc))
+    s = s.replace(inc, inc + "#include <algorithm>\n")
+    p.write_text(s, encoding="utf-8", newline="\n")
+    print("[patched] canvas.cc (gradient stop order)")
+
+
+patch_gradient_stop_order()

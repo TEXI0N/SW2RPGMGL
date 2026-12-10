@@ -4,6 +4,7 @@
  */
 import { createAssetReader } from './assets';
 import { createBrowserHost, installFontLeakGuard, setNativeScripts } from './browser-host';
+import { createScriptCache } from './script-cache';
 import { runGameSelect } from './game-select';
 import { discoverGames, engineFullLabel, findMkxpzNroPath, inspectSingleMvGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
@@ -221,11 +222,14 @@ async function launchGame(
   installAsmNative(globalThis);
   setNativeScripts(game.config.nativeScripts !== false, log);
   const scriptPreparer = createScriptPreparer(game.config.skipPlugins);
+  const scriptCache = createScriptCache(sw, game.gameDir, 'mv',
+    'romfs:/main.js', SW2RPGMGL_VERSION, game.config.skipPlugins);
   const host = createBrowserHost(assets, scriptPreparer, screen, {
     gameTitle: title,
     displayMode: game.config.displayMode ?? 'fit',
     filterMode: game.config.filterMode ?? 'auto',
     enableWebGL,
+    scriptCache,
   });
 
   // Wire window.close() / SceneManager.exit() / nw.App.quit() so title-screen "Quit Game"

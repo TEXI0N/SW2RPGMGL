@@ -43,7 +43,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.10"
+#define SW2RPGMGL_VERSION "0.3.11"
 #endif
 
 namespace {
