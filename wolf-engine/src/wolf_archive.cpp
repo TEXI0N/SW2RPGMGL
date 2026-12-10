@@ -1667,7 +1667,7 @@ bool WolfVfs::init(const std::string& gameDir, const std::string& romfsDir, cons
   // 1. Scan loose files in <gameDir> first (for unpacked games & custom .ttf fonts)
   impl_->scanLooseHostTree(gameDir, "");
 
-  // 1b. FTP-safe filename aliases (scripts/make-ftp-safe.py): Switch FTP servers can't transfer
+  // 1b. FTP-safe filename aliases (make-ftp-safe.bat): Switch FTP servers can't transfer
   //     non-ASCII names, so such files are uploaded as e.g. Data/BGM/_jp_0012.ogg and listed in
   //     <gameDir>/_jp_map.txt as "<original path>\t<ascii path>". Expose them under their original
   //     (Japanese) path only, so Woditor finds them by the names stored in its data files.

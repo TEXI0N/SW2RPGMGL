@@ -20,7 +20,7 @@
 
 - One launcher for all your games, with icons, sorting, hiding and per-game settings.
 - Runs games in **1080p**, with saves that work on PC and Switch alike.
-- Opens game files directly; nothing in your game folders needs changing.
+- Opens game files directly; nothing in your game folders needs changing (only non-English file names need converting, see [Japanese file names](#japanese-file-names)).
 - A **Quick Menu** in every game: display options, button mapping, performance HUD, soft reset and more.
 
 ---
@@ -28,7 +28,7 @@
 ## Installing
 
 1. Copy the `switch/SW2RPGMGL/` folder from the release to the `switch/` folder of your SD card.
-2. Copy each game folder (as it is on your PC) into `switch/SW2RPGMGL/games/`.
+2. Copy each game folder (as it is on your PC) into `switch/SW2RPGMGL/games/`. If any of its file names use Japanese or other non-English characters, convert it first: see [Japanese file names](#japanese-file-names).
 3. Start **SW2RPGMGL** from the homebrew menu.
 
 ```text
@@ -49,7 +49,23 @@ sdmc:/switch/SW2RPGMGL/
 
 **Game icons** come from the game itself. To use your own, put an `icon.png` in the game folder (for MV/MZ: `www/icon/icon.png`), then press **X** in the launcher to rescan.
 
-**Japanese file names over FTP:** some FTP servers can't copy them. Use an SD card reader, or drop the game folder onto `make-ftp-safe.bat` (needs Python) and also upload the `<Game>_ftp_patch` folder it makes into the same game folder.
+### Japanese file names
+
+The Switch doesn't handle file or folder names with Japanese (or other non-English) characters well: such files may not show up, copy or delete. **Convert those games before copying them to the Switch.** If you're not sure, convert anyway: a game without such names just comes out as a plain copy.
+
+**On Windows:**
+
+1. Download [`make-ftp-safe.bat`](make-ftp-safe.bat) from this repository and save it anywhere.
+2. Drag the game folder onto it (several folders at once work too). A window shows the progress; press any key to close it.
+3. A `switch-safe` folder appears next to the game. Copy the game folder from there into `switch/SW2RPGMGL/games/`.
+
+**On Linux:**
+
+1. Download [`make-ftp-safe.sh`](make-ftp-safe.sh).
+2. Run `bash make-ftp-safe.sh "/path/to/My Game"` (several folders work too).
+3. Copy the game folder from the new `switch-safe` folder into `switch/SW2RPGMGL/games/`.
+
+Your original game folder isn't changed. The renamed files are listed in `_jp_map.txt` in the copy, so the game still finds them. To convert a game again, delete its copy in `switch-safe` first.
 
 ---
 

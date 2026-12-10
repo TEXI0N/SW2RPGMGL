@@ -40,11 +40,11 @@ switch/SW2RPGMGL/games/
     └── My WOLF Game/
 ```
 
-You don't need to change anything in the game folders. The launcher finds out by itself which engine a game needs (RPG Maker MV, MZ, VX Ace / VX / XP or WOLF RPG Editor).
+You don't need to change anything in the game folders (only non-English file names need converting, see below). The launcher finds out by itself which engine a game needs (RPG Maker MV, MZ, VX Ace / VX / XP or WOLF RPG Editor).
 
 > **VX Ace games only:** if a game complains about missing graphics or sounds, it needs the free RPG Maker VX Ace **RTP**. Copy the RTP's `Audio`, `Fonts` and `Graphics` folders into `switch/SW2RPGMGL/RPGVXAce/`.
 
-> **Copying over FTP?** Some FTP apps can't copy files with Japanese names. Use a card reader for those games, or the `make-ftp-safe.bat` helper described in the [README](../README.md#installing).
+> **Japanese file names? Convert the game first.** The Switch doesn't handle file or folder names with Japanese (or other non-English) characters well: they may not show up, copy or delete. On Windows, drag the game folder onto `make-ftp-safe.bat`; on Linux, run `bash make-ftp-safe.sh "/path/to/My Game"`. Then copy the game from the new `switch-safe` folder next to it, instead of the original. Your original folder isn't changed. Step by step: [Japanese file names](../README.md#japanese-file-names) in the README.
 
 ## Step 3 - Play
 
