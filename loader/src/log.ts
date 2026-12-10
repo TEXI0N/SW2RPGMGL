@@ -14,7 +14,7 @@ export function errorText(err: unknown): string {
   return err.message && stack.includes(err.message) ? stack : `${head}\n${stack}`;
 }
 
-export const SW2RPGMGL_VERSION = '0.3.11';
+export const SW2RPGMGL_VERSION = '0.3.12';
 
 export interface SwitchApi {
   argv?: string[];

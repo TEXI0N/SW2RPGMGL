@@ -45,6 +45,8 @@ sdmc:/switch/SW2RPGMGL/
 
 **Saves** stay where the game keeps them on PC, so you can copy them back and forth.
 
+**Updates:** when online, the launcher checks for a new version at start. **A** installs it, **B** leaves it for later (press **B** in the game list to install it then). Games, saves and settings are not touched. You can still update by hand by copying a new release over the old files.
+
 **Game icons** come from the game itself. To use your own, put an `icon.png` in the game folder (for MV/MZ: `www/icon/icon.png`), then press **X** in the launcher to rescan.
 
 **Japanese file names over FTP:** some FTP servers can't copy them. Use an SD card reader, or drop the game folder onto `make-ftp-safe.bat` (needs Python) and also upload the `<Game>_ftp_patch` folder it makes into the same game folder.

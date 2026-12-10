@@ -14,7 +14,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE   := SW2RPGMGL
 APP_AUTHOR  := Texion
-APP_VERSION := 0.3.11
+APP_VERSION := 0.3.12
 APP_ICON    := ../loader/icon.jpg
 
 TARGET      := SW2RPGMGL
@@ -33,13 +33,15 @@ CXXFLAGS    := -O2 -Wall -Wextra -std=c++20 -pthread -ffunction-sections -fdata-
                -I$(DEVKITPRO)/portlibs/switch/include/freetype2 \
                -isystem $(DEVKITPRO)/libounce/include
 
+CXXFLAGS    += $(EXTRA_CXXFLAGS)
+
 LDFLAGS     := -specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -pthread \
                -Wl,--gc-sections \
                -L$(DEVKITPRO)/portlibs/switch2/lib \
                -L$(DEVKITPRO)/portlibs/switch/lib \
                -L$(DEVKITPRO)/libounce/lib
 
-LIBS        := -lfreetype -lharfbuzz -lbz2 -lpng -ljpeg -lz -lm -lnx
+LIBS        := -lcurl -lminizip -lfreetype -lharfbuzz -lbz2 -lpng -ljpeg -lz -lm -lnx
 
 SRCS        := src/main.cpp
 OBJS        := $(BUILD)/main.o

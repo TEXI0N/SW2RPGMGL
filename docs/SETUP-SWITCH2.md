@@ -55,6 +55,8 @@ You don't need to change anything in the game folders. The launcher finds out by
 
 The first start of a big game can take a little while; a loading screen shows the progress.
 
+**New versions:** if the Switch is online, the launcher tells you when a new version is out. Press **A** to download and install it (your games and saves stay as they are), or **B** for later.
+
 ---
 
 ## The game list

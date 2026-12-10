@@ -14,6 +14,10 @@
 
 #include <png.h>
 #include <jpeglib.h>
+#include <curl/curl.h>
+#include <minizip/unzip.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
 
 #include "exe_icon.h"
 
@@ -43,7 +47,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.11"
+#define SW2RPGMGL_VERSION "0.3.12"
 #endif
 
 namespace {
@@ -1789,6 +1793,7 @@ const char* sortModeLabel(SortMode m) {
 struct LauncherState {
     std::string lastGameId;
     SortMode sort = SortMode::Name;
+    std::string updateDismissed;  // release tag left for later: no popup for it again, only the footer note
 };
 
 LauncherState legacyLoadLauncherState(const std::string& launcherDir) {
@@ -1868,6 +1873,7 @@ void writeLauncherStore(const std::string& launcherDir) {
     root.type = JVal::Obj;
     jsonSet(root, "lastGameId", jStr(g_store.st.lastGameId));
     jsonSet(root, "sortMode", jStr(sortModeKey(g_store.st.sort)));
+    if (!g_store.st.updateDismissed.empty()) jsonSet(root, "updateDismissed", jStr(g_store.st.updateDismissed));
     JVal games;
     games.type = JVal::Obj;
     std::map<std::string, const GameEntry*> scanned;
@@ -1941,6 +1947,7 @@ void loadLauncherStore(const std::string& launcherDir) {
     recoverTmpFile(storePath);
     if (isRegularFile(storePath) && parseJson(readTextFile(storePath, 8 * 1024 * 1024), root) && root.type == JVal::Obj) {
         g_store.st.lastGameId = jGetStr(root, "lastGameId");
+        g_store.st.updateDismissed = jGetStr(root, "updateDismissed");
         const std::string sm = jGetStr(root, "sortMode");
         for (int i = 0; i < kSortModeCount; i++) {
             if (sm == sortModeKey(static_cast<SortMode>(i))) g_store.st.sort = static_cast<SortMode>(i);
@@ -2390,6 +2397,535 @@ private:
 
 } // namespace
 
+// ============================================================================
+// Updates from GitHub. At every start a background thread asks GitHub for the latest release of the
+// project (api.github.com, fixed repository); the launcher never waits for it. A newer release is offered
+// in a dialog and nothing is downloaded without A. An update:
+//  1. downloads the release zip to <launcher>/update/, only over HTTPS and only from github.com,
+//     api.github.com or *.githubusercontent.com (each redirect is checked before it is followed);
+//  2. checks the download's size and SHA-256 against what the GitHub API reported;
+//  3. unpacks the launcher and engines/ to update/staging/, where every file must pass its CRC check;
+//  4. only then replaces the launcher and engine files (games, saves, settings and logs are never touched),
+//     removes update/ and restarts the launcher.
+// curl uses the console's SSL service, so certificates are checked against the Switch's own trusted roots.
+// ============================================================================
+// The version the update check compares with. A test build pretends to be older so the latest release is
+// offered: make EXTRA_CXXFLAGS='-DSW2_UPDATE_TEST_VERSION=\"0.3.10\"'
+#ifdef SW2_UPDATE_TEST_VERSION
+#define SW2_UPDATE_SELF_VERSION SW2_UPDATE_TEST_VERSION
+#else
+#define SW2_UPDATE_SELF_VERSION SW2RPGMGL_VERSION
+#endif
+
+class Updater {
+public:
+    enum State { Idle, Checking, UpToDate, CheckFailed, Available, Downloading, Verifying, Unpacking, Installing,
+                 Done, Failed, Cancelled };
+
+    explicit Updater(std::string launcherDir) : dir_(std::move(launcherDir)) {}
+
+    void startCheck() { check_ = std::thread([this]() { runCheck(); }); }
+
+    // A on the dialog: download and install (also after a failed or cancelled try)
+    void startUpdate() {
+        const int s = state_;
+        if (s != Available && s != Failed && s != Cancelled) return;
+        if (work_.joinable()) work_.join();
+        cancel_ = false;
+        done_ = 0;
+        unpackDone_ = 0;
+        unpackTotal_ = 0;
+        installStarted_ = false;
+        state_ = Downloading;
+        work_ = std::thread([this]() { runUpdate(); });
+    }
+    void cancel() { cancel_ = true; }  // only the download can be cancelled
+    void acknowledge() {               // after a failed or cancelled try: offered again
+        const int s = state_;
+        if (s == Failed || s == Cancelled) state_ = Available;
+    }
+    void stop() {
+        stop_ = true;
+        cancel_ = true;
+        if (check_.joinable()) check_.join();
+        if (work_.joinable()) work_.join();  // an install in progress finishes first (renames only)
+        if (curlReady_) curl_global_cleanup();
+        if (netReady_) socketExit();
+    }
+
+    int state() const { return state_; }
+    uint64_t downloaded() const { return done_; }
+    uint64_t size() const { return size_; }
+    int unpackDone() const { return unpackDone_; }
+    int unpackTotal() const { return unpackTotal_; }
+    bool installStarted() const { return installStarted_; }
+    std::string tag() { std::lock_guard<std::mutex> l(mu_); return tag_; }
+    std::string error() { std::lock_guard<std::mutex> l(mu_); return err_; }
+    std::vector<std::string> notes() { std::lock_guard<std::mutex> l(mu_); return notes_; }
+
+private:
+    static constexpr const char* kApi = "https://api.github.com/repos/TEXI0N/SW2RPGMGL/releases/latest";
+
+    struct Sink {
+        Updater* self;
+        FILE* file;
+        std::string* text;
+        bool counts;  // the release download: progress shown
+    };
+
+    static size_t onData(char* p, size_t size, size_t n, void* user) {
+        Sink* s = static_cast<Sink*>(user);
+        const size_t len = size * n;
+        if (s->file) return fwrite(p, 1, len, s->file);
+        if (s->text->size() + len > 2 * 1024 * 1024) return 0;  // a release description is far smaller
+        s->text->append(p, len);
+        return len;
+    }
+    static int onProgress(void* user, curl_off_t, curl_off_t now, curl_off_t, curl_off_t) {
+        Sink* s = static_cast<Sink*>(user);
+        if (s->counts && now > 0) s->self->done_ = static_cast<uint64_t>(now);
+        return (s->self->cancel_ || s->self->stop_) ? 1 : 0;
+    }
+
+    // https only, no user / port, and only GitHub's own hosts
+    static bool allowedUrl(const std::string& url, std::string* host) {
+        const std::string scheme = "https://";
+        if (url.compare(0, scheme.size(), scheme) != 0) return false;
+        const size_t end = url.find_first_of("/?#", scheme.size());
+        std::string h = url.substr(scheme.size(), end == std::string::npos ? std::string::npos : end - scheme.size());
+        for (char& c : h) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (host) *host = h;
+        if (h.empty() || h.find_first_of("@:") != std::string::npos) return false;
+        const std::string gh = ".githubusercontent.com";
+        return h == "github.com" || h == "api.github.com" ||
+               (h.size() > gh.size() && h.compare(h.size() - gh.size(), gh.size(), gh) == 0);
+    }
+
+    // GET with redirects followed one by one, each checked with allowedUrl
+    // filePath: the body goes to that file (opened anew for each hop), else to text
+    bool transfer(const std::string& url, const std::string* filePath, std::string* text, bool counts, std::string* err) {
+        std::string cur = url;
+        for (int hop = 0; hop < 8; hop++) {
+            std::string host;
+            if (!allowedUrl(cur, &host)) {
+                *err = "refused address (" + (host.empty() ? cur.substr(0, 60) : host) + ")";
+                return false;
+            }
+            FILE* file = nullptr;
+            if (filePath && !(file = fopen(filePath->c_str(), "wb"))) {
+                *err = "cannot create " + *filePath;
+                return false;
+            }
+            if (text) text->clear();
+            done_ = 0;
+            Sink sink {this, file, text, counts};
+            char errBuf[CURL_ERROR_SIZE] = {0};
+            CURL* c = curl_easy_init();
+            if (!c) {
+                if (file) fclose(file);
+                *err = "curl_easy_init failed";
+                return false;
+            }
+            struct curl_slist* headers = nullptr;
+            if (host == "api.github.com") headers = curl_slist_append(headers, "Accept: application/vnd.github+json");
+            curl_easy_setopt(c, CURLOPT_URL, cur.c_str());
+            curl_easy_setopt(c, CURLOPT_PROTOCOLS, static_cast<long>(CURLPROTO_HTTPS));
+            curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+            curl_easy_setopt(c, CURLOPT_USERAGENT, "SW2RPGMGL/" SW2RPGMGL_VERSION);
+            if (headers) curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+            curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
+            curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 512L);  // stalled for 30 s: give up
+            curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, &Updater::onData);
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, &sink);
+            curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, &Updater::onProgress);
+            curl_easy_setopt(c, CURLOPT_XFERINFODATA, &sink);
+            curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errBuf);
+            const CURLcode res = curl_easy_perform(c);
+            long http = 0;
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
+            char* redirect = nullptr;
+            curl_easy_getinfo(c, CURLINFO_REDIRECT_URL, &redirect);
+            const std::string next = redirect ? redirect : "";
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(c);
+            const bool writeOk = !file || fclose(file) == 0;
+            if (res == CURLE_OK && !writeOk) {
+                *err = "cannot write the download (SD card full?)";
+                return false;
+            }
+            if (res != CURLE_OK) {
+                *err = (cancel_ || stop_) ? "cancelled"
+                                          : std::string("network error: ") + (errBuf[0] ? errBuf : curl_easy_strerror(res));
+                return false;
+            }
+            if (http >= 300 && http < 400 && !next.empty()) {
+                logMsg("[update] redirect -> %s", next.substr(0, next.find('?')).c_str());
+                cur = next;
+                continue;
+            }
+            if (http != 200) {
+                *err = "server answered HTTP " + std::to_string(http);
+                return false;
+            }
+            return true;
+        }
+        *err = "too many redirects";
+        return false;
+    }
+
+    // The string or number value of "key" at or after `from`, unescaped (GitHub's JSON, flat lookups only)
+    static std::string jsonValue(const std::string& j, const char* key, size_t from, size_t* at = nullptr) {
+        const std::string pat = std::string("\"") + key + "\":";
+        const size_t k = j.find(pat, from);
+        if (k == std::string::npos) return "";
+        size_t i = k + pat.size();
+        while (i < j.size() && (j[i] == ' ' || j[i] == '\n' || j[i] == '\r' || j[i] == '\t')) i++;
+        if (at) *at = k;
+        std::string v;
+        if (i < j.size() && j[i] == '"') {
+            for (i++; i < j.size() && j[i] != '"'; i++) {
+                if (j[i] != '\\' || i + 1 >= j.size()) {
+                    v += j[i];
+                    continue;
+                }
+                const char e = j[++i];
+                if (e == 'n') v += '\n';
+                else if (e == 't') v += ' ';
+                else if (e == 'r') {}
+                else if (e == 'u' && i + 4 < j.size()) {  // \uXXXX: ASCII only, other characters become '?'
+                    const unsigned long cp = std::strtoul(j.substr(i + 1, 4).c_str(), nullptr, 16);
+                    v += (cp >= 0x20 && cp < 0x7f) ? static_cast<char>(cp) : '?';
+                    i += 4;
+                } else v += e;
+            }
+        } else {
+            while (i < j.size() && j[i] != ',' && j[i] != '}' && j[i] != '\n') v += j[i++];
+        }
+        return v;
+    }
+
+    // -1 / 0 / 1 for "v0.3.13" against "0.3.12" (numbers compared part by part)
+    static int compareVersions(const std::string& a, const std::string& b) {
+        auto parts = [](const std::string& s) {
+            std::vector<long> v;
+            long cur = -1;
+            for (char c : s) {
+                if (c >= '0' && c <= '9') cur = (cur < 0 ? 0 : cur) * 10 + (c - '0');
+                else if (cur >= 0) { v.push_back(cur); cur = -1; }
+            }
+            if (cur >= 0) v.push_back(cur);
+            return v;
+        };
+        const std::vector<long> x = parts(a), y = parts(b);
+        for (size_t i = 0; i < std::max(x.size(), y.size()); i++) {
+            const long p = i < x.size() ? x[i] : 0, q = i < y.size() ? y[i] : 0;
+            if (p != q) return p < q ? -1 : 1;
+        }
+        return 0;
+    }
+
+    // The release notes as short lines for the dialog: section titles and bullets, without the install text
+    static std::vector<std::string> noteLines(const std::string& body) {
+        std::vector<std::string> out;
+        std::istringstream in(body);
+        std::string line;
+        bool skip = false;
+        while (std::getline(in, line) && out.size() < 14) {
+            if (line.rfind("## ", 0) == 0) {
+                const std::string title = line.substr(3);
+                skip = title.find("nstall") != std::string::npos;
+                if (!skip) out.push_back(title);
+                continue;
+            }
+            if (skip || line.rfind("- ", 0) != 0) continue;
+            std::string t;
+            for (size_t i = 2; i < line.size(); i++) {
+                if (line[i] == '*' || line[i] == '`') continue;
+                t += line[i];
+            }
+            out.push_back("\xE2\x80\xA2  " + t);
+        }
+        return out;
+    }
+
+    static void mkdirs(const std::string& path) {
+        for (size_t i = 0; (i = path.find('/', i + 1)) != std::string::npos;) mkdir(path.substr(0, i).c_str(), 0777);
+        mkdir(path.c_str(), 0777);
+    }
+    static void removeTree(const std::string& path) {
+        if (DIR* d = opendir(path.c_str())) {
+            while (struct dirent* e = readdir(d)) {
+                const std::string name = e->d_name;
+                if (name == "." || name == "..") continue;
+                const std::string p = path + "/" + name;
+                struct stat st {};
+                if (stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) removeTree(p);
+                else remove(p.c_str());
+            }
+            closedir(d);
+            rmdir(path.c_str());
+        }
+    }
+    // a path inside the zip that stays inside the launcher folder
+    static bool safeRelPath(const std::string& rel) {
+        return !rel.empty() && rel[0] != '/' && rel.find("..") == std::string::npos &&
+               rel.find_first_of("\\:") == std::string::npos;
+    }
+
+    bool sha256File(const std::string& path, std::string* hex) {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) return false;
+        Sha256Context ctx;
+        sha256ContextCreate(&ctx);
+        std::vector<uint8_t> buf(1 << 20);
+        size_t n;
+        while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) sha256ContextUpdate(&ctx, buf.data(), n);
+        fclose(f);
+        uint8_t out[SHA256_HASH_SIZE];
+        sha256ContextGetHash(&ctx, out);
+        static const char* digits = "0123456789abcdef";
+        hex->clear();
+        for (uint8_t b : out) {
+            *hex += digits[b >> 4];
+            *hex += digits[b & 15];
+        }
+        return true;
+    }
+
+    void fail(const std::string& msg) {
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            err_ = msg;
+        }
+        logMsg("[update] failed: %s", msg.c_str());
+        removeTree(dir_ + "/update");
+        state_ = Failed;
+    }
+
+    void runCheck() {
+        removeTree(dir_ + "/update");  // the remains of an interrupted update
+        state_ = Checking;
+        const double t0 = nowMs();
+        const Result rc = socketInitializeDefault();
+        if (R_FAILED(rc)) {
+            logMsg("[update] no network: socketInitializeDefault -> 0x%x", rc);
+            state_ = CheckFailed;
+            return;
+        }
+        netReady_ = true;
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+            logMsg("[update] curl_global_init failed");
+            state_ = CheckFailed;
+            return;
+        }
+        curlReady_ = true;
+        std::string body, err;
+        if (!transfer(kApi, nullptr, &body, false, &err)) {
+            logMsg("[update] check failed after %.0f ms: %s", nowMs() - t0, err.c_str());
+            state_ = CheckFailed;
+            return;
+        }
+        const std::string tag = jsonValue(body, "tag_name", 0);
+        const int cmp = compareVersions(tag, SW2_UPDATE_SELF_VERSION);
+        logMsg("[update] latest release %s, this launcher %s%s (%.0f ms)", tag.c_str(), SW2_UPDATE_SELF_VERSION,
+#ifdef SW2_UPDATE_TEST_VERSION
+               " (update test build)",
+#else
+               "",
+#endif
+               nowMs() - t0);
+        if (tag.empty() || cmp <= 0) {
+            state_ = UpToDate;
+            return;
+        }
+        // the release zip: SW2RPGMGL-<tag>-switch2.zip, with its size and SHA-256
+        const std::string want = "SW2RPGMGL-" + tag + "-switch2.zip";
+        size_t from = body.find("\"assets\"");
+        while (from != std::string::npos) {
+            size_t nameAt = 0, urlAt = 0;
+            const std::string name = jsonValue(body, "name", from, &nameAt);
+            if (name.empty()) break;
+            const std::string url = jsonValue(body, "browser_download_url", nameAt, &urlAt);
+            if (url.empty()) break;
+            from = urlAt + 1;
+            if (name != want) continue;
+            const uint64_t sz = std::strtoull(jsonValue(body, "size", nameAt).c_str(), nullptr, 10);
+            std::string digest = jsonValue(body, "digest", nameAt);
+            if (digest.rfind("sha256:", 0) != 0 || digest.size() != 7 + 64 || sz == 0 || !allowedUrl(url, nullptr)) {
+                logMsg("[update] %s has no usable size / SHA-256 / address: not offered", want.c_str());
+                state_ = CheckFailed;
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> l(mu_);
+                tag_ = tag;
+                url_ = url;
+                sha256_ = digest.substr(7);
+                for (char& ch : sha256_) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                notes_ = noteLines(jsonValue(body, "body", 0));
+            }
+            size_ = sz;
+            logMsg("[update] %s available: %s, %llu bytes", tag.c_str(), want.c_str(), (unsigned long long)sz);
+            state_ = Available;
+            return;
+        }
+        logMsg("[update] %s has no file %s: not offered", tag.c_str(), want.c_str());
+        state_ = CheckFailed;
+    }
+
+    void runUpdate() {
+        std::string url, sha, tag;
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            url = url_;
+            sha = sha256_;
+            tag = tag_;
+            err_.clear();
+        }
+        const std::string upd = dir_ + "/update";
+        const std::string zip = upd + "/download.zip";
+        const std::string staging = upd + "/staging";
+        removeTree(upd);
+        mkdirs(upd);
+        logMsg("[update] installing %s", tag.c_str());
+
+        // room for the zip and its unpacked files
+        struct statvfs vs {};
+        if (statvfs("sdmc:/", &vs) == 0) {
+            const uint64_t freeBytes = static_cast<uint64_t>(vs.f_bavail) * vs.f_frsize;
+            const uint64_t need = size_ * 4;
+            if (freeBytes < need) {
+                fail("not enough free space on the SD card (" + std::to_string(need >> 20) + " MB needed, " +
+                     std::to_string(freeBytes >> 20) + " MB free)");
+                return;
+            }
+        }
+
+        // 1. download
+        std::string err;
+        const bool ok = transfer(url, &zip, nullptr, true, &err);
+        if (!ok) {
+            if (cancel_ || stop_) {
+                logMsg("[update] download cancelled");
+                removeTree(upd);
+                state_ = Cancelled;
+            } else {
+                fail(err);
+            }
+            return;
+        }
+
+        // 2. size and SHA-256 from the GitHub API
+        state_ = Verifying;
+        struct stat st {};
+        if (stat(zip.c_str(), &st) != 0 || static_cast<uint64_t>(st.st_size) != size_) {
+            fail("the download is incomplete");
+            return;
+        }
+        std::string hex;
+        if (!sha256File(zip, &hex) || hex != sha) {
+            fail("the download is damaged (SHA-256 does not match)");
+            return;
+        }
+
+        // 3. unpack the launcher and engines/, every file CRC-checked
+        state_ = Unpacking;
+        const std::string prefix = "sd-ready/switch/SW2RPGMGL/";
+        auto wanted = [&](const std::string& name, std::string* rel) {
+            if (name.compare(0, prefix.size(), prefix) != 0) return false;
+            *rel = name.substr(prefix.size());
+            return !rel->empty() && rel->back() != '/' && safeRelPath(*rel) &&
+                   (*rel == "SW2RPGMGL.nro" || rel->compare(0, 8, "engines/") == 0);
+        };
+        unzFile z = unzOpen64(zip.c_str());
+        if (!z) {
+            fail("the download is not a zip file");
+            return;
+        }
+        char name[512];
+        unz_file_info64 info {};
+        std::string rel;
+        int total = 0;
+        for (int r = unzGoToFirstFile(z); r == UNZ_OK; r = unzGoToNextFile(z)) {
+            if (unzGetCurrentFileInfo64(z, &info, name, sizeof(name), nullptr, 0, nullptr, 0) == UNZ_OK &&
+                wanted(name, &rel)) {
+                total++;
+            }
+        }
+        unpackTotal_ = total;
+        std::vector<std::string> files;
+        std::vector<char> buf(256 * 1024);
+        for (int r = unzGoToFirstFile(z); r == UNZ_OK; r = unzGoToNextFile(z)) {
+            if (stop_) {
+                unzClose(z);
+                fail("stopped");
+                return;
+            }
+            if (unzGetCurrentFileInfo64(z, &info, name, sizeof(name), nullptr, 0, nullptr, 0) != UNZ_OK) continue;
+            if (!wanted(name, &rel)) continue;
+            const std::string out = staging + "/" + rel;
+            mkdirs(out.substr(0, out.rfind('/')));
+            FILE* of = fopen(out.c_str(), "wb");
+            if (!of || unzOpenCurrentFile(z) != UNZ_OK) {
+                if (of) fclose(of);
+                unzClose(z);
+                fail("cannot unpack " + rel);
+                return;
+            }
+            int n;
+            bool writeOk = true;
+            while ((n = unzReadCurrentFile(z, buf.data(), static_cast<unsigned>(buf.size()))) > 0) {
+                if (fwrite(buf.data(), 1, static_cast<size_t>(n), of) != static_cast<size_t>(n)) writeOk = false;
+            }
+            fclose(of);
+            const int closeRc = unzCloseCurrentFile(z);  // UNZ_CRCERROR: the file's CRC does not match
+            if (n < 0 || !writeOk || closeRc != UNZ_OK) {
+                unzClose(z);
+                fail(closeRc == UNZ_CRCERROR ? rel + " is damaged (CRC does not match)" : "cannot unpack " + rel);
+                return;
+            }
+            files.push_back(rel);
+            unpackDone_ = static_cast<int>(files.size());
+        }
+        unzClose(z);
+        if (std::find(files.begin(), files.end(), "SW2RPGMGL.nro") == files.end() || files.size() < 2) {
+            fail("the download has no launcher or engines");
+            return;
+        }
+
+        // 4. replace: engines first, the launcher last
+        state_ = Installing;
+        installStarted_ = true;
+        std::stable_partition(files.begin(), files.end(), [](const std::string& p) { return p != "SW2RPGMGL.nro"; });
+        for (const std::string& p : files) {
+            const std::string target = dir_ + "/" + p;
+            mkdirs(target.substr(0, target.rfind('/')));
+            remove(target.c_str());
+            if (rename((staging + "/" + p).c_str(), target.c_str()) != 0) {
+                fail("cannot replace " + p + " (errno " + std::to_string(errno) + ")");
+                return;
+            }
+            logMsg("[update] replaced %s", p.c_str());
+        }
+        removeTree(upd);
+        logMsg("[update] %s installed (%zu files)", tag.c_str(), files.size());
+        state_ = Done;
+    }
+
+    const std::string dir_;
+    std::mutex mu_;
+    std::string tag_, url_, sha256_, err_;
+    std::vector<std::string> notes_;
+    std::atomic<int> state_{Idle};
+    std::atomic<uint64_t> size_{0}, done_{0};
+    std::atomic<int> unpackDone_{0}, unpackTotal_{0};
+    std::atomic<bool> installStarted_{false}, cancel_{false}, stop_{false};
+    bool netReady_ = false, curlReady_ = false;
+    std::thread check_, work_;  // last: started after the members they use
+};
+
 int main(int argc, char* argv[]) {
     g_bootTicks = armGetSystemTick();
 
@@ -2404,6 +2940,8 @@ int main(int argc, char* argv[]) {
     logMsg("=== SW2RPGMGL v" SW2RPGMGL_VERSION " (Native libounce UI — launcher.log) ===");
     logMsg("selfNro: %s", selfNro.c_str());
     logMsg("launcherDir: %s", launcherDir.c_str());
+    Updater updater(launcherDir);  // asks GitHub for a newer release on its own thread; never waited for
+    updater.startCheck();
 
     // Initialize Switch 2 input (controllers + touchscreen)
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -2661,6 +3199,13 @@ int main(int argc, char* argv[]) {
     };
     // ---- per-game settings screen ----
     bool settingsOpen = false;
+    // Update dialog: offered once when the background check finds a newer release, B on the list opens it again
+    bool updOpen = false;
+    bool updOffered = false;
+    bool updPrevTouch = false;
+    int updTouchX = 0, updTouchY = 0;
+    double updDoneAt = 0;
+    Rect updBadgeRect {};
     std::string settingsId;
     GameCfgFile settingsCfg;
     std::vector<SettingDef> settingsDefs;
@@ -2941,6 +3486,69 @@ int main(int argc, char* argv[]) {
         u64 kHeld = padGetButtons(&pad);
         HidAnalogStickState stickL = padGetStickPos(&pad, 0);
 
+        const int updState = updater.state();
+        if (updState == Updater::Available && !updOffered && !settingsOpen) {
+            updOffered = true;
+            // the popup once per version: one left for later only gets the footer note
+            if (updater.tag() != state.updateDismissed) updOpen = true;
+            else logMsg("[update] %s was left for later: footer note only", state.updateDismissed.c_str());
+        }
+        {
+            HidTouchScreenState uts {};
+            const bool uTouch = hidGetTouchScreenStates(&uts, 1) > 0 && uts.count > 0;
+            if (uTouch) {
+                updTouchX = static_cast<int>(uts.touches[0].x);
+                updTouchY = static_cast<int>(uts.touches[0].y);
+            } else if (updPrevTouch && !updOpen && !settingsOpen && updState == Updater::Available &&
+                       updBadgeRect.contains(updTouchX, updTouchY)) {
+                updOpen = true;  // tap on the footer note
+            }
+            updPrevTouch = uTouch;
+        }
+        const bool updWasOpen = updOpen;
+        if (updOpen) {
+            if (updState == Updater::Available) {
+                if (kDown & HidNpadButton_A) {
+                    updater.startUpdate();
+                } else if (kDown & (HidNpadButton_B | HidNpadButton_Plus)) {
+                    updOpen = false;
+                    const std::string tag = updater.tag();
+                    if (state.updateDismissed != tag) {  // remembered in launcher.json: no popup for it next time
+                        state.updateDismissed = tag;
+                        saveLauncherState(launcherDir, state);
+                    }
+                }
+            } else if (updState == Updater::Downloading) {
+                if (kDown & HidNpadButton_B) updater.cancel();
+            } else if (updState == Updater::Failed || updState == Updater::Cancelled) {
+                if (kDown & (HidNpadButton_A | HidNpadButton_B)) {
+                    updater.acknowledge();
+                    updOpen = false;
+                }
+            } else if (updState == Updater::Done) {
+                if (updDoneAt == 0) {
+                    updDoneAt = nowMs();
+                } else if (nowMs() - updDoneAt > 1500) {  // "Restarting..." shown, then the new launcher
+                    shouldLaunch = true;
+                    nextLoadPath = selfNro;
+                    nextLoadArgs = "\"" + selfNro + "\"";
+                    logMsg("[update] restarting %s", selfNro.c_str());
+                    break;
+                }
+            } else if (updState != Updater::Verifying && updState != Updater::Unpacking &&
+                       updState != Updater::Installing) {
+                updOpen = false;
+            }
+            frameChanged = true;  // progress is drawn every frame
+            kDown = 0;            // the list and the settings get no input while the dialog is open
+            kHeld = 0;
+            stickL = HidAnalogStickState {};
+        } else if (updState == Updater::Available && !settingsOpen && (kDown & HidNpadButton_B)) {
+            updOpen = true;
+            frameChanged = true;
+            kDown = 0;
+        }
+
         const bool settingsWasOpen = settingsOpen;
         if (settingsOpen) {
             const int n = static_cast<int>(settingsDefs.size());
@@ -3060,7 +3668,7 @@ int main(int argc, char* argv[]) {
         bool touchDown = false;
         int curTouchX = lastTouchX;
         int curTouchY = lastTouchY;
-        if (!settingsWasOpen && hidGetTouchScreenStates(&touchState, 1) > 0 && touchState.count > 0) {
+        if (!settingsWasOpen && !updWasOpen && hidGetTouchScreenStates(&touchState, 1) > 0 && touchState.count > 0) {
             touchDown = true;
             curTouchX = static_cast<int>(touchState.touches[0].x);
             curTouchY = static_cast<int>(touchState.touches[0].y);
@@ -3553,6 +4161,120 @@ int main(int argc, char* argv[]) {
                           SCREEN_W / 2, by + boxH - 22, 13, hexColor(0x6f7e9e), FontRenderer::Align::Center, true);
         }
 
+        if (updOpen) {
+            const int st = updater.state();
+            const std::string tag = updater.tag();
+            canvas.fillRect(0, 0, SCREEN_W, SCREEN_H, hexColor(0x05070c, 200));
+            const int boxW = 840, boxH = 480;
+            const int bx = (SCREEN_W - boxW) / 2, by = (SCREEN_H - boxH) / 2;
+            canvas.drawRoundedRect(bx, by, boxW, boxH, 16, hexColor(0x141926), 2, hexColor(0x5c7cfa));
+            auto bar = [&](int y, double frac) {
+                const int bw = boxW - 96;
+                frac = std::max(0.0, std::min(1.0, frac));
+                canvas.drawRoundedRect(bx + 48, y, bw, 18, 9, hexColor(0x1e2740), 1, hexColor(0x3a4a78));
+                if (frac > 0) canvas.drawRoundedRect(bx + 48, y, std::max(18, static_cast<int>(bw * frac)), 18, 9, hexColor(0x5c7cfa));
+            };
+            std::string title, sub, sub2, hint;
+            char buf[200];
+            const double mb = static_cast<double>(updater.size()) / (1024.0 * 1024.0);
+            switch (st) {
+                case Updater::Available:
+                    title = "Update available: SW2RPGMGL " + tag;
+                    snprintf(buf, sizeof(buf), "You have v%s  \xE2\x80\xA2  download %.0f MB", SW2_UPDATE_SELF_VERSION, mb);
+                    sub = buf;
+                    hint = "A: Download and install   \xE2\x80\xA2   B: Later";
+                    break;
+                case Updater::Downloading:
+                    title = "Downloading " + tag + "\xE2\x80\xA6";
+                    snprintf(buf, sizeof(buf), "%.1f / %.1f MB", static_cast<double>(updater.downloaded()) / (1024.0 * 1024.0), mb);
+                    sub = buf;
+                    hint = "B: Cancel";
+                    break;
+                case Updater::Verifying:
+                    title = "Checking the download\xE2\x80\xA6";
+                    hint = "Please wait";
+                    break;
+                case Updater::Unpacking:
+                    title = "Unpacking and checking the files\xE2\x80\xA6";
+                    snprintf(buf, sizeof(buf), "%d / %d files", updater.unpackDone(), updater.unpackTotal());
+                    sub = buf;
+                    hint = "Please wait";
+                    break;
+                case Updater::Installing:
+                    title = "Installing " + tag + "\xE2\x80\xA6";
+                    hint = "Please wait \xE2\x80\x93 don't turn off the Switch";
+                    break;
+                case Updater::Done:
+                    title = "Updated to " + tag;
+                    sub = "Restarting the launcher\xE2\x80\xA6";
+                    break;
+                case Updater::Cancelled:
+                    title = "Download cancelled";
+                    sub = "Nothing was changed.";
+                    hint = "A / B: Close";
+                    break;
+                default:  // Failed
+                    title = "Update failed";
+                    sub = updater.error();
+                    sub2 = updater.installStarted()
+                               ? "Some files were already replaced: if a game doesn't start, install the release zip by hand."
+                               : "Nothing was changed.";
+                    hint = "A / B: Close";
+                    break;
+            }
+            font.drawText(canvas, font.truncate(title, 24, boxW - 64), bx + 32, by + 26, 24, hexColor(0xffffff));
+            if (!sub.empty()) font.drawText(canvas, font.truncate(sub, 16, boxW - 64), bx + 32, by + 66, 16, hexColor(0x9db4ff));
+            if (!sub2.empty()) font.drawText(canvas, font.truncate(sub2, 14, boxW - 64), bx + 32, by + 96, 14, hexColor(0x8b98b8));
+            if (st == Updater::Available) {
+                int y = by + 112;
+                const int yMax = by + boxH - 70;  // above the button hint
+                const std::string dot = "\xE2\x80\xA2  ";
+                for (const std::string& ln : updater.notes()) {
+                    if (y > yMax) break;
+                    const bool heading = ln.rfind(dot, 0) != 0;
+                    if (heading) {
+                        font.drawText(canvas, font.truncate(ln, 16, boxW - 80), bx + 32, y, 16, hexColor(0xc9d6ff));
+                        y += 28;
+                        continue;
+                    }
+                    // a bullet wraps onto further lines, aligned after the dot; the last line that fits ends in "..."
+                    const int x0 = bx + 44, indent = font.measureWidth(dot, 14), maxW = boxW - 88 - indent;
+                    font.drawText(canvas, dot, x0, y, 14, hexColor(0x9aa8c7));
+                    std::string rest = ln.substr(dot.size());
+                    while (!rest.empty()) {
+                        std::string lineText;
+                        size_t used = 0;
+                        while (used < rest.size()) {
+                            size_t next = rest.find(' ', used + 1);
+                            if (next == std::string::npos) next = rest.size();
+                            if (!lineText.empty() && font.measureWidth(rest.substr(0, next), 14) > maxW) break;
+                            lineText = rest.substr(0, next);
+                            used = next;
+                        }
+                        rest = used < rest.size() ? rest.substr(used + 1) : std::string();
+                        const bool lastRoom = y + 24 > yMax;
+                        if (lastRoom && !rest.empty()) lineText += " " + rest;  // no room left: cut with "..."
+                        font.drawText(canvas, font.truncate(lineText, 14, maxW), x0 + indent, y, 14, hexColor(0x9aa8c7));
+                        y += 24;
+                        if (lastRoom) {
+                            rest.clear();
+                            y = yMax + 1;
+                        }
+                    }
+                    y += 4;  // a little space between bullets
+                }
+            } else if (st == Updater::Downloading) {
+                bar(by + 140, updater.size() ? static_cast<double>(updater.downloaded()) / static_cast<double>(updater.size()) : 0);
+            } else if (st == Updater::Unpacking) {
+                bar(by + 140, updater.unpackTotal() ? static_cast<double>(updater.unpackDone()) / updater.unpackTotal() : 0);
+            } else if (st == Updater::Verifying || st == Updater::Installing || st == Updater::Done) {
+                bar(by + 140, 1.0);
+            }
+            if (!hint.empty()) {
+                font.drawText(canvas, hint, SCREEN_W / 2, by + boxH - 30, 15, hexColor(0x9aa8c7), FontRenderer::Align::Center, true);
+            }
+        }
+
         if (!statusBanner.empty() && tNow < statusBannerUntil) {
             int toastW = 540;
             int toastH = 36;
@@ -3574,8 +4296,17 @@ int main(int argc, char* argv[]) {
             : "D-Pad: Browse  \xE2\x80\xA2  A: Launch  \xE2\x80\xA2  Y: Sort  \xE2\x80\xA2  (-): Hide  \xE2\x80\xA2  ZL: Hidden  \xE2\x80\xA2  ZR: Settings  \xE2\x80\xA2  X: Rescan  \xE2\x80\xA2  +: Exit";
         font.drawText(canvas, legend, padX, footerY + footerH / 2, 15,
                       hexColor(0x9aa8c7), FontRenderer::Align::Left, true);
-        font.drawText(canvas, "In-game Quick Menu: Minus (-)", SCREEN_W - padX, footerY + footerH / 2, 15,
-                      hexColor(0x6f7e9e), FontRenderer::Align::Right, true);
+        updBadgeRect = {};
+        if (updater.state() == Updater::Available && !updOpen) {  // a newer release: tap or B to install
+            const std::string note = "Update " + updater.tag() + " available  \xE2\x80\xA2  B: Install";
+            const int nw = font.measureWidth(note, 15) + 24;
+            updBadgeRect = {SCREEN_W - padX - nw, footerY, nw, footerH};
+            font.drawText(canvas, note, SCREEN_W - padX, footerY + footerH / 2, 15, hexColor(0x7ee2b8),
+                          FontRenderer::Align::Right, true);
+        } else {
+            font.drawText(canvas, "In-game Quick Menu: Minus (-)", SCREEN_W - padX, footerY + footerH / 2, 15,
+                          hexColor(0x6f7e9e), FontRenderer::Align::Right, true);
+        }
 
         framebufferEnd(&fb);
     }
@@ -3586,6 +4317,7 @@ int main(int argc, char* argv[]) {
     }
     // Stop icon worker BEFORE closing g_logFile (worker can log broken JPEGs via logMsg).
     iconLoader.stop();
+    updater.stop();
 
     // Clean Switch 2 teardown before exiting or chain-loading engine NRO
     framebufferClose(&fb);
