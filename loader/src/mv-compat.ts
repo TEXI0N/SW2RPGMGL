@@ -15,11 +15,23 @@
 import { installNativeApng } from './apng-native';
 import { textStatsSinceLast } from './text-stats';
 import { wrapAsmFactory } from './asm-native';
-import { openSwitchKeyboard } from './name-keyboard';
+import { DecodedAudioCache, decodedBytes } from './audio-cache';
+import { installFastEventLookup } from './event-lookup';
+import { fullUnicodeFallbackFamily, registerFontFamilySync, smallLatinFontFamilies } from './mv-fonts';
+import {
+  executeTintSkippingNoOps, flushPendingTints, installBatchedMinimap, installBatchedTextRuns, installFastBitmapFillRect,
+  installFastMapLights, installFastRetrySnapshot, installGameoverSkinVariableGuard, installLazyExMessageWindows,
+  installSplashOnce, isStockEncounterEffectSpeed, isStockExecuteTint, keepScreenAlpha, scriptCommandKind, updateRendersItself,
+} from './mv-patches';
+import { exposeTopLevelLexicals, foldObfuscatedStringTable, stripTopLevelUseStrict } from './script-source';
+import { installFastPathfinding } from './path-find';
+import { isStock } from './stock-source';
+import { rewriteUnsupportedUnicodeProps } from './unicode-props';
+import { clampTypedName, openSwitchKeyboard } from './name-keyboard';
 import { installCanvasGradientWipe } from './gradient-wipe';
 import { installFastPicText } from './pic-text';
 import type { AssetReader } from './assets';
-import { declareFontFamily, replaceHtmlDialogs, syncCanvas2DPluginPrototypes, type BrowserHost, type ScriptFilter } from './browser-host';
+import { replaceHtmlDialogs, syncCanvas2DPluginPrototypes, type BrowserHost, type ScriptFilter } from './browser-host';
 import { errorText, getSwitch, log } from './log';
 
 /** Default plugins that are PC/editor-only or replaced by native Switch 2 C++ subsystems. */
@@ -48,530 +60,6 @@ export interface MvCompatOptions {
   onFatalError?: (title: string, detail: string) => void;
 }
 
-/** Remove only a top-level 'use strict' directive (preserving function-body directives). */
-/** True for MV's stock `Scene_Map.prototype.encounterEffectSpeed` (`return 60;`), false for plugin overrides. */
-/**
- * RetryBattle (Triacontane) snapshots the whole save at every BattleManager.startBattle and compresses it
- * with LZString.compressToBase64. Without JIT that compression takes ~1.1 s on a 200 KB save (Demons
- * Roots), freezing the battle intro while its sound keeps playing. The snapshot only lives in memory, so
- * LZString is bypassed for it: inside saveGameForRetry compression returns the JSON with a marker prefix,
- * and decompression returns marked strings as-is. The plugin's own save/load logic (which differs per
- * game, e.g. Nightmare Knight restores $gameMap) runs unchanged. Returns true when installed.
- */
-export const RETRY_RAW_PREFIX = '\u0000drraw:';
-/** True for RPG Maker MV's stock `Sprite.prototype._executeTint` (8 full-rect canvas passes). */
-/** Minimum time between two colour-only re-tints of the same sprite (MV canvas mode). */
-export const TINT_MIN_INTERVAL_MS = 45;
-
-/** Re-tints sprites whose last colour change was deferred, once their interval has passed. */
-/**
- * Window_Base.drawTextEx draws text one character per Bitmap.drawText (outline + fill pass each), which
- * costs ~0.25 ms per character on the Switch: a battle help window refresh is 250+ calls (60-110 ms).
- * Runs of plain characters are drawn with one drawText instead, at the same start position, when:
- * - the window uses the shared Window_Base processNormalCharacter/processCharacter (no subclass override
- *   doing per-character work such as word wrapping) and processCharacter only special-cases \n \f \x1b;
- * - it is not a message window revealing text one character per frame (shown-at-once pages/lines are fine);
- * - every character in the run was drawn with the same font/colour state on one line, each starting
- *   where the previous one's advance ended, and the joined string measures the same as the sum of the
- *   single-character widths (no kerning), so glyph positions are unchanged.
- * Otherwise the characters are drawn one by one exactly as before.
- */
-export function installBatchedTextRuns(runtime: any): boolean {
-  const WB = runtime?.Window_Base?.prototype;
-  if (!WB || WB.__drBatchedText || typeof WB.processNormalCharacter !== 'function') return false;
-  const pcSrc = typeof WB.processCharacter === 'function' ? Function.prototype.toString.call(WB.processCharacter) : '';
-  const cases = pcSrc.match(/\bcase\b/g) || [];
-  // The source text of the switch cases: quote, backslash, letter, quote.
-  if (cases.length !== 3 || !pcSrc.includes("'\\n'") || !pcSrc.includes("'\\f'") || !pcSrc.includes("'\\x1b'")) return false;
-  WB.__drBatchedText = true;
-  const orig = WB.processNormalCharacter;
-  const sharedProcessCharacter = WB.processCharacter;
-  const WindowMessage = runtime.Window_Message;
-  const isSpecial = (c: string | undefined) => c === undefined || c === '\n' || c === '\f' || c === '\x1b';
-  const wrapped = function (this: any, textState: any) {
-    const contents = this.contents;
-    if (
-      this.processNormalCharacter !== wrapped || this.processCharacter !== sharedProcessCharacter ||
-      // Message windows reveal one character per frame, unless the page/line is shown at once
-      // (\> / skip / fast-forward): then all characters are drawn in the same frame anyway.
-      (typeof WindowMessage === 'function' && this instanceof WindowMessage && !(this._showFast || this._lineShowFast)) ||
-      !contents || typeof contents.drawText !== 'function' || !textState || typeof textState.text !== 'string' ||
-      isSpecial(textState.text[textState.index + 1])
-    ) {
-      return orig.call(this, textState);
-    }
-    // Collect this character and the following plain ones, then draw them in as few calls as possible.
-    type Piece = { c: string; x: number; y: number; mw: number; lh: number; align: any; key: string; adv: number };
-    const pieces: Piece[] = [];
-    const ownDrawText = Object.prototype.hasOwnProperty.call(contents, 'drawText') ? contents.drawText : undefined;
-    const realDrawText = contents.drawText;
-    let unusual = false;
-    contents.drawText = function (this: any, text: any, x: number, y: number, mw: number, lh: number, align: any) {
-      if (typeof text !== 'string' || (align !== undefined && align !== 'left')) {
-        unusual = true;
-        return realDrawText.apply(this, arguments as any);
-      }
-      pieces.push({
-        c: text, x, y, mw, lh, align,
-        key: `${this.fontFace}|${this.fontSize}|${this.fontItalic}|${this.fontBold}|${this.textColor}|${this.outlineColor}|${this.outlineWidth}|${this.paintOpacity}`,
-        adv: 0,
-      });
-    };
-    try {
-      do {
-        const x0 = textState.x;
-        orig.call(this, textState);
-        if (pieces.length) pieces[pieces.length - 1].adv = textState.x - x0;
-      } while (!unusual && !isSpecial(textState.text[textState.index]) && pieces.length < 256);
-    } finally {
-      if (ownDrawText) contents.drawText = ownDrawText;
-      else delete contents.drawText;
-    }
-    let i = 0;
-    while (i < pieces.length) {
-      let j = i + 1;
-      let joined = pieces[i].c;
-      let sum = pieces[i].adv;
-      while (
-        j < pieces.length && pieces[j].key === pieces[i].key && pieces[j].y === pieces[i].y &&
-        pieces[j].lh === pieces[i].lh && Math.abs(pieces[j].x - (pieces[j - 1].x + pieces[j - 1].adv)) < 0.01
-      ) {
-        joined += pieces[j].c;
-        sum += pieces[j].adv;
-        j++;
-      }
-      const p = pieces[i];
-      if (j - i > 1 && Math.abs(contents.measureTextWidth(joined) - sum) < 0.5) {
-        contents.drawText(joined, p.x, p.y, sum + pieces[j - 1].mw, p.lh);
-        i = j;
-      } else {
-        contents.drawText(p.c, p.x, p.y, p.mw, p.lh, p.align);
-        i++;
-      }
-    }
-  };
-  WB.processNormalCharacter = wrapped;
-  return true;
-}
-
-export function flushPendingTints(runtime: any, now: number): void {
-  const pending: Set<any> | undefined = runtime?.__drTintPending;
-  if (!pending || pending.size === 0) return;
-  runtime.__drTintFlushing = true;
-  try {
-    for (const sp of [...pending]) {
-      if (!sp || sp._destroyed || !sp._bitmap) {
-        pending.delete(sp);
-        continue;
-      }
-      if (now - (sp._drTintAt || 0) >= TINT_MIN_INTERVAL_MS) {
-        pending.delete(sp);
-        try { sp._refresh(); } catch { /* ignore */ }
-      }
-    }
-  } finally {
-    runtime.__drTintFlushing = false;
-  }
-}
-
-export function isStockExecuteTint(fn: unknown): boolean {
-  if (typeof fn !== 'function') return false;
-  const src = Function.prototype.toString.call(fn).replace(/\s+/g, '');
-  return src.length < 2400 &&
-    src.includes("globalCompositeOperation='copy'") &&
-    src.includes("globalCompositeOperation='saturation'") &&
-    src.includes("globalCompositeOperation='difference'") &&
-    src.includes("globalCompositeOperation='source-atop'") &&
-    src.includes("globalCompositeOperation='destination-in'");
-}
-
-/**
- * MV's `_executeTint` with the passes that leave every pixel unchanged left out. On the Switch each
- * full-rect canvas pass costs several ms (13-78 ms per tint in Demons Roots), and stock MV always runs 8:
- * - saturation with gray 0 (fill alpha 0) is an exact no-op;
- * - difference(white) + lighter(0,0,0) + difference(white) is invert-twice on pixels the preceding
- *   'lighter' pass made opaque, so an exact no-op when the tone has no negative channel;
- * - source-atop with blend alpha 0 is an exact no-op.
- * The copy, 'lighter' (it makes every pixel opaque, which the later passes and the final
- * destination-in depend on) and destination-in passes always run, as in MV.
- */
-let nativeTintLogged = false;
-export function executeTintSkippingNoOps(
-  sprite: any, context: any, srcCanvas: any, x: number, y: number, w: number, h: number,
-  graphics: any, utils: any,
-): void {
-  const tone = sprite._colorTone;
-  const color = sprite._blendColor;
-  const nativeTint = (globalThis as any).__drNative?.canvasTintRect;
-  if (typeof nativeTint === 'function') {
-    const srcSurf = typeof srcCanvas?.surface === 'function' ? srcCanvas.surface() : srcCanvas;
-    const dstCanvas = context?.canvas;
-    const dstSurf = typeof dstCanvas?.surface === 'function' ? dstCanvas.surface() : dstCanvas;
-    if (srcSurf && dstSurf && nativeTint(
-      srcSurf, dstSurf, x, y, w, h,
-      Number(tone[0]) || 0, Number(tone[1]) || 0, Number(tone[2]) || 0, Number(tone[3]) || 0,
-      Number(color[0]) || 0, Number(color[1]) || 0, Number(color[2]) || 0, Number(color[3]) || 0,
-    )) {
-      if (dstCanvas && typeof dstCanvas.revision === 'number') dstCanvas.revision++;
-      if (!nativeTintLogged) {
-        nativeTintLogged = true;
-        log('[mv-tint] native single-pass canvasTintRect active');
-      }
-      return;
-    }
-  }
-  const css = (r: number, g: number, b: number) =>
-    (utils?.rgbToCssColor ? utils.rgbToCssColor(r, g, b) : `rgb(${r},${g},${b})`);
-  context.globalCompositeOperation = 'copy';
-  context.drawImage(srcCanvas, x, y, w, h, 0, 0, w, h);
-  if (graphics?.canUseSaturationBlend?.()) {
-    const gray = Math.max(0, tone[3]);
-    if (gray > 0) {
-      context.globalCompositeOperation = 'saturation';
-      context.fillStyle = 'rgba(255,255,255,' + gray / 255 + ')';
-      context.fillRect(0, 0, w, h);
-    }
-  }
-  context.globalCompositeOperation = 'lighter';
-  context.fillStyle = css(Math.max(0, tone[0]), Math.max(0, tone[1]), Math.max(0, tone[2]));
-  context.fillRect(0, 0, w, h);
-  if (graphics?.canUseDifferenceBlend?.()) {
-    const r2 = Math.max(0, -tone[0]);
-    const g2 = Math.max(0, -tone[1]);
-    const b2 = Math.max(0, -tone[2]);
-    if (r2 > 0 || g2 > 0 || b2 > 0) {
-      context.globalCompositeOperation = 'difference';
-      context.fillStyle = 'white';
-      context.fillRect(0, 0, w, h);
-      context.globalCompositeOperation = 'lighter';
-      context.fillStyle = css(r2, g2, b2);
-      context.fillRect(0, 0, w, h);
-      context.globalCompositeOperation = 'difference';
-      context.fillStyle = 'white';
-      context.fillRect(0, 0, w, h);
-    }
-  }
-  const a3 = Math.max(0, color[3]);
-  if (a3 > 0) {
-    context.globalCompositeOperation = 'source-atop';
-    context.fillStyle = css(Math.max(0, color[0]), Math.max(0, color[1]), Math.max(0, color[2]));
-    context.globalAlpha = a3 / 255;
-    context.fillRect(0, 0, w, h);
-  }
-  context.globalCompositeOperation = 'destination-in';
-  context.globalAlpha = 1;
-  context.drawImage(srcCanvas, x, y, w, h, 0, 0, w, h);
-}
-
-/**
- * gameoverRevive.js counts game overs in a variable. When that is the same variable BB_WindowSelector3
- * uses to pick the window skin (Demons Roots: both use #99 "ウィンドウ変更"), every game over switches
- * all windows to another skin (1 -> 2 = the scene skin) until a story event resets it. Nothing else
- * reads the counter there, so keep the variable unchanged when the counter would bump it.
- */
-export function installGameoverSkinVariableGuard(runtime: any): number {
-  const PM = runtime?.PluginManager;
-  const proto = runtime?.Scene_Gameover?.prototype;
-  if (!PM?.parameters || !proto?.update || proto.__drSkinVarGuard) return 0;
-  const counterId = Number(PM.parameters('gameoverRevive')?.gameoverCounter);
-  const skinId = Number(PM.parameters('BB_WindowSelector3')?.['Variable ID']);
-  if (!(counterId > 0) || counterId !== skinId) return 0;
-  proto.__drSkinVarGuard = true;
-  const origUpdate = proto.update;
-  proto.update = function () {
-    const vars = runtime.$gameVariables;
-    const before = vars?.value?.(counterId);
-    const res = origUpdate.apply(this, arguments);
-    if (vars && typeof before === 'number' && vars.value(counterId) === before + 1) {
-      vars._data[counterId] = before;
-    }
-    return res;
-  };
-  return counterId;
-}
-
-export function installFastRetrySnapshot(runtime: any): boolean {
-  const DM = runtime?.DataManager;
-  const LZ = runtime?.LZString;
-  if (!DM || !LZ || DM.__drFastRetry) return false;
-  const save = DM.saveGameForRetry;
-  if (typeof save !== 'function' || typeof LZ.compressToBase64 !== 'function' ||
-      typeof LZ.decompressFromBase64 !== 'function') {
-    return false;
-  }
-  if (!/LZString\.compressToBase64/.test(Function.prototype.toString.call(save))) return false;
-  DM.__drFastRetry = true;
-  const origCompress = LZ.compressToBase64;
-  const origDecompress = LZ.decompressFromBase64;
-  let inRetrySave = false;
-  LZ.compressToBase64 = function (this: any, input: any) {
-    if (inRetrySave && typeof input === 'string') return RETRY_RAW_PREFIX + input;
-    return origCompress.apply(this, arguments);
-  };
-  LZ.decompressFromBase64 = function (this: any, input: any) {
-    if (typeof input === 'string' && input.startsWith(RETRY_RAW_PREFIX)) return input.slice(RETRY_RAW_PREFIX.length);
-    return origDecompress.apply(this, arguments);
-  };
-  DM.saveGameForRetry = function (this: any) {
-    inRetrySave = true;
-    try {
-      return save.apply(this, arguments);
-    } finally {
-      inRetrySave = false;
-    }
-  };
-  return true;
-}
-
-/**
- * FTKR_ExMessageWindow2 builds all its extra message windows (25 in Nightmare Knight, each with choice, number,
- * item, gold and name window: 158 windows, ~330 ms) on every map change, battle and return from a menu, and
- * updates them every frame. They are now built when their message is first used: in the same frame, before the
- * windows update, and at the same place in the drawing order.
- */
-export function installLazyExMessageWindows(runtime: any): boolean {
-  const EMW = runtime?.FTKR?.EMW;
-  const SceneBase = runtime?.Scene_Base?.prototype;
-  const Message = runtime?.Game_Message?.prototype;
-  if (
-    !EMW || EMW.__drLazyWindows || !SceneBase || !Message || typeof runtime.Window_MessageEx !== 'function' ||
-    typeof SceneBase.updateChildren !== 'function' || typeof Message.windowMessageEx !== 'function' ||
-    typeof Message.isBusyBase !== 'function' || typeof Message.isFinishDisp !== 'function' ||
-    typeof Message.isTerminate !== 'function' || typeof Message.clear !== 'function'
-  ) return false;
-  const scenes = [runtime.Scene_Map, runtime.Scene_Battle]
-    .map((s: any) => s?.prototype)
-    .filter((p: any) => p && typeof p.createMessageExWindow === 'function' &&
-      /new Window_MessageEx\(/.test(Function.prototype.toString.call(p.createMessageExWindow)));
-  if (!scenes.length) return false;
-  EMW.__drLazyWindows = true;
-
-  // Never stored on game objects: scene -> where its extra windows belong, message -> id still to build
-  interface Pending { layerAfter: any; sceneAfter: any; create: (id: number) => void; ids: Map<any, number> }
-  const pendingOf = new WeakMap<object, Pending>();
-  // id of the extra message window that a window belongs to
-  const exId = new WeakMap<object, number>();
-  const last = (arr: any[] | undefined) => (arr && arr.length ? arr[arr.length - 1] : null);
-
-  // Put `added` behind `after` and behind the windows of smaller ids that follow it.
-  const place = (parent: any, added: any[], after: any, id: number) => {
-    for (const child of added) parent.removeChild(child);
-    const anchor = after ? parent.children.indexOf(after) : -1;
-    if (after && anchor < 0) { // gone: on top, like a normal addChild
-      for (const child of added) parent.addChild(child);
-      return;
-    }
-    let at = anchor + 1;
-    while (at < parent.children.length) {
-      const other = exId.get(parent.children[at]);
-      if (other === undefined || other >= id) break;
-      at++;
-    }
-    for (const child of added) parent.addChildAt(child, at++);
-  };
-
-  const build = (scene: any, message: any, id: number, p: Pending, late: boolean) => {
-    p.ids.delete(message);
-    let saved: any = null;
-    const layer = scene._windowLayer;
-    const oldLayer = new Set(layer.children);
-    const oldScene = new Set(scene.children);
-    if (late) {
-      // Build it as at scene start: with an empty message (the choice list cannot be constructed while there
-      // are choices) and without ending the message that is about to be shown.
-      saved = { ...message };
-      message.clear();
-      message.terminate = message.firstText = () => {};
-    }
-    try {
-      p.create.call(scene, id);
-    } finally {
-      if (late) {
-        delete message.terminate;
-        delete message.firstText;
-        Object.assign(message, saved, { _window_MessageEx: message._window_MessageEx });
-      }
-    }
-    const newLayer = layer.children.filter((c: any) => !oldLayer.has(c));
-    const newScene = scene.children.filter((c: any) => !oldScene.has(c));
-    for (const c of newLayer) exId.set(c, id);
-    for (const c of newScene) exId.set(c, id);
-    place(layer, newLayer, p.layerAfter, id);
-    if (newScene.length) place(scene, newScene, p.sceneAfter, id); // name boxes
-  };
-  const inUse = (message: any) => message.isBusyBase() || message.isFinishDisp() || message.isTerminate();
-
-  for (const proto of scenes) {
-    const create = proto.createMessageExWindow;
-    proto.createMessageExWindow = function (id: number) {
-      const message = runtime.$gameMessageEx.window(id);
-      let p = pendingOf.get(this);
-      if (!p) {
-        p = { layerAfter: last(this._windowLayer.children), sceneAfter: last(this.children), create, ids: new Map() };
-        pendingOf.set(this, p);
-      }
-      if (inUse(message) || runtime.SceneManager?._scene !== this) {
-        build(this, message, id, p, false);
-        return;
-      }
-      this._messageExWindows[id] = null;
-      message._window_MessageEx = null;
-      if (EMW.scene?.startTerminate) message.terminate();
-      else message.firstText();
-      p.ids.set(message, id);
-    };
-    const createAll = proto.createMessageExWindowAll;
-    if (typeof createAll === 'function') {
-      proto.createMessageExWindowAll = function () {
-        pendingOf.delete(this);
-        return createAll.apply(this, arguments);
-      };
-    }
-  }
-
-  const updateChildren = SceneBase.updateChildren;
-  SceneBase.updateChildren = function () {
-    const p = pendingOf.get(this);
-    if (p && p.ids.size) {
-      let ready: any[] | null = null;
-      for (const message of p.ids.keys()) if (inUse(message)) (ready ??= []).push(message);
-      if (ready) for (const message of ready) build(this, message, p.ids.get(message)!, p, true);
-    }
-    return updateChildren.apply(this, arguments);
-  };
-
-  // The plugin closes a message through its window, possibly in the frame its text was set.
-  const windowOf = Message.windowMessageEx;
-  Message.windowMessageEx = function () {
-    if (!this._window_MessageEx) {
-      const scene = runtime.SceneManager?._scene;
-      const p = scene && pendingOf.get(scene);
-      const id = p?.ids.get(this);
-      if (p && id !== undefined) build(scene, this, id, p, true);
-    }
-    return windowOf.apply(this, arguments);
-  };
-  log('[compat] FTKR_ExMessageWindow2: extra message windows are built when first used');
-  return true;
-}
-
-/**
- * A browser's screen buffer has no alpha channel, the one here does. KhasUltraLighting's blend mode (ZERO, SRC_COLOR)
- * multiplies that alpha too, and PIXI v4's additive blending scales the background by it: dark boxes around attack
- * effects in Ruins Seeker.
- */
-export function keepScreenAlpha(renderer: any, modes: any): void {
-  const gl = renderer?.gl;
-  const st = renderer?.state;
-  const mode = modes?.KHAS_LIGHTING;
-  if (!gl || !st || mode === undefined || typeof st.setBlendMode !== 'function' || st.__drKeepAlpha) return;
-  const func = st.blendModes?.[mode];
-  if (!func || func[0] !== gl.ZERO || func[1] !== gl.SRC_COLOR || typeof gl.blendFuncSeparate !== 'function') return;
-  st.__drKeepAlpha = true;
-  const orig = st.setBlendMode;
-  st.setBlendMode = function (value: number) {
-    const res = orig.apply(this, arguments);
-    if (value === mode) gl.blendFuncSeparate(gl.ZERO, gl.SRC_COLOR, gl.ZERO, gl.ONE);
-    return res;
-  };
-}
-
-export function updateRendersItself(source: string): boolean {
-  const main = source.indexOf('this.updateMain()');
-  return main >= 0 && source.indexOf('this.renderScene()', main) > main;
-}
-
-/** Right after rpg_core.js: lets the compat layer replace ShaderTilemap.updateTransform even if a plugin wraps it. */
-export function installTilemapTrampoline(runtime: any): void {
-  const proto = runtime.ShaderTilemap?.prototype;
-  if (!proto || runtime.__drTmTrampoline || !Object.prototype.hasOwnProperty.call(proto, 'updateTransform')) return;
-  const tramp: any = { impl: proto.updateTransform, fn: null };
-  tramp.fn = proto.updateTransform = function () {
-    return tramp.impl.apply(this, arguments);
-  };
-  runtime.__drTmTrampoline = tramp;
-}
-
-/** MPP_MapLight's DarknessLayer (a closure class): replace its per-frame gradients. Returns true once. */
-export function installFastMapLights(layer: any, doc: any): boolean {
-  const proto = layer && Object.getPrototypeOf(layer);
-  const orig = proto?._addNormalMapLidht;
-  if (typeof orig !== 'function' || proto.__drFastLights || typeof doc?.createElement !== 'function') return false;
-  const src = Function.prototype.toString.call(orig).replace(/\s+/g, '');
-  if (
-    !src.includes('createRadialGradient(dx,dy,0,dx,dy,dr)') || !src.includes("addColorStop(0,'rgba(%1,1)'") ||
-    !src.includes("addColorStop(1,'rgba(%1,0)'") || !src.includes('bitmap.drawCircle(dx,dy,dr,grad)')
-  ) return false;
-  proto.__drFastLights = true;
-  const R = 64;
-  const images = new Map<string, any>();
-  const image = (rgb: string): any => {
-    let c = images.get(rgb);
-    if (c === undefined) {
-      c = doc.createElement('canvas');
-      c.width = c.height = R * 2;
-      const ctx = c.getContext?.('2d');
-      if (ctx) {
-        const g = ctx.createRadialGradient(R, R, 0, R, R, R);
-        g.addColorStop(0, `rgba(${rgb},1)`);
-        g.addColorStop(1, `rgba(${rgb},0)`);
-        ctx.fillStyle = g;
-        ctx.beginPath();
-        ctx.arc(R, R, R, 0, Math.PI * 2, false);
-        ctx.fill();
-      } else c = null;
-      images.set(rgb, c);
-    }
-    return c;
-  };
-  proto._addNormalMapLidht = function (x: number, y: number, rgb: string, r: number, alpha: number) {
-    const bitmap = this.bitmap;
-    const ctx = bitmap?.context;
-    const tw = runtimeTileWidth(this);
-    const img = ctx && tw > 0 ? image(rgb) : null;
-    if (!img || typeof bitmap._setDirty !== 'function') return orig.apply(this, arguments);
-    const dr = r * tw;
-    const left = x * tw - dr;
-    const top = y * tw - dr;
-    if (left >= bitmap.width || top >= bitmap.height || left + dr * 2 <= 0 || top + dr * 2 <= 0) return;
-    ctx.globalAlpha = alpha;
-    ctx.drawImage(img, 0, 0, R * 2, R * 2, left, top, dr * 2, dr * 2);
-    ctx.globalAlpha = 1;
-    bitmap._setDirty();
-  };
-  return true;
-}
-
-/** Pixels per tile of a darkness layer: its bitmap is scaled up to the tile size. */
-function runtimeTileWidth(layer: any): number {
-  const size = (globalThis as any).$gameMap?.tileWidth?.() / layer.scale?.x;
-  return Number.isFinite(size) ? Math.round(size * 1000) / 1000 : 0;
-}
-
-/**
- * Whether a Game_Interpreter.command355 (Script) may be replaced by the compiled version: MV's own code, YEP's
- * try/catch, NupuSetting's (Ruins Seeker: errors are ignored), or a wrapper that only logs and rethrows errors.
- */
-export function scriptCommandKind(source: string): 'stock' | 'nupu' | null {
-  let s = source.replace(/\/\*[^]*?\*\//g, '').replace(/\/\/[^\n]*/g, '').replace(/\s+/g, '').replace(/"/g, "'");
-  const bug = "if(BugTaisaku1){if(script.match(/PIXI.BLEND_MODES.OVERLAY/)){script='';}}";
-  const read = "varscript=this.currentCommand().parameters[0]+'\\n';";
-  const more = "while(this.nextEventCode()===655){this._index++;script+=this.currentCommand().parameters[0]+'\\n';}";
-  const body = /^(?:function\w*|command355)\(\)\{(.*)\}$/.exec(s)?.[1] ?? '';
-  if (body === `${read}${more}eval(script);returntrue;`) return 'stock';
-  if (body === `${read}${more}try{eval(script);}catch(e){Yanfly.Util.displayError(e,script,'SCRIPTCALLERROR');}returntrue;`) return 'stock';
-  s = body.replace(bug, '');
-  if (s === `try{${read}${more}eval(script);returntrue;}catch(e){returntrue;}`) return 'nupu';
-  if (/^try\{return\w+\.apply\(this,arguments\);\}catch\(e\)\{(?:console\.\w+\([^;]*\);)*throwe;\}$/.test(body)) return 'stock';
-  return null;
-}
-
-export function isStockEncounterEffectSpeed(fn: unknown): boolean {
-  if (typeof fn !== 'function') return false;
-  const src = Function.prototype.toString.call(fn).replace(/\s+/g, '');
-  return /^function\(\)\{return60;?\}$/.test(src);
-}
-
 /**
  * Whether a blocking GC at this scene change would be invisible: the outgoing scene is faded to black
  * (MV `_fadeSprite.opacity`, MZ `_fadeOpacity`), the map screen brightness is 0, or it is Scene_Boot.
@@ -587,691 +75,6 @@ export function isSceneHiddenForGc(prevScene: any, runtime: any): boolean {
     if (screen && typeof screen.brightness === 'function' && screen.brightness() <= 5) return true;
   } catch { /* ignore */ }
   return false;
-}
-
-export function stripTopLevelUseStrict(source: string): string {
-  const lines = source.split('\n');
-  let inBlock = false;
-  for (let i = 0; i < lines.length; i++) {
-    let line = lines[i];
-    if (inBlock) {
-      const end = line.indexOf('*/');
-      if (end >= 0) { inBlock = false; line = line.slice(end + 2); }
-      else continue;
-    }
-    let rest = line;
-    for (;;) {
-      const s = rest.indexOf('/*');
-      if (s < 0) break;
-      const e = rest.indexOf('*/', s + 2);
-      if (e < 0) { inBlock = true; rest = rest.slice(0, s); break; }
-      rest = rest.slice(0, s) + rest.slice(e + 2);
-    }
-    const c = rest.indexOf('//');
-    if (c >= 0) rest = rest.slice(0, c);
-    const trimmed = rest.trim();
-    if (!trimmed) continue;
-    if (/^(['"])use strict\1;?$/.test(trimmed)) {
-      lines[i] = ''; // blank, so line numbers in error messages still match the game's file
-      return lines.join('\n');
-    }
-    return source;
-  }
-  return source;
-}
-
-/**
- * Rewrite top-level (depth 0) `const` / `let` / `class` declarations to `var` so
- * indirect `(0, eval)` places them on `globalThis` (matching browser `<script>` tag
- * shared Global Lexical Environment semantics across multiple plugin files).
- */
-export function exposeTopLevelLexicals(source: string): string {
-  if (!/(?:^|[;\r\n{}])\s*(?:const|let|class)\s+[A-Za-z_${[]/.test(source)) {
-    return source;
-  }
-  const n = source.length;
-  let braceDepth = 0;
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  const templateBraceDepths: number[] = [];
-  let canStartRegex = true;
-  let canStartStmt = true;
-  const edits: Array<{ start: number; end: number; replacement: string }> = [];
-
-  const isIdentStart = (ch: number) =>
-    (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95 || ch === 36 || ch >= 0x80;
-  const isIdentPart = (ch: number) =>
-    isIdentStart(ch) || (ch >= 48 && ch <= 57);
-
-  function scanTemplateLiteral(startIdx: number): number {
-    let j = startIdx;
-    while (j < n) {
-      const ch = source.charCodeAt(j);
-      if (ch === 92 /* \\ */) {
-        j += 2;
-        continue;
-      }
-      if (ch === 96 /* ` */) {
-        return j + 1;
-      }
-      if (ch === 36 /* $ */ && j + 1 < n && source.charCodeAt(j + 1) === 123 /* { */) {
-        templateBraceDepths.push(braceDepth);
-        braceDepth++;
-        return j + 2;
-      }
-      j++;
-    }
-    return j;
-  }
-
-  let i = 0;
-  while (i < n) {
-    const c = source.charCodeAt(i);
-
-    // Whitespace & newlines
-    if (c === 32 || c === 9 || c === 13 || c === 10) {
-      if (c === 10 && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-        canStartStmt = true;
-      }
-      i++;
-      continue;
-    }
-
-    // Line comment (SIMD indexOf jump)
-    if (c === 47 /* / */ && i + 1 < n && source.charCodeAt(i + 1) === 47 /* / */) {
-      const nl = source.indexOf('\n', i + 2);
-      i = nl < 0 ? n : nl;
-      continue;
-    }
-
-    // Block comment (SIMD indexOf jump — skips 480 KB JSDoc headers in <0.1ms)
-    if (c === 47 /* / */ && i + 1 < n && source.charCodeAt(i + 1) === 42 /* * */) {
-      const end = source.indexOf('*/', i + 2);
-      i = end < 0 ? n : end + 2;
-      continue;
-    }
-
-    // String literals
-    if (c === 39 /* ' */ || c === 34 /* " */) {
-      const quote = c;
-      i++;
-      while (i < n) {
-        const sc = source.charCodeAt(i);
-        if (sc === 92 /* \\ */) {
-          i += 2;
-          continue;
-        }
-        i++;
-        if (sc === quote || sc === 10) break;
-      }
-      canStartRegex = false;
-      canStartStmt = false;
-      continue;
-    }
-
-    // Template literal
-    if (c === 96 /* ` */) {
-      i = scanTemplateLiteral(i + 1);
-      canStartRegex = false;
-      canStartStmt = false;
-      continue;
-    }
-
-    // Regex literal
-    if (c === 47 /* / */ && canStartRegex) {
-      i++;
-      let inClass = false;
-      while (i < n) {
-        const rc = source.charCodeAt(i);
-        if (rc === 92 /* \\ */) {
-          i += 2;
-          continue;
-        }
-        if (rc === 91 /* [ */) inClass = true;
-        else if (rc === 93 /* ] */) inClass = false;
-        else if (rc === 47 /* / */ && !inClass) {
-          i++;
-          while (i < n && isIdentPart(source.charCodeAt(i))) i++;
-          break;
-        } else if (rc === 10) {
-          break;
-        }
-        i++;
-      }
-      canStartRegex = false;
-      canStartStmt = false;
-      continue;
-    }
-
-    // Braces / parens / brackets
-    if (c === 123 /* { */) {
-      braceDepth++;
-      canStartRegex = true;
-      canStartStmt = true;
-      i++;
-      continue;
-    }
-    if (c === 125 /* } */) {
-      if (braceDepth > 0) braceDepth--;
-      if (
-        templateBraceDepths.length > 0 &&
-        templateBraceDepths[templateBraceDepths.length - 1] === braceDepth
-      ) {
-        templateBraceDepths.pop();
-        i = scanTemplateLiteral(i + 1);
-        canStartRegex = false;
-        canStartStmt = false;
-        continue;
-      }
-      canStartRegex = false;
-      canStartStmt = braceDepth === 0 && parenDepth === 0 && bracketDepth === 0;
-      i++;
-      continue;
-    }
-    if (c === 40 /* ( */) {
-      parenDepth++;
-      canStartRegex = true;
-      canStartStmt = false;
-      i++;
-      continue;
-    }
-    if (c === 41 /* ) */) {
-      if (parenDepth > 0) parenDepth--;
-      canStartRegex = false;
-      canStartStmt = false;
-      i++;
-      continue;
-    }
-    if (c === 91 /* [ */) {
-      bracketDepth++;
-      canStartRegex = true;
-      canStartStmt = false;
-      i++;
-      continue;
-    }
-    if (c === 93 /* ] */) {
-      if (bracketDepth > 0) bracketDepth--;
-      canStartRegex = false;
-      canStartStmt = false;
-      i++;
-      continue;
-    }
-    if (c === 59 /* ; */) {
-      canStartRegex = true;
-      canStartStmt = braceDepth === 0 && parenDepth === 0 && bracketDepth === 0;
-      i++;
-      continue;
-    }
-
-    // Identifiers & keywords
-    if (isIdentStart(c)) {
-      const start = i;
-      i++;
-      while (i < n && isIdentPart(source.charCodeAt(i))) i++;
-      const word = source.slice(start, i);
-
-      if (canStartStmt && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-        if (word === 'const' || word === 'let') {
-          let k = i;
-          while (k < n && (source.charCodeAt(k) === 32 || source.charCodeAt(k) === 9)) k++;
-          if (k > i && k < n && (isIdentStart(source.charCodeAt(k)) || source.charCodeAt(k) === 123 || source.charCodeAt(k) === 91)) {
-            edits.push({ start, end: i, replacement: 'var' });
-          }
-        } else if (word === 'class') {
-          let k = i;
-          while (k < n && (source.charCodeAt(k) === 32 || source.charCodeAt(k) === 9)) k++;
-          if (k > i && k < n && isIdentStart(source.charCodeAt(k))) {
-            const nameStart = k;
-            k++;
-            while (k < n && isIdentPart(source.charCodeAt(k))) k++;
-            const className = source.slice(nameStart, k);
-            edits.push({ start, end: k, replacement: `var ${className} = class ${className}` });
-          }
-        }
-      }
-
-      canStartRegex =
-        word === 'return' ||
-        word === 'case' ||
-        word === 'throw' ||
-        word === 'typeof' ||
-        word === 'void' ||
-        word === 'delete' ||
-        word === 'in' ||
-        word === 'of' ||
-        word === 'instanceof' ||
-        word === 'new' ||
-        word === 'yield' ||
-        word === 'await';
-      canStartStmt = false;
-      continue;
-    }
-
-    // Numbers
-    if (c >= 48 && c <= 57) {
-      i++;
-      while (i < n && (isIdentPart(source.charCodeAt(i)) || source.charCodeAt(i) === 46)) i++;
-      canStartRegex = false;
-      canStartStmt = false;
-      continue;
-    }
-
-    // Operators / punctuation
-    canStartRegex = true;
-    canStartStmt = false;
-    i++;
-  }
-
-  if (edits.length === 0) return source;
-  let out = '';
-  let last = 0;
-  for (const e of edits) {
-    out += source.slice(last, e.start) + e.replacement;
-    last = e.end;
-  }
-  out += source.slice(last);
-  return out;
-}
-
-/**
- * Constant-fold `javascript-obfuscator` string-table indirections (`_0xabc(0x1f0)` -> `"apply"`,
- * `_0xabc('0x1f0')` -> `"apply"`, and `obj[_0xabc(0x1f0)]` -> `obj.apply`) in memory at script load time.
- *
- * Supports both top-of-file preludes (Live2D Cubism 4 `enc_lv2d.js`, older MV plugins) and hoisted
- * mid/end-of-file `function _0xTable()` + `function _0xDec()` layouts (VisuStella MZ & modern obfuscator).
- * Also flattens self-overwriting decoder wrappers (`return _0xDec = function...`) and pre-bakes rotated
- * string arrays so neither startup rotation IIFEs nor any dynamic fallback calls allocate closures on
- * `--jitless` V8!
- */
-export function foldObfuscatedStringTable(code: string, pathLabel = ''): string {
-  if (!code.includes('_0x')) return code;
-  const t0 = performance.now();
-
-  // 1. Locate ALL string tables anywhere in script (single plugin or multi-plugin bundle like FilterControllerMZ.js):
-  //    - Modern hoisted function table: `function _0xTable(){ const a = [...]; _0xTable = function(){ return a; }; return _0xTable(); }`
-  //    - Array literal table: `var/const/let _0xTable = [...];`
-  type TableEntry = {
-    tableName: string;
-    tableCode: string;
-    tableStart: number;
-    tableEnd: number;
-    isFnTable: boolean;
-    decName: string;
-    decCode: string;
-    fastDecCode: string;
-    decStart: number;
-    decEnd: number;
-    iifeStart: number;
-    iifeEnd: number;
-    decFn: (idx: number) => any;
-    rotatedArr: string[] | null;
-  };
-
-  const candidates: Array<{ name: string; code: string; start: number; end: number; isFn: boolean }> = [];
-  const seenTables = new Set<string>();
-
-  const fnTableRe =
-    /function\s+(_0x[0-9a-f]+)\s*\(\s*\)\s*\{\s*(?:const|var|let)\s+(_0x[0-9a-f]+)\s*=\s*\[[\s\S]*?\];\s*\1\s*=\s*function\s*\(\s*\)\s*\{\s*return\s+\2;\s*\};\s*return\s+\1\(\);\s*\}/g;
-  let fm: RegExpExecArray | null;
-  while ((fm = fnTableRe.exec(code)) !== null) {
-    if (seenTables.has(fm[1])) continue;
-    seenTables.add(fm[1]);
-    candidates.push({ name: fm[1], code: fm[0], start: fm.index, end: fm.index + fm[0].length, isFn: true });
-  }
-  const arrTableRe =
-    /(?:const|var|let)\s+(_0x[0-9a-f]+)\s*=\s*\[(?:'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"|\s|,){8,}\];/g;
-  let arm: RegExpExecArray | null;
-  while ((arm = arrTableRe.exec(code)) !== null) {
-    if (seenTables.has(arm[1])) continue;
-    seenTables.add(arm[1]);
-    candidates.push({ name: arm[1], code: arm[0], start: arm.index, end: arm.index + arm[0].length, isFn: false });
-  }
-  if (candidates.length === 0) return code;
-
-  // 2 & 3. For each table, locate its decoder function and optional rotation IIFE, then evaluate safely
-  const entries: TableEntry[] = [];
-  for (const cand of candidates) {
-    const tableName = cand.name;
-    const escTable = tableName.replace(/\$/g, '\\$');
-    const selfOverwriteRe = new RegExp(
-      `function\\s+(_0x[0-9a-f]+)\\s*\\(\\s*(_0x[0-9a-f]+)\\s*,\\s*(_0x[0-9a-f]+)\\s*\\)\\s*\\{\\s*(?:const|var|let)\\s+(_0x[0-9a-f]+)\\s*=\\s*${escTable}\\(\\);\\s*return\\s+\\1\\s*=\\s*function\\s*\\(\\s*(_0x[0-9a-f]+)\\s*,\\s*(_0x[0-9a-f]+)\\s*\\)\\s*\\{([^}]{1,320})\\}\\s*,\\s*\\1\\(\\s*\\2\\s*,\\s*\\3\\s*\\);\\s*\\}`,
-    );
-    const directFnRe = new RegExp(
-      `function\\s+(_0x[0-9a-f]+)\\s*\\(\\s*_0x[0-9a-f]+\\s*,\\s*_0x[0-9a-f]+\\s*\\)\\s*\\{[^}]{1,320}\\b${escTable}\\(\\)[^}]{1,160}\\}`,
-    );
-    const varFnRe = new RegExp(
-      `(?:const|var|let)\\s+(_0x[0-9a-f]+)\\s*=\\s*function\\s*\\(\\s*_0x[0-9a-f]+\\s*,\\s*_0x[0-9a-f]+\\s*\\)\\s*\\{[^}]{1,320}\\b${escTable}\\[[^}]{1,160}\\};`,
-    );
-
-    let decName = '';
-    let decCode = '';
-    let fastDecCode = '';
-    let decStart = -1;
-    let decEnd = -1;
-
-    const sm = selfOverwriteRe.exec(code);
-    if (sm) {
-      decName = sm[1];
-      decCode = sm[0];
-      // Flatten self-overwriting wrapper so outer aliases (`const _0xAlias = _0xDec`) NEVER allocate closures!
-      fastDecCode = `function ${sm[1]}(${sm[5]},${sm[6]}){var ${sm[4]}=${tableName}();${sm[7]}}`;
-      decStart = sm.index;
-      decEnd = sm.index + sm[0].length;
-    } else {
-      const dm = directFnRe.exec(code) || varFnRe.exec(code);
-      if (dm) {
-        decName = dm[1];
-        decCode = dm[0];
-        fastDecCode = decCode;
-        decStart = dm.index;
-        decEnd = dm.index + dm[0].length;
-      }
-    }
-    if (!decName) continue;
-
-    // Locate optional rotation IIFE for this table by anchoring on its `}(_0xTable, ...)` tail
-    // and picking the nearest preceding `(function(_0x..., _0x...){` head (never bridges across plugins).
-    const tailRe = new RegExp(
-      `\\}\\s*(?:(\\(\\s*${escTable}\\s*,[0-9a-fx+\\-*()\\s]{1,160}\\)\\s*\\)|\\)\\s*\\(\\s*${escTable}\\s*,[0-9a-fx+\\-*()\\s]{1,160}\\))|(\\(\\s*${escTable}\\s*,[0-9a-fx+\\-*()\\s]{1,160}\\))(?=\\s*,))`,
-      'g',
-    );
-    const headRe = /(\(\s*)?function\s*\(\s*_0x[0-9a-f]+\s*,\s*_0x[0-9a-f]+\s*\)\s*\{/g;
-    let iifeCode = '';
-    let iifeEvalCode = '';
-    let iifeStart = -1;
-    let iifeEnd = -1;
-    let tm: RegExpExecArray | null;
-    while ((tm = tailRe.exec(code)) !== null) {
-      const isCommaForm = Boolean(tm[2]);
-      const winStart = Math.max(0, tm.index - 4000);
-      const prefix = code.slice(winStart, tm.index);
-      headRe.lastIndex = 0;
-      let lastHead: RegExpExecArray | null = null;
-      let hm: RegExpExecArray | null;
-      while ((hm = headRe.exec(prefix)) !== null) {
-        if (isCommaForm || Boolean(hm[1])) {
-          lastHead = hm;
-        }
-      }
-      if (lastHead) {
-        const startOff = winStart + lastHead.index + (isCommaForm && lastHead[1] ? lastHead[1].length : 0);
-        if (tm.index - startOff >= 40) {
-          iifeStart = startOff;
-          iifeEnd = tm.index + tm[0].length;
-          iifeCode = code.slice(iifeStart, iifeEnd);
-          iifeEvalCode = isCommaForm ? `(${iifeCode})` : iifeCode;
-          break;
-        }
-      }
-    }
-    // Safety invariant: if `tableName` is passed as first argument to an unrecognized rotation call, skip this table!
-    if (!iifeCode && new RegExp(`\\(\\s*${escTable}\\s*,`).test(code)) {
-      continue;
-    }
-
-    const evalBundle = `${cand.code}\n${fastDecCode}\n${iifeEvalCode ? iifeEvalCode + ';' : ''}`;
-    if (/\b(?:eval|Function|require|fetch|XMLHttpRequest|document|window|process)\b/.test(evalBundle)) {
-      continue;
-    }
-
-    let decFn: ((idx: number) => any) | null = null;
-    let rotatedArr: string[] | null = null;
-    try {
-      const res = new Function(
-        `${evalBundle}\nreturn { dec: ${decName}, tbl: ${cand.isFn ? tableName + '()' : tableName} };`,
-      )() as { dec: (idx: number) => any; tbl: unknown };
-      decFn = res?.dec ?? null;
-      if (Array.isArray(res?.tbl) && res.tbl.every((x) => typeof x === 'string')) {
-        rotatedArr = res.tbl as string[];
-      }
-    } catch {
-      continue;
-    }
-    if (typeof decFn !== 'function') continue;
-
-    entries.push({
-      tableName,
-      tableCode: cand.code,
-      tableStart: cand.start,
-      tableEnd: cand.end,
-      isFnTable: cand.isFn,
-      decName,
-      decCode,
-      fastDecCode,
-      decStart,
-      decEnd,
-      iifeStart,
-      iifeEnd,
-      decFn,
-      rotatedArr,
-    });
-  }
-  if (entries.length === 0) return code;
-
-  // 4. Propagate direct decoder aliases (`_0xAlias = _0xDec;`) across all scopes for ALL tables;
-  //    ONLY match bare identifier RHS (never `_0xVar = _0xDec(0x10)` or `_0xVar = _0xOther + ...`),
-  //    and drop any alias name that collides between two different decoders or has a non-alias assignment.
-  const aliasOwner = new Map<string, number>(); // alias -> entry index (-1 = ambiguous collision)
-  for (let ei = 0; ei < entries.length; ei++) {
-    const dn = entries[ei].decName;
-    if (aliasOwner.has(dn) && aliasOwner.get(dn) !== ei) aliasOwner.set(dn, -1);
-    else aliasOwner.set(dn, ei);
-  }
-  const pairs: Array<[string, string]> = [];
-  const poisonedAliases = new Set<string>();
-  const assignRe = /(?<![=!<>])\b(_0x[0-9a-f]+)\s*=(?!=)\s*(?:(_0x[0-9a-f]+)\b(?=\s*[;,\n\r})])|)/g;
-  let am: RegExpExecArray | null;
-  while ((am = assignRe.exec(code)) !== null) {
-    if (am[2]) {
-      pairs.push([am[1], am[2]]);
-    } else {
-      poisonedAliases.add(am[1]);
-    }
-  }
-  // Never poison a real decoder name (its self-overwriting assignment `_0xDec = function(...)` matched the else branch)
-  for (let ei = 0; ei < entries.length; ei++) {
-    poisonedAliases.delete(entries[ei].decName);
-  }
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (let i = 0; i < pairs.length; i++) {
-      const [lhs, rhs] = pairs[i];
-      if (poisonedAliases.has(lhs)) continue;
-      const owner = aliasOwner.get(rhs);
-      if (owner === undefined) continue;
-      const cur = aliasOwner.get(lhs);
-      if (cur === undefined) {
-        aliasOwner.set(lhs, owner);
-        changed = true;
-      } else if (cur !== owner && cur !== -1) {
-        aliasOwner.set(lhs, -1);
-        changed = true;
-      }
-    }
-  }
-  const aliasToDec = new Map<string, (idx: number) => any>();
-  for (const [alias, ei] of aliasOwner) {
-    if (ei >= 0 && !poisonedAliases.has(alias)) aliasToDec.set(alias, entries[ei].decFn);
-  }
-
-  // Pre-bake rotated arrays + flattened decoders + elide rotation IIFEs in one pass
-  let working = code;
-  const protectedSpans: Array<{ start: number; end: number }> = [];
-  const edits: Array<{ start: number; end: number; rep: string }> = [];
-  for (const e of entries) {
-    if (e.rotatedArr) {
-      edits.push({
-        start: e.tableStart,
-        end: e.tableEnd,
-        rep: e.isFnTable
-          ? `function ${e.tableName}(){var a=${JSON.stringify(e.rotatedArr)};${e.tableName}=function(){return a;};return a;}`
-          : `var ${e.tableName}=${JSON.stringify(e.rotatedArr)};`,
-      });
-      edits.push({ start: e.decStart, end: e.decEnd, rep: e.fastDecCode });
-      if (e.iifeStart >= 0) {
-        edits.push({ start: e.iifeStart, end: e.iifeEnd, rep: 'void 0' });
-      }
-    } else if (e.fastDecCode !== e.decCode) {
-      edits.push({ start: e.decStart, end: e.decEnd, rep: e.fastDecCode });
-    }
-  }
-  edits.sort((a, b) => a.start - b.start);
-  let overlapping = false;
-  for (let i = 1; i < edits.length; i++) {
-    if (edits[i].start < edits[i - 1].end) {
-      overlapping = true;
-      break;
-    }
-  }
-  if (!overlapping && edits.length > 0) {
-    let built = '';
-    let cur = 0;
-    for (const ed of edits) {
-      built += working.slice(cur, ed.start);
-      const ns = built.length;
-      built += ed.rep;
-      protectedSpans.push({ start: ns, end: built.length });
-      cur = ed.end;
-    }
-    built += working.slice(cur);
-    working = built;
-  } else {
-    for (const e of entries) {
-      protectedSpans.push({ start: e.tableStart, end: e.tableEnd });
-      protectedSpans.push({ start: e.decStart, end: e.decEnd });
-      if (e.iifeStart >= 0) protectedSpans.push({ start: e.iifeStart, end: e.iifeEnd });
-    }
-  }
-
-  const inProtectedSpan = (off: number): boolean => {
-    for (let i = 0; i < protectedSpans.length; i++) {
-      const sp = protectedSpans[i];
-      if (off >= sp.start && off < sp.end) return true;
-    }
-    return false;
-  };
-
-  const NON_OBJ_KW = new Set([
-    'return', 'case', 'throw', 'typeof', 'void', 'delete',
-    'in', 'of', 'instanceof', 'new', 'yield', 'await', 'else', 'do',
-  ]);
-  const STMT_PAREN_KW = new Set(['if', 'for', 'while', 'switch', 'catch', 'with']);
-  const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-  const isIdentChar = (c: number) =>
-    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
-
-  const canEmitDotAt = (str: string, offset: number): boolean => {
-    if (offset <= 0) return false;
-    const pc = str.charCodeAt(offset - 1);
-    if (pc === 93 /* ] */) return true;
-    if (pc === 41 /* ) */) {
-      let depth = 1;
-      let k = offset - 2;
-      while (k >= 0 && depth > 0) {
-        const kc = str.charCodeAt(k);
-        if (kc === 41) depth++;
-        else if (kc === 40) depth--;
-        k--;
-      }
-      if (depth === 0) {
-        while (k >= 0 && (str.charCodeAt(k) === 32 || str.charCodeAt(k) === 9)) k--;
-        const we = k + 1;
-        while (k >= 0 && isIdentChar(str.charCodeAt(k))) k--;
-        const kw = str.slice(k + 1, we);
-        if (kw.length > 0 && !STMT_PAREN_KW.has(kw)) return true;
-      }
-    } else if (isIdentChar(pc)) {
-      let ws = offset - 1;
-      while (ws > 0 && isIdentChar(str.charCodeAt(ws - 1))) ws--;
-      const prevWord = str.slice(ws, offset);
-      const fc = prevWord.charCodeAt(0);
-      if (!(fc >= 48 && fc <= 57) && !NON_OBJ_KW.has(prevWord)) return true;
-    }
-    return false;
-  };
-
-  const callRe =
-    /(['"`])(?:\\[\s\S]|(?!\1)[\s\S])*?\1|\/\/[^\n]*|\/\*[\s\S]*?\*\/|(\[\s*)?(\b_0x[0-9a-f]+)\((0x[0-9a-f]+|\d+|'(?:0x[0-9a-f]+|\d+)'|"(?:0x[0-9a-f]+|\d+)")\)(\s*\])?/g;
-  let replaced = 0;
-  let dotProps = 0;
-  let rewritten = working.replace(
-    callRe,
-    (full, quote, openBr, fnId, argStr, closeBr, offset, str) => {
-      if (quote || !fnId || inProtectedSpan(offset)) return full;
-      const decFn = aliasToDec.get(fnId);
-      if (!decFn) return full;
-      const rawArg =
-        argStr.charCodeAt(0) === 39 || argStr.charCodeAt(0) === 34
-          ? argStr.slice(1, -1)
-          : argStr;
-      let val: any;
-      try {
-        val = decFn(Number(rawArg));
-      } catch {
-        return full;
-      }
-      if (typeof val !== 'string') return full;
-      replaced++;
-      const jsonLit = JSON.stringify(val);
-      if (openBr && closeBr && val !== '__proto__' && IDENT_RE.test(val) && canEmitDotAt(str, offset)) {
-        const afterIdx = offset + full.length;
-        const trail = afterIdx < str.length && isIdentChar(str.charCodeAt(afterIdx)) ? ' ' : '';
-        dotProps++;
-        return '.' + val + trail;
-      }
-      return (openBr || '') + jsonLit + (closeBr || '');
-    },
-  );
-  if (replaced === 0) return code;
-
-  // Fold split-string bracket accesses `obj["foo" + "bar"]` -> `obj.foobar` (from `splitStrings: true`)
-  if (rewritten.includes('"+') || rewritten.includes('" +')) {
-    const concatBracketRe =
-      /(`(?:\\[\s\S]|[^`\\])*`|'(?:\\[\s\S]|[^'\\])*'|\/\/[^\n]*|\/\*[\s\S]*?\*\/)|\[\s*("(?:\\[\s\S]|[^"\\])*"(?:\s*\+\s*"(?:\\[\s\S]|[^"\\])*")+)\s*\]/g;
-    rewritten = rewritten.replace(concatBracketRe, (full, skip, chain, offset, str) => {
-      if (skip || !chain) return full;
-      let joined = '';
-      const partRe = /"(?:\\[\s\S]|[^"\\])*"/g;
-      let pm: RegExpExecArray | null;
-      while ((pm = partRe.exec(chain)) !== null) {
-        try {
-          joined += JSON.parse(pm[0]);
-        } catch {
-          return full;
-        }
-      }
-      if (joined !== '__proto__' && IDENT_RE.test(joined) && canEmitDotAt(str, offset)) {
-        const afterIdx = offset + full.length;
-        const trail = afterIdx < str.length && isIdentChar(str.charCodeAt(afterIdx)) ? ' ' : '';
-        dotProps++;
-        return '.' + joined + trail;
-      }
-      return '[' + JSON.stringify(joined) + ']';
-    });
-  }
-
-  // Strip per-frame leaked `this.gl.createTexture(), this.gl.createFramebuffer(),` in Cubism4 setupClippingContext
-  rewritten = rewritten.replace(
-    /this(?:\.gl|\['gl'\]|\["gl"\])(?:\.createTexture|\["createTexture"\])\(\)\s*,\s*this(?:\.gl|\['gl'\]|\["gl"\])(?:\.createFramebuffer|\["createFramebuffer"\])\(\)\s*,/g,
-    '',
-  );
-  try {
-    // Verify syntax safety before committing the folded script
-    new Function(rewritten);
-  } catch {
-    return code;
-  }
-  if (pathLabel) {
-    const dt = performance.now() - t0;
-    if (replaced >= 2000 || dt >= 25) {
-      log(
-        `[script] folded ${replaced} string-table calls (${dotProps} dot-props, ${entries.length} table(s)) in ${pathLabel} ` +
-        `(${dt.toFixed(0)}ms)`,
-      );
-    }
-  }
-  return rewritten;
 }
 
 /** Create a script filter combining default skipped plugins with optional per-game overrides. */
@@ -1309,6 +112,7 @@ export function createScriptPreparer(extraSkipPlugins?: string[]): ScriptFilter 
     // a native classic script (runGameScript) keeps strict-mode top-level vars global, like a <script> tag
     let stripped = opts?.nativeGlobal ? source : stripTopLevelUseStrict(source);
     if (path.toLowerCase().includes('js/libs/')) return wrapAsmFactory(stripped);
+    stripped = rewriteUnsupportedUnicodeProps(stripped); // this V8 has no \p{...} (no ICU)
     // Constant-fold javascript-obfuscator string tables (e.g. enc_lv2d.js Live2D Cubism 4 -> >10x faster in jitless V8)
     stripped = foldObfuscatedStringTable(stripped, path);
     stripped = wrapAsmFactory(stripped); // Live2D Cubism Core -> native
@@ -1351,7 +155,7 @@ export function createScriptPreparer(extraSkipPlugins?: string[]): ScriptFilter 
         "(function(s){try{return JSON.parse(s||'null');}catch(_){return null;}})(Yanfly.Parameters['Quest ' + i])",
       );
     }
-    return exposeTopLevelLexicals(stripped);
+    return opts?.nativeGlobal ? stripped : exposeTopLevelLexicals(stripped);
   };
 }
 
@@ -1410,33 +214,6 @@ export function mountIndexHtmlCanvases(doc: any, indexHtml: string): string[] {
 }
 
 /**
- * Parse `@font-face` declarations from a CSS file (e.g. `www/fonts/gamefont.css`).
- */
-export function parseGameFontCss(css: string): Array<{ family: string; file: string }> {
-  const out: Array<{ family: string; file: string }> = [];
-  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
-  const blockRe = /@font-face\s*\{([^}]*)\}/gi;
-  let block: RegExpExecArray | null;
-  while ((block = blockRe.exec(stripped)) !== null) {
-    const body = block[1];
-    const famMatch = /font-family\s*:\s*(?:"([^"]+)"|'([^']+)'|([^;,\n]+))/i.exec(body);
-    const urlMatch = /url\s*\(\s*(?:"([^"]+)"|'([^']+)'|([^)]+))\s*\)/i.exec(body);
-    const family = (famMatch?.[1] ?? famMatch?.[2] ?? famMatch?.[3] ?? '').trim();
-    let url = (urlMatch?.[1] ?? urlMatch?.[2] ?? urlMatch?.[3] ?? '').trim();
-    if (!family || !url) continue;
-    url = url.replace(/^\.\//, '').replace(/^\/+/, '');
-    const file = url.startsWith('fonts/') ? url : `fonts/${url}`;
-    out.push({ family, file });
-  }
-  return out;
-}
-
-export interface FontLoadEntry {
-  family: string;
-  file?: string;
-}
-
-/**
  * Detect whether an RPG Maker MV game requires Hardware WebGL2 mode
  * (Live2D Cubism plugins, Spine 2D skeletal mesh plugins, or PixiJS v5+ MV core upgrades).
  */
@@ -1465,297 +242,6 @@ export function detectMvWebGLReason(
     return 'forced WebGL';
   }
   return null;
-}
-
-/**
- * Extract extra font family entries (with optional explicit file URLs) requested by
- * `FontLoad.js` in `www/js/plugins.js`, so shipped fonts bind to their exact file and
- * missing commercial/system fonts can be cleanly aliased.
- */
-export function extractFontLoadEntries(pluginsSrc: string): FontLoadEntry[] {
-  const entries: FontLoadEntry[] = [];
-  const seen = new Set<string>();
-  const addEntry = (family: string, file?: string) => {
-    const cleanFam = family.trim();
-    if (!cleanFam || seen.has(cleanFam)) return;
-    seen.add(cleanFam);
-    let cleanFile: string | undefined;
-    if (file) {
-      let u = file.trim().replace(/^\.\//, '').replace(/^\/+/, '');
-      if (u) cleanFile = u.startsWith('fonts/') ? u : `fonts/${u}`;
-    }
-    entries.push({ family: cleanFam, file: cleanFile });
-  };
-
-  const entryRe = /"name"\s*:\s*"FontLoad"[^}]*"status"\s*:\s*true[^}]*"parameters"\s*:\s*(\{[\s\S]*?\})\s*\}/;
-  const match = entryRe.exec(pluginsSrc);
-  if (!match) return entries;
-  try {
-    const params = JSON.parse(match[1]) as Record<string, any>;
-    // Pair numbered FontLoad params first: e.g. フォント名1 + フォントURL1, fontName1 + fontUrl1
-    const urlBySuffix = new Map<string, string>();
-    for (const [k, val] of Object.entries(params)) {
-      if (typeof val !== 'string' || !val.trim()) continue;
-      const mUrl = /(?:URL|Url|url|File|file|パス)(\d*)$/.exec(k);
-      if (mUrl) urlBySuffix.set(mUrl[1] || '', val.trim());
-    }
-    for (const [k, val] of Object.entries(params)) {
-      if (typeof val !== 'string') continue;
-      const trimmed = val.trim();
-      if (!trimmed) continue;
-      if (trimmed.startsWith('[')) {
-        try {
-          const arr = JSON.parse(trimmed);
-          for (const item of arr) {
-            if (typeof item === 'string' && item.trim()) {
-              if (item.trim().startsWith('{')) {
-                const obj = JSON.parse(item);
-                const name = obj.name || obj.family || obj.fontName;
-                const url = obj.url || obj.file || obj.fontUrl || obj.src;
-                if (typeof name === 'string' && name.trim()) {
-                  addEntry(name, typeof url === 'string' ? url : undefined);
-                }
-              } else {
-                addEntry(item);
-              }
-            }
-          }
-        } catch { /* ignore malformed JSON param */ }
-      } else if (
-        !trimmed.includes('/') &&
-        !trimmed.includes('.') &&
-        !/^(?:true|false|\d+)$/i.test(trimmed) &&
-        trimmed.length <= 64
-      ) {
-        const mName = /(\d+)$/.exec(k);
-        const pairedUrl = mName ? urlBySuffix.get(mName[1]) : urlBySuffix.get('');
-        addEntry(trimmed, pairedUrl);
-      }
-    }
-  } catch { /* ignore */ }
-  return entries;
-}
-
-/**
- * Extract extra font family names requested by `FontLoad.js` in `www/js/plugins.js`
- * (if present), so missing system/commercial fonts can be cleanly aliased.
- */
-export function extractFontLoadFamilies(pluginsSrc: string): string[] {
-  return extractFontLoadEntries(pluginsSrc).map((e) => e.family);
-}
-
-const FONT_FILE_RE = /\.(?:ttf|otf|woff2?|ttc)$/i;
-
-// Track Latin-only (<250 KB) registered font families and the game's best full Unicode/CJK fallback
-// family so Bitmap.drawText can avoid tofu boxes on nx.js (which has no CSS per-glyph fallback chain).
-const smallLatinFontFamilies = new Set<string>();
-let fullUnicodeFallbackFamily: string | null = null;
-// Kept from registerGameFonts so Graphics.loadFont(name, url) can register extra family names at runtime
-let fontAssetReader: AssetReader | null = null;
-const registeredFontFamilies = new Set<string>();
-
-/**
- * Runtime `Graphics.loadFont(name, url)`: register the game's font file under the family name the game
- * asks for (e.g. In Stars And Time loads 'default1' <- fonts/VCR_OSD_MONO_1.001.ttf and draws all text
- * with fontFace 'default1'). Without it the family is unknown and text falls back to a system font.
- */
-export function registerFontFamilySync(family: string, url: string): boolean {
-  const fam = String(family || '').trim();
-  declareFontFamily(fam);
-  if (!fam || registeredFontFamilies.has(fam) || !fontAssetReader) return false;
-  const FontFaceCtor = (globalThis as any).FontFace;
-  const fontSet = (globalThis as any).fonts;
-  if (!FontFaceCtor || !fontSet?.add) return false;
-  let rel = String(url || '').trim();
-  try { rel = decodeURIComponent(rel); } catch { /* keep as is */ }
-  rel = rel.replace(/^\.\//, '').replace(/^\/+/, '');
-  try {
-    const bytes = fontAssetReader.readSync(rel);
-    if (!bytes) {
-      log(`[fonts] loadFont '${fam}': file not found (${rel})`);
-      return false;
-    }
-    fontSet.add(new FontFaceCtor(fam, bytes));
-    registeredFontFamilies.add(fam);
-    if (bytes.byteLength < 250_000) smallLatinFontFamilies.add(fam.toLowerCase());
-    log(`[fonts] loadFont registered '${fam}' <- ${rel}`);
-    return true;
-  } catch (err) {
-    log(`[fonts] loadFont '${fam}' (${rel}) failed: ${String(err)}`);
-    return false;
-  }
-}
-
-/**
- * Automatically discover and register all fonts shipped in the game's `www/fonts/`
- * directory + `www/fonts/gamefont.css` via nx.js's FontFace API.
- */
-export async function registerGameFonts(assets: AssetReader): Promise<void> {
-  smallLatinFontFamilies.clear();
-  fullUnicodeFallbackFamily = null;
-  fontAssetReader = assets;
-  registeredFontFamilies.clear();
-  (globalThis as any).__drUndeclaredFontFamilies = undefined;
-  (globalThis as any).__drRegisterFontFamily = registerFontFamilySync;
-  (globalThis as any).__drFontLog = log;
-
-  const FontFaceCtor = (globalThis as any).FontFace;
-  const fontSet = (globalThis as any).fonts;
-  if (!FontFaceCtor || !fontSet?.add) {
-    log('[fonts] FontFace API unavailable; using default font');
-    return;
-  }
-
-  const entries: Array<{ family: string; file: string; stem?: boolean }> = [];
-  // Families the game itself declares (gamefont.css, FontLoad); everything else only exists here.
-  const declaredFamilies = new Set<string>(['gamefont']);
-  const registeredFamilies = new Set<string>();
-  const byteCache = new Map<string, ArrayBuffer>();
-
-  // 1. Parse www/fonts/gamefont.css
-  const cssBytes = await assets.read('fonts/gamefont.css');
-  if (cssBytes) {
-    const cssText = new TextDecoder().decode(cssBytes);
-    for (const parsed of parseGameFontCss(cssText)) {
-      entries.push(parsed);
-      declaredFamilies.add(parsed.family.toLowerCase());
-    }
-  }
-
-  // 2. Scan every font file in www/fonts/
-  const fontFiles = assets.readDirSync('fonts').filter((f) => FONT_FILE_RE.test(f));
-  for (const filename of fontFiles) {
-    const stem = filename.replace(FONT_FILE_RE, '');
-    if (stem) {
-      entries.push({ family: stem, file: `fonts/${filename}`, stem: true });
-    }
-  }
-
-  async function registerOne(family: string, file: string): Promise<boolean> {
-    if (!family || registeredFamilies.has(family)) return false;
-    try {
-      let bytes = byteCache.get(file);
-      if (!bytes) {
-        const read = await assets.read(file);
-        if (!read) return false;
-        bytes = read;
-        byteCache.set(file, bytes);
-      }
-      const face = new FontFaceCtor(family, bytes);
-      // In nx.js, FontFace loads synchronously in the constructor (face.load() is unimplemented).
-      fontSet.add(face);
-      registeredFamilies.add(family);
-      registeredFontFamilies.add(family);
-      if (bytes.byteLength < 250_000) {
-        smallLatinFontFamilies.add(family.toLowerCase());
-      } else if (!fullUnicodeFallbackFamily && family !== 'GameFont') {
-        fullUnicodeFallbackFamily = family;
-      }
-      if (family === 'GameFont') gameFontSource = file;
-      return true;
-    } catch (err) {
-      log(`[fonts] failed '${family}' (${file}): ${String(err)}`);
-      return false;
-    }
-  }
-
-  let gameFontSource: string | null = null;
-  let firstLoadedFile: string | null = null;
-  let preferredCjkFile: string | null = null;
-  let preferredCjkFamily: string | null = null;
-
-  for (const entry of entries) {
-    const ok = await registerOne(entry.family, entry.file);
-    if (ok) {
-      if (!firstLoadedFile) firstLoadedFile = entry.file;
-      if (
-        !preferredCjkFile &&
-        /(?:ship|mplus|noto|jp|cjk|gothic|mincho|meiryo|yu|hiragino|vl-)/i.test(entry.file)
-      ) {
-        preferredCjkFile = entry.file;
-        preferredCjkFamily = entry.family;
-      }
-    }
-  }
-  if (preferredCjkFamily) {
-    fullUnicodeFallbackFamily = preferredCjkFamily;
-  }
-
-  // 3. Ensure GameFont is always registered if any font file exists
-  if (!registeredFamilies.has('GameFont') && firstLoadedFile) {
-    await registerOne('GameFont', firstLoadedFile);
-  }
-
-  // 4. Register FontLoad.js families: use paired URL / matching shipped file first,
-  //    falling back to CJK/default font only for unshipped commercial fonts (e.g. FOT-SkipStd-D).
-  const fallbackFile = preferredCjkFile || firstLoadedFile;
-  if (fallbackFile) {
-    const pluginsBytes = await assets.read('js/plugins.js');
-    if (pluginsBytes) {
-      const pluginsText = new TextDecoder().decode(pluginsBytes);
-      for (const fl of extractFontLoadEntries(pluginsText)) {
-        declaredFamilies.add(fl.family.toLowerCase());
-        if (registeredFamilies.has(fl.family)) continue;
-        let bound = false;
-        if (fl.file) {
-          bound = await registerOne(fl.family, fl.file);
-        }
-        if (!bound) {
-          const lowFam = fl.family.toLowerCase();
-          const stemMatch = fontFiles.find((f) => {
-            const stem = f.replace(FONT_FILE_RE, '').toLowerCase();
-            return stem === lowFam || stem.startsWith(lowFam + '-') || stem.startsWith(lowFam + '_');
-          });
-          if (stemMatch) {
-            bound = await registerOne(fl.family, `fonts/${stemMatch}`);
-          }
-        }
-        if (!bound) {
-          await registerOne(fl.family, fallbackFile);
-        }
-      }
-    }
-  }
-  if (registeredFamilies.size > 0) {
-    log(
-      `[fonts] registered ${registeredFamilies.size} family(s)` +
-      `${gameFontSource ? ` (GameFont <- ${gameFontSource})` : ''}`,
-    );
-  }
-  // index.html may declare fonts too (inline <style> or another linked stylesheet).
-  try {
-    const htmlBytes = await assets.read('index.html');
-    if (htmlBytes) {
-      const html = new TextDecoder().decode(htmlBytes);
-      const cssTexts: string[] = [];
-      for (const m of html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)) cssTexts.push(m[1]);
-      for (const m of html.matchAll(/<link[^>]+href\s*=\s*["']([^"']+\.css)["']/gi)) {
-        const href = m[1].replace(/^\.\//, '').replace(/^\/+/, '');
-        if (href === 'fonts/gamefont.css') continue;
-        const b = await assets.read(href);
-        if (b) cssTexts.push(new TextDecoder().decode(b));
-      }
-      for (const css of cssTexts) {
-        for (const m of css.matchAll(/@font-face\s*\{[^}]*?font-family\s*:\s*(?:"([^"]+)"|'([^']+)'|([^;,\n}]+))/gi)) {
-          declaredFamilies.add(String(m[1] ?? m[2] ?? m[3] ?? '').trim().toLowerCase());
-        }
-      }
-    }
-  } catch { /* ignore */ }
-  // File-name-only families the game never declares are drawn with the default font, as on PC.
-  // The non-Latin glyph fallback family is ours, so it stays usable.
-  const undeclared = new Set<string>();
-  for (const e of entries) {
-    const low = e.family.toLowerCase();
-    if (e.stem && registeredFamilies.has(e.family) && !declaredFamilies.has(low) &&
-        e.family !== fullUnicodeFallbackFamily) {
-      undeclared.add(low);
-    }
-  }
-  if (undeclared.size > 0) {
-    (globalThis as any).__drUndeclaredFontFamilies = undeclared;
-    log(`[fonts] not declared by the game, default font like on PC: ${[...undeclared].join(', ')}`);
-  }
 }
 
 /**
@@ -1795,162 +281,34 @@ export function detectAudioSupport(
  * (before `SceneManager.run(Scene_Boot)`).
  */
 /**
- * "Made with MV" splash plugins (Liquidize's MadeWithMv and its copies) call Scene_Splash#gotoTitleOrTest on
- * every frame while the splash fades out; each call runs DataManager.setupNewGame and SceneManager.goto, and
- * the scene only changes once the fade has ended. On PC a call costs a few ms; on the Switch setupNewGame can
- * take hundreds (CGMV's achievement and encyclopedia data: ~300 ms), so the splash crawled at 1-2 fps for
- * seconds. The repeats do the same thing again, so only the first call per splash scene runs.
- * Returns true when installed.
+ * The parameters of a `111_InputForm` plugin command ("InputForm x=270;n=1;max=15;init_n=1;"): where the text
+ * goes (v = variable id or name, n = actor whose name it is), its longest length and the suggested text.
  */
-export function installSplashOnce(runtime: Record<string, any>): boolean {
-  const proto = runtime.Scene_Splash?.prototype;
-  if (!proto || typeof proto.gotoTitleOrTest !== 'function' || proto.__drSplashOnce) return false;
-  proto.__drSplashOnce = true;
-  const orig = proto.gotoTitleOrTest;
-  proto.gotoTitleOrTest = function (this: any, ...args: any[]) {
-    if (this.__drWentOn && runtime.SceneManager?.isSceneChanging?.()) return undefined;
-    this.__drWentOn = true;
-    return orig.apply(this, args);
-  };
-  return true;
-}
-
-/**
- * KMS_Minimap redraws its walkable area on every player step: one Bitmap.fillRect per tile (~1000 calls, each
- * with save/fillStyle/restore, ~17 ms on the Switch). The rects of one redraw do not overlap, so they are
- * collected and filled as one path per colour. Returns true when installed.
- */
-/**
- * Fast native `Bitmap.prototype.fillRect`: parses common CSS colors once (256-entry cache) and draws
- * via `__drNative.fillRectRgba` without `ctx.save()` / `ctx.restore()` or `color-rgba` regex overhead.
- */
-const FAST_NAMED_COLORS: Record<string, readonly [number, number, number, number]> = {
-  black: [0, 0, 0, 1],
-  white: [255, 255, 255, 1],
-  transparent: [0, 0, 0, 0],
-  red: [255, 0, 0, 1],
-  green: [0, 128, 0, 1],
-  blue: [0, 0, 255, 1],
-  yellow: [255, 255, 0, 1],
-  gray: [128, 128, 128, 1],
-  grey: [128, 128, 128, 1],
-};
-const fastCssColorCache = new Map<string, readonly [number, number, number, number] | null>();
-
-export function parseFastCssColor(color: string): readonly [number, number, number, number] | null {
-  const cached = fastCssColorCache.get(color);
-  if (cached !== undefined) return cached;
-  let res: readonly [number, number, number, number] | null = null;
-  const s = color.trim();
-  if (s.charCodeAt(0) === 35 /* '#' */) {
-    const len = s.length;
-    if (len === 7) {
-      const v = parseInt(s.slice(1), 16);
-      if (v === v && /^[0-9a-fA-F]{6}$/.test(s.slice(1))) {
-        res = [(v >> 16) & 255, (v >> 8) & 255, v & 255, 1];
-      }
-    } else if (len === 4) {
-      if (/^[0-9a-fA-F]{3}$/.test(s.slice(1))) {
-        const r = parseInt(s[1], 16);
-        const g = parseInt(s[2], 16);
-        const b = parseInt(s[3], 16);
-        res = [r * 17, g * 17, b * 17, 1];
-      }
-    } else if (len === 9) {
-      if (/^[0-9a-fA-F]{8}$/.test(s.slice(1))) {
-        const v = parseInt(s.slice(1, 7), 16);
-        const a = parseInt(s.slice(7, 9), 16);
-        res = [(v >> 16) & 255, (v >> 8) & 255, v & 255, a / 255];
-      }
-    }
-  } else if (s.startsWith('rgba(') || s.startsWith('rgb(') || s.startsWith('RGBA(') || s.startsWith('RGB(')) {
-    const open = s.indexOf('(');
-    const close = s.lastIndexOf(')');
-    if (open > 0 && close === s.length - 1) {
-      const parts = s.slice(open + 1, close).split(',');
-      if (parts.length === 3 || parts.length === 4) {
-        const r = Number(parts[0]);
-        const g = Number(parts[1]);
-        const b = Number(parts[2]);
-        const a = parts.length === 4 ? Number(parts[3]) : 1;
-        if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
-          res = [
-            r < 0 ? 0 : r > 255 ? 255 : r,
-            g < 0 ? 0 : g > 255 ? 255 : g,
-            b < 0 ? 0 : b > 255 ? 255 : b,
-            a < 0 ? 0 : a > 1 ? 1 : a,
-          ];
-        }
-      }
-    }
-  } else {
-    const named = FAST_NAMED_COLORS[s.toLowerCase()];
-    if (named) res = named;
+export function parseInputForm(
+  text: string,
+  runtime: Record<string, any>,
+): { varId: number; actorId: number; max: number; initial: string } {
+  const params: Record<string, string> = {};
+  for (const part of text.split(';')) {
+    const m = /^\s*(\w+)=(.*)$/.exec(part);
+    if (m) params[m[1].toLowerCase()] = m[2].trim();
   }
-  if (fastCssColorCache.size >= 256) fastCssColorCache.clear();
-  fastCssColorCache.set(color, res);
-  return res;
-}
-
-export function installFastBitmapFillRect(runtime: Record<string, any>): boolean {
-  const proto = runtime.Bitmap?.prototype;
-  if (!proto || typeof proto.fillRect !== 'function' || proto.__drFastFillRect) return false;
-  if (typeof (globalThis as any).__drNative?.fillRectRgba !== 'function') return false;
-  proto.__drFastFillRect = true;
-  const orig = proto.fillRect;
-  proto.fillRect = function (this: any, x: number, y: number, width: number, height: number, color: any) {
-    const ctx = this?._context;
-    const fast = ctx?.__drFillRectRgba;
-    if (fast && typeof color === 'string') {
-      const rgba = parseFastCssColor(color);
-      if (rgba) {
-        fast(x, y, width, height, rgba[0], rgba[1], rgba[2], rgba[3]);
-        if (typeof this._setDirty === 'function') this._setDirty();
-        else if (typeof this._baseTexture?.update === 'function') this._baseTexture.update();
-        return;
-      }
-    }
-    return orig.call(this, x, y, width, height, color);
+  const variableId = (raw?: string): number => {
+    if (!raw) return 0;
+    const m = /^(v?)(\d+)/i.exec(raw);
+    if (m) return m[1] ? Number(runtime.$gameVariables?.value(Number(m[2]))) || 0 : Number(m[2]);
+    return Math.max(0, (runtime.$dataSystem?.variables ?? []).indexOf(raw));
   };
-  return true;
-}
-
-export function installBatchedMinimap(runtime: Record<string, any>): boolean {
-  const proto = runtime.Sprite_Minimap?.prototype ?? runtime.__drMinimapProto;
-  if (!proto || typeof proto.drawMapForeground !== 'function' || proto.__drBatchedMinimap) return false;
-  proto.__drBatchedMinimap = true;
-  const orig = proto.drawMapForeground;
-  proto.drawMapForeground = function (this: any, bitmap: any) {
-    const ctx = bitmap?._context;
-    if (!ctx || typeof ctx.rect !== 'function' || typeof ctx.fill !== 'function'
-      || Object.prototype.hasOwnProperty.call(bitmap, 'fillRect')) {
-      return orig.call(this, bitmap);
-    }
-    const rects: any[] = [];
-    bitmap.fillRect = (x: number, y: number, w: number, h: number, color: string) => { rects.push(x, y, w, h, color); };
-    let res;
-    try {
-      res = orig.call(this, bitmap);
-    } finally {
-      delete bitmap.fillRect;
-    }
-    if (rects.length === 0) return res;
-    const colors = new Set<string>();
-    for (let i = 4; i < rects.length; i += 5) colors.add(rects[i]);
-    ctx.save();
-    for (const color of colors) {
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      for (let i = 0; i < rects.length; i += 5) {
-        if (rects[i + 4] === color && rects[i + 2] > 0 && rects[i + 3] > 0) ctx.rect(rects[i], rects[i + 1], rects[i + 2], rects[i + 3]);
-      }
-      ctx.fill();
-    }
-    ctx.restore();
-    if (typeof bitmap._setDirty === 'function') bitmap._setDirty();
-    return res;
-  };
-  return true;
+  const varId = variableId(params.v);
+  const actorId = Number(params.n) || 0;
+  const valueOf = (id: number) => String(runtime.$gameVariables?.value(id) || '');
+  const nameOf = (id: number) => String(runtime.$gameActors?.actor(id)?.name() ?? '');
+  let initial = '';
+  if (params.init !== undefined) initial = params.init;
+  else if (params.placeholder) initial = params.placeholder === '$' ? valueOf(varId) : params.placeholder;
+  else if (params.init_v) initial = valueOf(variableId(params.init_v));
+  else if (Number(params.init_n) || actorId) initial = nameOf(Number(params.init_n) || actorId);
+  return { varId, actorId, max: Number(params.max) || 0, initial };
 }
 
 export function installMvCompat(
@@ -2492,31 +850,8 @@ export function installMvCompat(
           loopLength: number;
           bytes: number;
         };
-        const MAX_AUDIO_CACHE_BYTES = 96 * 1024 * 1024;
-        const MAX_CACHE_DURATION_SEC = 15;
-        const audioCache = new Map<string, CachedAudioEntry>();
+        const audioCache = new DecodedAudioCache<CachedAudioEntry>();
         const inflightAudio = new Map<string, Array<(entry: CachedAudioEntry | null) => void>>();
-        let audioCacheBytes = 0;
-
-        const putAudioCache = (key: string, entry: CachedAudioEntry) => {
-          if (entry.totalTime <= 0 || entry.totalTime > MAX_CACHE_DURATION_SEC || entry.bytes > 16 * 1024 * 1024) {
-            return;
-          }
-          if (audioCache.has(key)) {
-            const old = audioCache.get(key)!;
-            audioCacheBytes -= old.bytes;
-            audioCache.delete(key);
-          }
-          while (audioCacheBytes + entry.bytes > MAX_AUDIO_CACHE_BYTES && audioCache.size > 0) {
-            const oldestKey = audioCache.keys().next().value;
-            if (oldestKey === undefined) break;
-            const oldest = audioCache.get(oldestKey)!;
-            audioCacheBytes -= oldest.bytes;
-            audioCache.delete(oldestKey);
-          }
-          audioCache.set(key, entry);
-          audioCacheBytes += entry.bytes;
-        };
 
         const applyAudioEntry = (inst: any, entry: CachedAudioEntry, syncReady: boolean) => {
           inst._buffer = entry.buffer;
@@ -2544,9 +879,6 @@ export function installMvCompat(
             : url;
           const cached = audioCache.get(realUrl);
           if (cached) {
-            // Refresh LRU order
-            audioCache.delete(realUrl);
-            audioCache.set(realUrl, cached);
             applyAudioEntry(this, cached, true);
             return;
           }
@@ -2590,17 +922,15 @@ export function installMvCompat(
                     loopStart = rawLoopStart / rawSampleRate;
                     loopLength = rawLoopLen / rawSampleRate;
                   }
-                  const ch = Number(buffer?.numberOfChannels) || 2;
-                  const len = Number(buffer?.length) || Math.ceil(totalTime * 44100);
                   const entry: CachedAudioEntry = {
                     buffer,
                     totalTime,
                     sampleRate: rawSampleRate,
                     loopStart,
                     loopLength,
-                    bytes: ch * len * 4,
+                    bytes: decodedBytes(buffer, totalTime),
                   };
-                  putAudioCache(realUrl, entry);
+                  audioCache.put(realUrl, entry);
                   inflightAudio.delete(realUrl);
                   applyAudioEntry(this, entry, false);
                   for (let i = 0; i < queue.length; i++) queue[i](entry);
@@ -2642,22 +972,21 @@ export function installMvCompat(
     Game_Interpreter.prototype.pluginCommand = function (command: string, args: string[]) {
       if (command === 'InputForm') {
         try {
-          const joined = (args || []).join(' ');
-          const vMatch = /v=(\d+)/.exec(joined);
-          const phMatch = /placeholder=([^;]+)/.exec(joined);
-          const varId = vMatch ? Number(vMatch[1]) : 0;
-          const initial = phMatch
-            ? (phMatch[1] === '$' ? String(runtime.$gameVariables?.value(varId) ?? '') : phMatch[1])
-            : '';
+          const form = parseInputForm((args || []).join(' '), runtime);
           // the event waits until the Switch keyboard answers (nx.js: inline keyboard, no prompt())
           const interp = this as any;
           interp._drKeyboardWait = true;
           const store = (entered: string | null) => {
             interp._drKeyboardWait = false;
-            if (varId > 0 && runtime.$gameVariables) runtime.$gameVariables.setValue(varId, entered ?? initial);
-            log(`[inputform] swkbd -> var[${varId}] = "${entered ?? initial}"`);
+            // cancelled: the suggested text is kept, like pressing OK on PC
+            const text = clampTypedName(entered ?? form.initial, form.max);
+            if (form.varId > 0 && runtime.$gameVariables) runtime.$gameVariables.setValue(form.varId, text);
+            if (form.actorId > 0) runtime.$gameActors?.actor(form.actorId)?.setName(text);
+            const okSwitch = Number(runtime.PluginManager?.parameters?.('111_InputForm')?.['Switch ID Selected OK'] || 0);
+            if (okSwitch > 0) runtime.$gameSwitches?.setValue(okSwitch, true);
+            log(`[inputform] keyboard -> ${form.actorId > 0 ? `name of actor ${form.actorId}` : `variable ${form.varId}`}`);
           };
-          if (!openSwitchKeyboard(initial, 0, store)) store(null);
+          if (!openSwitchKeyboard(form.initial, form.max, store)) store(null);
           return;
         } catch (err) {
           log(`[inputform] error: ${String(err)}`);
@@ -3399,6 +1728,7 @@ export function installMvCompat(
     ImageCacheClass.limit = 40 * 1000 * 1000;
   }
   installEarlyEncryptedImageRetry();
+  installNoImageReuse();
   installLazyExMessageWindows(runtime);
   // Aetherflow_PreloadEverything (used by OMORI):
   // 1. Raise ImageCacheSize from 10 MB (2.5 MP) so 4096x4096 atlases & map tilesets don't constantly evict.
@@ -3649,7 +1979,11 @@ export function installMvCompat(
       };
     }
   }
-  if (SceneBattleProto && !SceneBattleProto.__drFastBattleFade) {
+  // A shorter battle fade (15 instead of 24 frames), unless a plugin sets its own
+  if (
+    SceneBattleProto && !SceneBattleProto.__drFastBattleFade &&
+    (!SceneBattleProto.fadeSpeed || isStock('Scene_Base.fadeSpeed', SceneBattleProto.fadeSpeed))
+  ) {
     SceneBattleProto.__drFastBattleFade = true;
     SceneBattleProto.fadeSpeed = function () {
       return 15;
@@ -3773,8 +2107,6 @@ export function installMvCompat(
           log(`[tint] ${dt.toFixed(1)}ms ${owner} ${w}x${h} bitmap=${url} changed=${changed} tone=[${tone}] blend=[${color}]`);
         }
       }
-      return;
-      return origExecuteTint.call(this, x, y, w, h);
     };
   }
   if (SpriteProto?._renderCanvas && !SpriteProto.__drSpriteSkip) {
@@ -3812,11 +2144,7 @@ export function installMvCompat(
     SpriteAnimProto.__drAnimPool = true;
     const cellPool: any[] = [];
     const MAX_CELL_POOL = 96;
-    if (
-      typeof SpriteAnimProto.createCellSprites === 'function' &&
-      String(SpriteAnimProto.createCellSprites).includes('_cellSprites') &&
-      String(SpriteAnimProto.createCellSprites).length < 360
-    ) {
+    if (isStock('Sprite_Animation.createCellSprites', SpriteAnimProto.createCellSprites)) {
       SpriteAnimProto.createCellSprites = function () {
         this._cellSprites = [];
         for (let i = 0; i < 16; i++) {
@@ -3890,7 +2218,9 @@ export function installMvCompat(
   const TilemapProto = runtime.Tilemap?.prototype;
   if (TilemapProto && !TilemapProto.__drFastSort) {
     TilemapProto.__drFastSort = true;
-    if (TilemapProto._sortChildren) {
+    if (isStock('Tilemap._sortChildren', TilemapProto._sortChildren)) {
+      const stockOrder = isStock('Tilemap._compareChildOrder', TilemapProto._compareChildOrder);
+      if (!stockOrder) log('[compat] map sprites keep the drawing order of a plugin');
       const compareTilemapChild = (a: any, b: any) => {
         const az = a.z || 0;
         const bz = b.z || 0;
@@ -3904,6 +2234,15 @@ export function installMvCompat(
         const ch = this.children;
         const len = ch.length;
         if (len <= 1) return;
+        if (!stockOrder) { // a plugin's own drawing order: ask it, but only sort when something moved
+          for (let i = 1; i < len; i++) {
+            if (this._compareChildOrder(ch[i - 1], ch[i]) > 0) {
+              ch.sort(this._compareChildOrder.bind(this));
+              return;
+            }
+          }
+          return;
+        }
         let prev = ch[0];
         let pz = prev.z || 0;
         let py = prev.y || 0;
@@ -5078,82 +3417,9 @@ export function installMvCompat(
     }
   };
 
-  // 6f4b2. Zero-allocation direct-loop Game_Map.events / eventsXy / eventsXyNt / tileEventsXy / updateEvents
-  //        Stock RPG Maker MV uses .filter(fn) & .forEach(fn) on 300+ events dozens of times per frame,
-  //        which is especially expensive under V8 Ignition (jit=off). Only replaces stock MV implementations.
-  if (GameMapRefreshProto && !GameMapRefreshProto.__drFastLoops) {
-    GameMapRefreshProto.__drFastLoops = true;
-    if (typeof GameMapRefreshProto.events === 'function' && String(GameMapRefreshProto.events).length < 180) {
-      GameMapRefreshProto.events = function () {
-        const src = this._events;
-        const out: any[] = [];
-        if (src) {
-          for (let i = 0, len = src.length; i < len; i++) {
-            const ev = src[i];
-            if (ev) out.push(ev);
-          }
-        }
-        return out;
-      };
-    }
-    if (typeof GameMapRefreshProto.eventsXy === 'function' && String(GameMapRefreshProto.eventsXy).length < 220) {
-      GameMapRefreshProto.eventsXy = function (x: number, y: number) {
-        const src = this._events;
-        const out: any[] = [];
-        if (src) {
-          for (let i = 0, len = src.length; i < len; i++) {
-            const ev = src[i];
-            if (ev && ev.pos(x, y)) out.push(ev);
-          }
-        }
-        return out;
-      };
-    }
-    if (typeof GameMapRefreshProto.eventsXyNt === 'function' && String(GameMapRefreshProto.eventsXyNt).length < 220) {
-      GameMapRefreshProto.eventsXyNt = function (x: number, y: number) {
-        const src = this._events;
-        const out: any[] = [];
-        if (src) {
-          for (let i = 0, len = src.length; i < len; i++) {
-            const ev = src[i];
-            if (ev && ev.posNt(x, y)) out.push(ev);
-          }
-        }
-        return out;
-      };
-    }
-    if (typeof GameMapRefreshProto.tileEventsXy === 'function' && String(GameMapRefreshProto.tileEventsXy).length < 220) {
-      GameMapRefreshProto.tileEventsXy = function (x: number, y: number) {
-        const src = this.tileEvents;
-        const out: any[] = [];
-        if (src) {
-          for (let i = 0, len = src.length; i < len; i++) {
-            const ev = src[i];
-            if (ev && ev.posNt(x, y)) out.push(ev);
-          }
-        }
-        return out;
-      };
-    }
-    if (typeof GameMapRefreshProto.updateEvents === 'function' && String(GameMapRefreshProto.updateEvents).length < 280) {
-      GameMapRefreshProto.updateEvents = function () {
-        const evs = this._events;
-        if (evs) {
-          for (let i = 0, len = evs.length; i < len; i++) {
-            const ev = evs[i];
-            if (ev) ev.update();
-          }
-        }
-        const ces = this._commonEvents;
-        if (ces) {
-          for (let i = 0, len = ces.length; i < len; i++) {
-            const ce = ces[i];
-            if (ce) ce.update();
-          }
-        }
-      };
-    }
-  }
+  // 6f4b2. Event lookup on big maps (shared with MZ)
+  const eventLookup = installFastEventLookup(runtime);
+  if (eventLookup.length) log(`[compat] fast event lookup: ${eventLookup.join(', ')}`);
 
   // 6f4b3. Compiled script cache for Game_Interpreter (command111 / command122 / command355)
   //        and allocation-free command dispatch table.
@@ -5200,7 +3466,7 @@ export function installMvCompat(
     let effectSeq = 0;
     let countsEffects = false;
     const POLL_CODES = new Set([0, 108, 408, 111, 411, 412, 112, 413, 118, 119]);
-    if (typeof InterpProto.executeCommand === 'function' && String(InterpProto.executeCommand).length < 480) {
+    if (isStock('Game_Interpreter.executeCommand', InterpProto.executeCommand)) {
       countsEffects = true;
       InterpProto.executeCommand = function () {
         const command = this.currentCommand();
@@ -5497,135 +3763,9 @@ export function installMvCompat(
     };
   }
 
-  // 6f4b2. O(1) spatial coordinate index for Game_Map.eventsXy / eventsXyNt + zero-allocation
-  //        Typed-Array A* pathfinding (`Game_Character.prototype.findDirectionTo`).
-  //        Speeds up collision checks, HalfMove, MKR_PlayerSensor, and YEP_EventChasePlayer
-  //        chasing enemies (Fear & Hunger, Ambrosia, Nightmare Knight) by 20x-50x in jitless V8!
-  const GameCharBaseProto = runtime.Game_CharacterBase?.prototype;
-  const isStockCharPos = Boolean(
-    GameCharBaseProto?.pos &&
-    String(GameCharBaseProto.pos).includes('this._x === x') &&
-    String(GameCharBaseProto.pos).includes('this._y === y') &&
-    String(GameCharBaseProto.pos).length < 120,
-  );
-  if (GameCharBaseProto && !GameCharBaseProto.__drSpatialHooks) {
-    GameCharBaseProto.__drSpatialHooks = true;
-    for (const posMut of ['setPosition', 'copyPosition', 'locate', 'moveStraight', 'moveDiagonally', 'jump'] as const) {
-      const origMut = GameCharBaseProto[posMut];
-      if (typeof origMut === 'function') {
-        GameCharBaseProto[posMut] = function () {
-          if (runtime.$gameMap) runtime.$gameMap._drSpatialDirty = true;
-          return origMut.apply(this, arguments);
-        };
-      }
-    }
-  }
-  const ensureSpatialIndex = (gm: any): Map<number, any[]> | null => {
-    const evs = gm?._events;
-    if (!evs) return null;
-    const fc = Graphics?.frameCount || 0;
-    if (
-      !gm._drSpatialDirty &&
-      gm._drSpatialMap instanceof Map &&
-      gm._drSpatialFrame === fc &&
-      gm._drSpatialMapId === gm._mapId &&
-      gm._drSpatialLen === evs.length
-    ) {
-      return gm._drSpatialMap;
-    }
-    let map: Map<number, any[]> = gm._drSpatialMap;
-    if (!(map instanceof Map)) {
-      map = new Map<number, any[]>();
-      gm._drSpatialMap = map;
-    } else {
-      map.clear();
-    }
-    for (let i = 0, len = evs.length; i < len; i++) {
-      const ev = evs[i];
-      if (!ev) continue;
-      const ex = ev._x;
-      const ey = ev._y;
-      if ((ex | 0) !== ex || (ey | 0) !== ey) {
-        // Fractional tile coordinates (e.g. HalfMove): abort integer grid index for this map
-        gm._drSpatialNonInt = true;
-        return null;
-      }
-      const key = ((ex & 0xffff) << 16) | (ey & 0xffff);
-      let bucket = map.get(key);
-      if (!bucket) {
-        bucket = [ev];
-        map.set(key, bucket);
-      } else {
-        bucket.push(ev);
-      }
-    }
-    gm._drSpatialDirty = false;
-    gm._drSpatialNonInt = false;
-    gm._drSpatialFrame = fc;
-    gm._drSpatialMapId = gm._mapId;
-    gm._drSpatialLen = evs.length;
-    return map;
-  };
+  // 6f4b2. HalfMove: its half-tile lookup without the event list copy
   if (GameMapRefreshProto && !GameMapRefreshProto.__drFastEventLookup) {
     GameMapRefreshProto.__drFastEventLookup = true;
-    if (
-      isStockCharPos &&
-      typeof GameMapRefreshProto.eventsXy === 'function' &&
-      (String(GameMapRefreshProto.eventsXy).includes('event.pos(') || String(GameMapRefreshProto.eventsXy).includes('ev.pos(')) &&
-      String(GameMapRefreshProto.eventsXy).length < 260
-    ) {
-      GameMapRefreshProto.eventsXy = function (x: number, y: number) {
-        const evs = this._events;
-        const out: any[] = [];
-        if (!evs) return out;
-        if (!this._drSpatialNonInt && (x | 0) === x && (y | 0) === y && evs.length >= 16) {
-          const grid = ensureSpatialIndex(this);
-          if (grid) {
-            const bucket = grid.get(((x & 0xffff) << 16) | (y & 0xffff));
-            if (!bucket) return out;
-            for (let i = 0; i < bucket.length; i++) {
-              const ev = bucket[i];
-              if (ev._x === x && ev._y === y) out.push(ev);
-            }
-            return out;
-          }
-        }
-        for (let i = 0; i < evs.length; i++) {
-          const ev = evs[i];
-          if (ev && ev._x === x && ev._y === y) out.push(ev);
-        }
-        return out;
-      };
-    }
-    if (
-      isStockCharPos &&
-      typeof GameMapRefreshProto.eventsXyNt === 'function' &&
-      (String(GameMapRefreshProto.eventsXyNt).includes('event.posNt(') || String(GameMapRefreshProto.eventsXyNt).includes('ev.posNt(')) &&
-      String(GameMapRefreshProto.eventsXyNt).length < 260
-    ) {
-      GameMapRefreshProto.eventsXyNt = function (x: number, y: number) {
-        const evs = this._events;
-        const out: any[] = [];
-        if (!evs) return out;
-        if (!this._drSpatialNonInt && (x | 0) === x && (y | 0) === y && evs.length >= 16) {
-          const grid = ensureSpatialIndex(this);
-          if (grid) {
-            const bucket = grid.get(((x & 0xffff) << 16) | (y & 0xffff));
-            if (!bucket) return out;
-            for (let i = 0; i < bucket.length; i++) {
-              const ev = bucket[i];
-              if (ev._x === x && ev._y === y && !ev.isThrough()) out.push(ev);
-            }
-            return out;
-          }
-        }
-        for (let i = 0; i < evs.length; i++) {
-          const ev = evs[i];
-          if (ev && ev._x === x && ev._y === y && !ev.isThrough()) out.push(ev);
-        }
-        return out;
-      };
-    }
     if (
       typeof GameMapRefreshProto.eventsXyUnitNt === 'function' &&
       String(GameMapRefreshProto.eventsXyUnitNt).includes('posExpansionNt') &&
@@ -5660,155 +3800,9 @@ export function installMvCompat(
     }
   }
 
-  // Zero-allocation Typed-Array A* `Game_Character.prototype.findDirectionTo` (exact match with stock MV).
-  const GameCharProto = runtime.Game_Character?.prototype;
-  if (GameCharProto && typeof GameCharProto.findDirectionTo === 'function' && !GameCharProto.__drFastAStar) {
-    const astarSrc = String(GameCharProto.findDirectionTo);
-    if (
-      astarSrc.includes('searchLimit') &&
-      astarSrc.includes('closedList') &&
-      astarSrc.includes('roundXWithDirection') &&
-      astarSrc.length < 2600
-    ) {
-      GameCharProto.__drFastAStar = true;
-      const origFindDir = GameCharProto.findDirectionTo;
-      const MAX_ASTAR_NODES = 1024;
-      const aNodeX = new Int32Array(MAX_ASTAR_NODES);
-      const aNodeY = new Int32Array(MAX_ASTAR_NODES);
-      const aNodeG = new Int32Array(MAX_ASTAR_NODES);
-      const aNodeF = new Float64Array(MAX_ASTAR_NODES);
-      const aNodeParent = new Int32Array(MAX_ASTAR_NODES);
-      const aNodePos = new Int32Array(MAX_ASTAR_NODES);
-      const aOpenIdx = new Int32Array(MAX_ASTAR_NODES);
-      let aClosedStamp = new Int32Array(4096);
-      let aOpenNodeAtPos = new Int32Array(4096);
-      let aStampGen = 1;
-
-      GameCharProto.findDirectionTo = function (goalX: number, goalY: number) {
-        const gm = runtime.$gameMap;
-        if (!gm || (this.x | 0) !== this.x || (this.y | 0) !== this.y || (goalX | 0) !== goalX || (goalY | 0) !== goalY) {
-          return origFindDir.call(this, goalX, goalY);
-        }
-        const searchLimit = this.searchLimit();
-        const mapWidth = gm.width();
-        const mapHeight = gm.height();
-        if (this.x === goalX && this.y === goalY) return 0;
-        const mapCells = mapWidth * mapHeight;
-        if (mapCells <= 0 || mapCells > 262144) {
-          return origFindDir.call(this, goalX, goalY);
-        }
-        if (aClosedStamp.length < mapCells) {
-          aClosedStamp = new Int32Array(mapCells);
-          aOpenNodeAtPos = new Int32Array(mapCells);
-          aStampGen = 1;
-        } else {
-          aStampGen++;
-          if (aStampGen >= 0xfffff) {
-            aClosedStamp.fill(0);
-            aOpenNodeAtPos.fill(0);
-            aStampGen = 1;
-          }
-        }
-        const gen = aStampGen;
-        const startX = this.x;
-        const startY = this.y;
-        const startPos = startY * mapWidth + startX;
-        aNodeX[0] = startX;
-        aNodeY[0] = startY;
-        aNodeG[0] = 0;
-        aNodeF[0] = gm.distance(startX, startY, goalX, goalY);
-        aNodeParent[0] = -1;
-        aNodePos[0] = startPos;
-        aOpenIdx[0] = 0;
-        aOpenNodeAtPos[startPos] = 1 | (gen << 12);
-        let nodeCount = 1;
-        let openLen = 1;
-        let bestIdx = 0;
-
-        while (openLen > 0) {
-          let minSlot = 0;
-          let minF = aNodeF[aOpenIdx[0]];
-          for (let i = 1; i < openLen; i++) {
-            const f = aNodeF[aOpenIdx[i]];
-            if (f < minF) {
-              minF = f;
-              minSlot = i;
-            }
-          }
-          const curIdx = aOpenIdx[minSlot];
-          openLen--;
-          for (let i = minSlot; i < openLen; i++) aOpenIdx[i] = aOpenIdx[i + 1];
-
-          const curPos = aNodePos[curIdx];
-          aOpenNodeAtPos[curPos] = 0;
-          aClosedStamp[curPos] = gen;
-
-          const x1 = aNodeX[curIdx];
-          const y1 = aNodeY[curIdx];
-          const g1 = aNodeG[curIdx];
-
-          if (x1 === goalX && y1 === goalY) {
-            bestIdx = curIdx;
-            break;
-          }
-          if (g1 >= searchLimit) continue;
-
-          for (let j = 0; j < 4; j++) {
-            const direction = 2 + j * 2;
-            const x2 = gm.roundXWithDirection(x1, direction);
-            const y2 = gm.roundYWithDirection(y1, direction);
-            if (x2 < 0 || x2 >= mapWidth || y2 < 0 || y2 >= mapHeight) continue;
-            const pos2 = y2 * mapWidth + x2;
-            if (aClosedStamp[pos2] === gen) continue;
-            if (!this.canPass(x1, y1, direction)) continue;
-
-            const g2 = g1 + 1;
-            const encodedOpen = aOpenNodeAtPos[pos2];
-            const existingIdx = (encodedOpen !== 0 && (encodedOpen >>> 12) === (gen & 0xfffff))
-              ? ((encodedOpen & 0xfff) - 1)
-              : -1;
-
-            if (existingIdx < 0 || g2 < aNodeG[existingIdx]) {
-              let nIdx = existingIdx;
-              if (nIdx < 0) {
-                if (nodeCount >= MAX_ASTAR_NODES) return origFindDir.call(this, goalX, goalY);
-                nIdx = nodeCount++;
-                aOpenIdx[openLen++] = nIdx;
-                aOpenNodeAtPos[pos2] = ((nIdx + 1) & 0xfff) | ((gen & 0xfffff) << 12);
-              }
-              aNodeParent[nIdx] = curIdx;
-              aNodeX[nIdx] = x2;
-              aNodeY[nIdx] = y2;
-              aNodePos[nIdx] = pos2;
-              aNodeG[nIdx] = g2;
-              const h2 = gm.distance(x2, y2, goalX, goalY);
-              aNodeF[nIdx] = g2 + h2;
-              if (h2 < aNodeF[bestIdx] - aNodeG[bestIdx]) {
-                bestIdx = nIdx;
-              }
-            }
-          }
-        }
-
-        let walk = bestIdx;
-        while (aNodeParent[walk] >= 0 && aNodeParent[walk] !== 0) {
-          walk = aNodeParent[walk];
-        }
-        const deltaX1 = gm.deltaX(aNodeX[walk], startX);
-        const deltaY1 = gm.deltaY(aNodeY[walk], startY);
-        if (deltaY1 > 0) return 2;
-        if (deltaX1 < 0) return 4;
-        if (deltaX1 > 0) return 6;
-        if (deltaY1 < 0) return 8;
-
-        const deltaX2 = this.deltaXFrom(goalX);
-        const deltaY2 = this.deltaYFrom(goalY);
-        if (Math.abs(deltaX2) > Math.abs(deltaY2)) return deltaX2 > 0 ? 4 : 6;
-        if (deltaY2 !== 0) return deltaY2 > 0 ? 8 : 2;
-        return 0;
-      };
-      log('[compat] zero-allocation Typed-Array A* findDirectionTo & O(1) spatial event grid enabled');
-    }
+  // Typed-array A* `Game_Character.prototype.findDirectionTo` (shared with MZ)
+  if (installFastPathfinding(runtime)) {
+    log('[compat] typed-array pathfinding (findDirectionTo)');
   }
   const GamePlayerProto = runtime.Game_Player?.prototype;
   if (
@@ -5843,38 +3837,9 @@ export function installMvCompat(
     }
   }
 
-  // 6f4c. Zero-alloc Game_Map.updateEvents + EventReSpawn / MKR_PlayerSensor Spriteset_Map caches
+  // 6f4c. EventReSpawn / MKR_PlayerSensor Spriteset_Map caches
   //       + MKR_PlayerSensor fast-exit & bounding-box pre-check
-  if (
-    GameMapRefreshProto &&
-    typeof GameMapRefreshProto.updateEvents === 'function' &&
-    !GameMapRefreshProto.__drZeroAllocUpdEv
-  ) {
-    const ueSrc = String(GameMapRefreshProto.updateEvents);
-    if (
-      ueSrc.length < 420 &&
-      ueSrc.includes('this.events()') &&
-      ueSrc.includes('_commonEvents')
-    ) {
-      GameMapRefreshProto.__drZeroAllocUpdEv = true;
-      GameMapRefreshProto.updateEvents = function () {
-        const evs = this._events;
-        if (evs) {
-          for (let i = 0, len = evs.length; i < len; i++) {
-            const ev = evs[i];
-            if (ev) ev.update();
-          }
-        }
-        const ces = this._commonEvents;
-        if (ces) {
-          for (let i = 0, len = ces.length; i < len; i++) {
-            const ce = ces[i];
-            if (ce) ce.update();
-          }
-        }
-      };
-    }
-  }
+  const prefabDirtyMaps = new WeakSet<object>();
   const SpritesetMapOptProto = runtime.Spriteset_Map?.prototype;
   if (SpritesetMapOptProto) {
     // EventReSpawn.js: avoid allocating two 171-element arrays + scanning 168 sprites every frame
@@ -5883,7 +3848,7 @@ export function installMvCompat(
       GameMapRefreshProto.__drPrefabTrack = true;
       const origSpawnEv = GameMapRefreshProto.spawnEvent;
       GameMapRefreshProto.spawnEvent = function () {
-        this._drPrefabDirty = true;
+        if (this && typeof this === 'object') prefabDirtyMaps.add(this);
         return origSpawnEv.apply(this, arguments);
       };
     }
@@ -5893,9 +3858,9 @@ export function installMvCompat(
       SpritesetMapOptProto.updatePrefabEvent = function () {
         const gm = runtime.$gameMap;
         const evs = gm?._events;
-        if (gm && evs) {
+        if (gm && typeof gm === 'object' && evs) {
           if (
-            !gm._drPrefabDirty &&
+            !prefabDirtyMaps.has(gm) &&
             this._drPrefabMapId === gm._mapId &&
             this._drPrefabEvLen === evs.length &&
             !this._drHasPrefabs
@@ -5910,7 +3875,7 @@ export function installMvCompat(
               break;
             }
           }
-          gm._drPrefabDirty = false;
+          prefabDirtyMaps.delete(gm);
           this._drPrefabMapId = gm._mapId;
           this._drPrefabEvLen = evs.length;
           this._drHasPrefabs = hasPrefab;
@@ -5977,8 +3942,22 @@ export function installMvCompat(
     };
   }
 
-  // 6f4d. Safe stationary & off-screen Game_Event.update throttle + _drStateRev tracking
-  //       (Note: `refresh` is intentionally omitted from mutators because setupPage already fires on page change!)
+  // 6f4d. Safe stationary & off-screen Game_Event.update throttle + revision tracking in WeakMap
+  //       (kept off Game_Event instances so JsonEx never serializes _dr* fields into .rpgsave files!)
+  type EventThrottleState = { rev: number; warmup: number; lastPage: any };
+  const eventThrottleByChar = new WeakMap<object, EventThrottleState>();
+  const getEventThrottle = (ev: any): EventThrottleState => {
+    let st = eventThrottleByChar.get(ev);
+    if (!st) {
+      st = { rev: 0, warmup: 0, lastPage: undefined };
+      eventThrottleByChar.set(ev, st);
+    }
+    return st;
+  };
+  const getCharStateRev = (ch: any): number =>
+    ((ch && typeof ch === 'object' ? eventThrottleByChar.get(ch)?.rev : 0) ?? 0) +
+    (typeof ch?._drStateRev === 'number' ? ch._drStateRev : 0);
+
   if (GameEventProto?.update && !GameEventProto.__drEventSkip) {
     GameEventProto.__drEventSkip = true;
     for (const mut of ['setupPage', 'locate', 'setImage', 'setTileImage', 'setDirection', 'setPattern', 'setOpacity', 'setTransparent'] as const) {
@@ -5986,17 +3965,18 @@ export function installMvCompat(
       if (typeof fn === 'function' && !GameEventProto[`__drMut_${mut}`]) {
         GameEventProto[`__drMut_${mut}`] = true;
         GameEventProto[mut] = function () {
-          this._drStateRev = (this._drStateRev || 0) + 1;
+          if (this && typeof this === 'object') getEventThrottle(this).rev++;
           return fn.apply(this, arguments);
         };
       }
     }
     const origEventUpdate = GameEventProto.update;
     GameEventProto.update = function () {
-      const warmup = this._drWarmup || 0;
+      const st = getEventThrottle(this);
+      const warmup = st.warmup;
       if (
         warmup >= 3 &&
-        this._drLastPage === this._pageIndex &&
+        st.lastPage === this._pageIndex &&
         !this._interpreter &&
         this._trigger !== 3 &&
         this._trigger !== 4 &&
@@ -6039,8 +4019,8 @@ export function installMvCompat(
           if (isOffscreen && (fc & 15) !== 0) return;
         }
       }
-      this._drWarmup = warmup + 1;
-      this._drLastPage = this._pageIndex;
+      st.warmup = warmup + 1;
+      st.lastPage = this._pageIndex;
       const px = this._realX;
       const py = this._realY;
       const dir = this._direction;
@@ -6054,7 +4034,7 @@ export function installMvCompat(
         this.isMoving() ||
         this.isJumping()
       ) {
-        this._drStateRev = (this._drStateRev || 0) + 1;
+        st.rev++;
       }
       return res;
     };
@@ -6215,7 +4195,7 @@ export function installMvCompat(
           this._drFastOk &&
           this._drCanInlineScroll &&
           !(hasAttachments && attached(this, ch)) &&
-          this._drStateRev === ch._drStateRev &&
+          this._drStateRev === getCharStateRev(ch) &&
           this._drLastRealX === ch._realX &&
           this._drLastRealY === ch._realY &&
           !ch._animationId &&
@@ -6240,7 +4220,7 @@ export function installMvCompat(
         if (
           this._drFastOk &&
           !(hasAttachments && attached(this, ch)) &&
-          this._drStateRev === ch._drStateRev &&
+          this._drStateRev === getCharStateRev(ch) &&
           this._tilesetId === gm._tilesetId &&
           this._drLastRealX === ch._realX &&
           this._drLastRealY === ch._realY &&
@@ -6330,7 +4310,7 @@ export function installMvCompat(
             else if (ch._animationId || ch._balloonId || ch._animationPlaying || ch._balloonPlaying) why = 'anim';
             else if (ch._animeLight) why = 'animeLight';
             else why = 'motionData';
-          } else if (this._drStateRev !== ch._drStateRev) why = 'moved';
+          } else if (this._drStateRev !== getCharStateRev(ch)) why = 'moved';
           else if (this._tilesetId !== gm._tilesetId) why = 'tileset';
           else if (this._drLastRealX !== ch._realX || this._drLastRealY !== ch._realY) why = 'pos';
           else if (this._characterName !== ch._characterName || this._characterIndex !== ch._characterIndex || this._tileId !== ch._tileId) why = 'graphic';
@@ -6347,7 +4327,7 @@ export function installMvCompat(
         const bmpReady = !hasGraphic || Boolean(bmp && bmp.isReady?.() && this._frame?.width > 0);
         const rc = bmpReady ? (this._drReadyCount || 0) + 1 : 0;
         this._drReadyCount = rc;
-        this._drStateRev = ch._drStateRev;
+        this._drStateRev = getCharStateRev(ch);
         this._drLastRealX = ch._realX;
         this._drLastRealY = ch._realY;
         this._drLastPosZ = ch._PosZ || 0;
@@ -7504,6 +5484,17 @@ export function installMvCompat(
     };
   }
 
+  // MV 1.6.2 puts the Image of a finished or dropped bitmap back for the next bitmap (Bitmap._reuseImages). An
+  // image that was still loading then reported its old file to the new picture: rooms showed the previous
+  // room's picture, or none (Summer Memories). Every bitmap gets its own Image here.
+  function installNoImageReuse(): void {
+    const B = runtime.Bitmap;
+    if (!B || !Array.isArray(B._reuseImages) || B.__drNoImageReuse) return;
+    B.__drNoImageReuse = true;
+    Object.defineProperty(B, '_reuseImages', { configurable: true, get: () => [], set: () => {} });
+    log('[compat] images are not reused between bitmaps');
+  }
+
   function installFastJsonEx(): void {
     const LOADER_KEY_RE = /^__?dr[A-Z]/;
     const J = runtime.JsonEx;
@@ -7529,7 +5520,6 @@ export function installMvCompat(
     J.__drFast = true;
     const hasOwn = Object.prototype.hasOwnProperty;
     const toStr = Object.prototype.toString;
-    const META = /^@./;
     const FALLBACK = {};
     // Loader-only runtime caches (`_drSpatialMap`, `_drStateRev`, ...) live on saved objects such as
     // $gameMap and its events. They must never reach a save file: a Map comes back as a plain `{}`.

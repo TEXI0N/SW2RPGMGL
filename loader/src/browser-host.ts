@@ -554,10 +554,8 @@ export function createBrowserHost(
           return origBindBuffer(target, buf);
         };
         if (origBufferData) {
-          gl.bufferData = function (...args: any[]) {
-            if (args.length === 3) {
-              const target = args[0];
-              const src = args[1];
+          gl.bufferData = function (target: number, src: any, usage: number, srcOffset?: number, length?: number) {
+            if (arguments.length === 3) {
               const curBuf = target === ARRAY_BUFFER ? boundArrayBuf : (target === ELEMENT_ARRAY_BUFFER ? boundElemBuf : null);
               if (curBuf && src && ArrayBuffer.isView(src)) {
                 if (curBuf.__drImmutableBuf) return;
@@ -571,8 +569,9 @@ export function createBrowserHost(
                   curBuf.__drUploadedFrame = glFrameId;
                 }
               }
+              return origBufferData(target, src, usage);
             }
-            return origBufferData(...args);
+            return origBufferData(target, src, usage, srcOffset, length);
           };
         }
       }
@@ -589,10 +588,10 @@ export function createBrowserHost(
       if (origBufferSubData) {
         // PIXI v5 (MZ) uploads empty Float32Arrays for empty geometry; that's a no-op but raises
         // GL_INVALID_VALUE (0x501) on this driver and hides real errors in the perf log.
-        gl.bufferSubData = function (...args: any[]) {
-          const src = args[2];
+        gl.bufferSubData = function (target: number, offset: number, src: any, srcOffset?: number, length?: number) {
           if (src && ArrayBuffer.isView(src) && src.byteLength === 0) return;
-          return origBufferSubData(...args);
+          if (arguments.length === 3) return origBufferSubData(target, offset, src);
+          return origBufferSubData(target, offset, src, srcOffset, length);
         };
       }
       if (origActiveTexture) {
@@ -625,7 +624,17 @@ export function createBrowserHost(
         const MIN = gl.TEXTURE_MIN_FILTER ?? 0x2801;
         const NEAREST = gl.NEAREST ?? 0x2600;
         const LINEAR = gl.LINEAR ?? 0x2601;
-        const gameFilters = new Map<any, [number, number]>(); // texture -> the game's [min, mag]
+        const hasWeakRef = typeof WeakRef === 'function';
+        const gameFilters = new WeakMap<object, [number, number]>(); // texture -> the game's [min, mag]
+        const liveTexRefs = new Set<any>(); // WeakRef<WebGLTexture> (or raw tex fallback if WeakRef absent)
+        const refByTex = new WeakMap<object, any>();
+        let texTrackOps = 0;
+        const pruneDeadTexRefs = () => {
+          if (!hasWeakRef) return;
+          for (const ref of liveTexRefs) {
+            if (!ref.deref()) liveTexRefs.delete(ref);
+          }
+        };
         const forced = (value: number) => {
           if (filterMode === 'nearest') return NEAREST;
           if (filterMode === 'bilinear' || filterMode === 'trilinear' || filterMode === 'bicubic') return LINEAR;
@@ -634,10 +643,16 @@ export function createBrowserHost(
         gl.texParameteri = function (target: number, pname: number, value: number) {
           if (target === TEXTURE_2D && (pname === MAG || pname === MIN)) {
             const tex = boundTex2D[activeTexSlot];
-            if (tex) {
+            if (tex && typeof tex === 'object') {
               const cur = gameFilters.get(tex) ?? [LINEAR, LINEAR];
               if (pname === MIN) cur[0] = value; else cur[1] = value;
               gameFilters.set(tex, cur);
+              if (!refByTex.has(tex)) {
+                const ref = hasWeakRef ? new WeakRef(tex) : tex;
+                refByTex.set(tex, ref);
+                liveTexRefs.add(ref);
+                if ((++texTrackOps & 255) === 0) pruneDeadTexRefs();
+              }
             }
             return origTexParameteri(target, pname, forced(value));
           }
@@ -645,16 +660,30 @@ export function createBrowserHost(
         };
         if (origDeleteTexture) {
           gl.deleteTexture = function (tex: any) {
-            gameFilters.delete(tex);
+            if (tex && typeof tex === 'object') {
+              gameFilters.delete(tex);
+              const ref = refByTex.get(tex);
+              if (ref !== undefined) {
+                liveTexRefs.delete(ref);
+                refByTex.delete(tex);
+              }
+            }
             return origDeleteTexture(tex);
           };
         }
         webglFilterRefresh = () => {
           const keep = boundTex2D[activeTexSlot] ?? null;
-          for (const [tex, [min, mag]] of gameFilters) {
+          for (const entry of liveTexRefs) {
+            const tex = hasWeakRef ? entry.deref() : entry;
+            if (!tex) {
+              liveTexRefs.delete(entry);
+              continue;
+            }
+            const pair = gameFilters.get(tex);
+            if (!pair) continue;
             origBindTexture(TEXTURE_2D, tex);
-            origTexParameteri(TEXTURE_2D, MIN, forced(min));
-            origTexParameteri(TEXTURE_2D, MAG, forced(mag));
+            origTexParameteri(TEXTURE_2D, MIN, forced(pair[0]));
+            origTexParameteri(TEXTURE_2D, MAG, forced(pair[1]));
           }
           origBindTexture(TEXTURE_2D, keep);
         };
@@ -885,15 +914,15 @@ export function createBrowserHost(
         };
       }
       if (origDrawElements) {
-        gl.drawElements = function (...args: any[]) {
+        gl.drawElements = function (mode: number, count: number, type: number, offset: number) {
           glDrawCount++;
-          return origDrawElements(...args);
+          return origDrawElements(mode, count, type, offset);
         };
       }
       if (origDrawArrays) {
-        gl.drawArrays = function (...args: any[]) {
+        gl.drawArrays = function (mode: number, first: number, count: number) {
           glDrawCount++;
-          return origDrawArrays(...args);
+          return origDrawArrays(mode, first, count);
         };
       }
       if (origLinkProgram) {
@@ -3392,6 +3421,21 @@ export function createBrowserHost(
   }
 
   const g = globalThis as any;
+  // `img.src = ""` clears an image in a browser. nx.js loaded "" as an address instead (the entry script) and
+  // reported its error later, when the image already belonged to another picture (MV reuses images).
+  const imageSrc = g.Image?.prototype ? Object.getOwnPropertyDescriptor(g.Image.prototype, 'src') : undefined;
+  if (imageSrc?.set && !g.Image.prototype.__drEmptySrc) {
+    Object.defineProperty(g.Image.prototype, 'src', {
+      configurable: true,
+      get: imageSrc.get,
+      set(this: any, value: any) {
+        if (value === '' || value == null) return;
+        imageSrc.set!.call(this, value);
+      },
+    });
+    g.Image.prototype.__drEmptySrc = true;
+  }
+
   Object.assign(g, {
     window: g,
     self: g,
@@ -3432,23 +3476,29 @@ export function createBrowserHost(
       return origNodeConnect.apply(this, arguments);
     };
   }
-  const mkAudioParam = (v: number) => ({
-    value: v,
-    defaultValue: v,
-    setValueAtTime(x: number) { this.value = x; return this; },
-    linearRampToValueAtTime(x: number) { this.value = x; return this; },
-    exponentialRampToValueAtTime(x: number) { this.value = x; return this; },
-    setTargetAtTime(x: number) { this.value = x; return this; },
-    setValueCurveAtTime() { return this; },
+  // Parameter of a Web Audio node nx.js does not have: keeps its value, connecting to it does nothing.
+  const makeStubAudioParam = (initial = 0) => ({
+    __drStubParam: true,
+    value: initial,
+    defaultValue: initial,
+    minValue: -3.4028235e38,
+    maxValue: 3.4028235e38,
+    automationRate: 'a-rate',
+    setValueAtTime(v: number) { this.value = Number(v); return this; },
+    linearRampToValueAtTime(v: number) { this.value = Number(v); return this; },
+    exponentialRampToValueAtTime(v: number) { this.value = Number(v); return this; },
+    setTargetAtTime(v: number) { this.value = Number(v); return this; },
+    setValueCurveAtTime(vals: ArrayLike<number>) {
+      if (vals && vals.length > 0) this.value = Number(vals[vals.length - 1]);
+      return this;
+    },
     cancelScheduledValues() { return this; },
+    cancelAndHoldAtTime() { return this; },
   });
   const AUDIO_FALLBACK_FACTORIES = [
     'createDynamicsCompressor',
     'createChannelSplitter',
     'createChannelMerger',
-    'createBiquadFilter',
-    'createConvolver',
-    'createDelay',
     'createWaveShaper',
     'createAnalyser',
     'createStereoPanner',
@@ -3467,23 +3517,12 @@ export function createBrowserHost(
           const node = typeof this.createGain === 'function' ? this.createGain() : { connect() {}, disconnect() {} };
           node.__drPassthroughAudio = true;
           if (method === 'createDynamicsCompressor') {
-            if (!node.threshold) node.threshold = mkAudioParam(-24);
-            if (!node.knee) node.knee = mkAudioParam(30);
-            if (!node.ratio) node.ratio = mkAudioParam(12);
-            if (!node.attack) node.attack = mkAudioParam(0.003);
-            if (!node.release) node.release = mkAudioParam(0.25);
+            if (!node.threshold) node.threshold = makeStubAudioParam(-24);
+            if (!node.knee) node.knee = makeStubAudioParam(30);
+            if (!node.ratio) node.ratio = makeStubAudioParam(12);
+            if (!node.attack) node.attack = makeStubAudioParam(0.003);
+            if (!node.release) node.release = makeStubAudioParam(0.25);
             if (node.reduction === undefined) node.reduction = 0;
-          } else if (method === 'createBiquadFilter') {
-            node.type = 'lowpass';
-            if (!node.frequency) node.frequency = mkAudioParam(350);
-            if (!node.detune) node.detune = mkAudioParam(0);
-            if (!node.Q) node.Q = mkAudioParam(1);
-            if (!node.getFrequencyResponse) node.getFrequencyResponse = () => {};
-          } else if (method === 'createConvolver') {
-            node.buffer = null;
-            node.normalize = true;
-          } else if (method === 'createDelay') {
-            if (!node.delayTime) node.delayTime = mkAudioParam(0);
           } else if (method === 'createWaveShaper') {
             node.curve = null;
             node.oversample = 'none';
@@ -3498,7 +3537,7 @@ export function createBrowserHost(
             node.getFloatFrequencyData = (a: Float32Array) => a?.fill?.(-100);
             node.getFloatTimeDomainData = (a: Float32Array) => a?.fill?.(0);
           } else if (method === 'createStereoPanner') {
-            if (!node.pan) node.pan = mkAudioParam(0);
+            if (!node.pan) node.pan = makeStubAudioParam(0);
           }
           return node;
         }
@@ -3802,24 +3841,6 @@ export function createBrowserHost(
 
       // Passthrough shims for Web Audio nodes not yet implemented in nx.js
       // (prevents unhandled rejections in plugins like Shiroin_UnderwaterBgm.js).
-      const makeStubAudioParam = (initial = 0) => ({
-        __drStubParam: true,
-        value: initial,
-        defaultValue: initial,
-        minValue: -3.4028235e38,
-        maxValue: 3.4028235e38,
-        automationRate: 'a-rate',
-        setValueAtTime(v: number) { this.value = Number(v); return this; },
-        linearRampToValueAtTime(v: number) { this.value = Number(v); return this; },
-        exponentialRampToValueAtTime(v: number) { this.value = Number(v); return this; },
-        setTargetAtTime(v: number) { this.value = Number(v); return this; },
-        setValueCurveAtTime(vals: ArrayLike<number>) {
-          if (vals && vals.length > 0) this.value = Number(vals[vals.length - 1]);
-          return this;
-        },
-        cancelScheduledValues() { return this; },
-        cancelAndHoldAtTime() { return this; },
-      });
       const defAudioMethod = (name: string, fn: any) => {
         try {
           Object.defineProperty(proto, name, { configurable: true, writable: true, value: fn });

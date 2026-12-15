@@ -1127,6 +1127,10 @@ end
 # HZM_VXA::ScreenShot GetKeyState inside Scene_Base#update_basic) NEVER calls
 # native Input.update a second time in the same frame and wipes out Input.trigger?!
 $mkxp_raw_input_updated_this_frame = false
+# The other order: a mouse script (To the Moon, Finding Paradise) polls Win32API first and calls the original
+# Input.update after it, in the same frame. The poll has read the buttons already, so that update is skipped:
+# a second one cleared every Input.trigger? (message boxes and the load screen ignored the buttons).
+$sw2_input_polled_ahead = false
 
 module Input
 	class << self
@@ -1141,6 +1145,10 @@ module Input
 
 		def __mkxp_raw_update(*args)
 			$mkxp_raw_input_updated_this_frame = true
+			if $sw2_input_polled_ahead
+				$sw2_input_polled_ahead = false
+				return
+			end
 			__mkxp_c_update(*args)
 		end
 		alias_method :update, :__mkxp_raw_update
@@ -1594,6 +1602,7 @@ end
                 "			win32wrap_update\n"
                 "			$win32KeyStates = nil\n"
                 "			$mkxp_raw_input_updated_this_frame = false\n"
+                "			$sw2_input_polled_ahead = false\n"
                 "		end",
             ),
             (
@@ -1628,6 +1637,7 @@ end
                 "	if $win32KeyStates == nil\n"
                 "		if !$mkxp_raw_input_updated_this_frame && Input.respond_to?(:__mkxp_raw_update)\n"
                 "			Input.__mkxp_raw_update\n"
+                "			$sw2_input_polled_ahead = true\n"
                 "		end\n"
                 "		$win32KeyStates = Input.respond_to?(:__mkxp_raw_key_states) ? Input.__mkxp_raw_key_states : Input.raw_key_states\n"
                 "	end\n"
@@ -5093,6 +5103,144 @@ def patch_gc_exists_rtp() -> None:
     )
 
 
+def patch_folder_lists_without_path_cache() -> None:
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-folder-lists]",
+        [
+            (
+                "void FileSystem::openRead(OpenHandler &handler, const char *filename) {\n",
+                "// [switch2-folder-lists] \"pathCache\": false (Pokemon Rejuvenation): every picture or sound load listed its whole\n"
+                "// folder on the SD card (35 ms for 4900 files). The list of a folder is kept after its first load. A name that\n"
+                "// is not in the list, or a file that is gone, reads the folder again.\n"
+                "#include <mutex>\n"
+                "#include <unordered_map>\n"
+                "extern bool sw2PathCacheWanted;  // the scan comes later (below)\n"
+                "namespace {\n"
+                "typedef std::unordered_map<std::string, std::vector<std::string>> Sw2FolderList;  // name up to a dot -> files\n"
+                "std::mutex sw2FolderMutex;\n"
+                "std::unordered_map<std::string, Sw2FolderList> sw2FolderLists;\n"
+                "\n"
+                "PHYSFS_EnumerateCallbackResult sw2CollectNames(void *d, const char *, const char *name) {\n"
+                "  static_cast<std::vector<std::string> *>(d)->push_back(name);\n"
+                "  return PHYSFS_ENUM_OK;\n"
+                "}\n"
+                "\n"
+                "std::vector<std::string> sw2FolderFiles(const char *dir, const char *file, bool refresh, bool *wasRead) {\n"
+                "  std::lock_guard<std::mutex> lock(sw2FolderMutex);\n"
+                "  auto it = sw2FolderLists.find(dir);\n"
+                "  *wasRead = refresh || it == sw2FolderLists.end();\n"
+                "  if (*wasRead) {\n"
+                "    static bool logged = false;\n"
+                "    if (!logged && !sw2PathCacheWanted) {\n"
+                "      logged = true;\n"
+                "      Debug() << \"[fs] no path cache in this game: folder lists are kept after the first load\";\n"
+                "    }\n"
+                "    std::vector<std::string> names;\n"
+                "    PHYSFS_enumerate(dir, sw2CollectNames, &names);\n"
+                "    Sw2FolderList &list = sw2FolderLists[dir];\n"
+                "    list.clear();\n"
+                "    for (const std::string &n : names) {\n"
+                "      list[n].push_back(n);\n"
+                "      for (size_t dot = n.find('.'); dot != std::string::npos; dot = n.find('.', dot + 1))\n"
+                "        list[n.substr(0, dot)].push_back(n);\n"
+                "    }\n"
+                "    it = sw2FolderLists.find(dir);\n"
+                "  }\n"
+                "  auto hit = it->second.find(file);\n"
+                "  return hit == it->second.end() ? std::vector<std::string>() : hit->second;\n"
+                "}\n"
+                "} // namespace\n"
+                "\n"
+                "void FileSystem::openRead(OpenHandler &handler, const char *filename) {\n",
+            ),
+            (
+                "  } else {\n"
+                "    PHYSFS_enumerate(dir, openReadEnumCB, &data);\n"
+                "  }\n",
+                "  } else {\n"
+                "    bool sw2Read = false;\n"
+                "    for (int pass = 0; pass < 2; ++pass) {\n"
+                "      const std::vector<std::string> names = sw2FolderFiles(dir, file, pass == 1, &sw2Read);\n"
+                "      data.physfsError = 0;\n"
+                "      data.stopSearching = false;\n"
+                "      data.matchCount = 0;\n"
+                "      for (const std::string &n : names)\n"
+                "        openReadEnumCB(&data, dir, n.c_str());\n"
+                "      if (sw2Read || (data.matchCount > 0 && !data.physfsError))\n"
+                "        break;\n"
+                "    }\n"
+                "  }\n",
+            ),
+        ],
+    )
+
+
+def patch_folder_exists_without_path_cache() -> None:
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-folder-exists]",
+        [
+            (
+                "bool FileSystem::exists(const char *filename) {\n",
+                "// [switch2-folder-exists] \"pathCache\": false: System.file_exist? looked every name up on the SD card (~5 ms in a\n"
+                "// folder of 4900 files; Pokemon Rejuvenation's pbResolveBitmap tries 4 names, twice a frame and ~50 times per map\n"
+                "// change). The names of a folder are read once; the folder is read again when its time changed.\n"
+                "#include <unordered_set>\n"
+                "namespace {\n"
+                "struct Sw2FolderNames {\n"
+                "  std::unordered_set<std::string> lower;\n"
+                "  PHYSFS_sint64 mtime = -1;\n"
+                "};\n"
+                "std::unordered_map<std::string, Sw2FolderNames> sw2FolderNames;\n"
+                "\n"
+                "std::string sw2Lower(std::string s) {\n"
+                "  for (char &c : s) c = (char)tolower((unsigned char)c);\n"
+                "  return s;\n"
+                "}\n"
+                "\n"
+                "bool sw2FolderHas(const std::string &dir, const std::string &name) {\n"
+                "  std::lock_guard<std::mutex> lock(sw2FolderMutex);\n"
+                "  const std::string low = sw2Lower(name);\n"
+                "  auto it = sw2FolderNames.find(dir);\n"
+                "  bool read = it == sw2FolderNames.end();\n"
+                "  if (!read) {  // added or deleted files change the folder's time (saves)\n"
+                "    PHYSFS_Stat st;\n"
+                "    if (PHYSFS_stat(dir.c_str(), &st) && st.modtime != it->second.mtime) read = true;\n"
+                "  }\n"
+                "  if (read) {\n"
+                "    std::vector<std::string> names;\n"
+                "    PHYSFS_enumerate(dir.c_str(), sw2CollectNames, &names);\n"
+                "    Sw2FolderNames &e = sw2FolderNames[dir];\n"
+                "    e.lower.clear();\n"
+                "    for (const std::string &n : names) e.lower.insert(sw2Lower(n));\n"
+                "    PHYSFS_Stat st;\n"
+                "    e.mtime = PHYSFS_stat(dir.c_str(), &st) ? st.modtime : -1;\n"
+                "    it = sw2FolderNames.find(dir);\n"
+                "  }\n"
+                "  return it->second.lower.count(low) != 0;\n"
+                "}\n"
+                "} // namespace\n"
+                "\n"
+                "bool FileSystem::exists(const char *filename) {\n",
+            ),
+            (
+                "bool FileSystem::exists(const char *filename) {\n"
+                "  std::string norm = normalize(filename, false, false);\n",
+                "bool FileSystem::exists(const char *filename) {\n"
+                "  std::string norm = normalize(filename, false, false);\n"
+                "  // [switch2-folder-exists]\n"
+                "  if (!p->havePathCache && !norm.empty() && norm[0] != '/' && norm.find(':') == std::string::npos) {\n"
+                "    const size_t sl = norm.find_last_of('/');\n"
+                "    const std::string name = sl == std::string::npos ? norm : norm.substr(sl + 1);\n"
+                "    if (!name.empty() && name != \".\" && name != \"..\")\n"
+                "      return sw2FolderHas(sl == std::string::npos ? std::string() : norm.substr(0, sl), name);\n"
+                "  }\n",
+            ),
+        ],
+    )
+
+
 def patch_cache_gc_keep_tilesets() -> None:
     # Pokemon Essentials clears RPG::Cache on every map transfer, so the next map decoded its tilesets again
     # (~100 ms each for an outdoor tileset on the Switch, often the same one as before). Tilesets and autotiles
@@ -6229,7 +6377,15 @@ def patch_perf_trace_game_probes() -> None:
         "\t\t\t\"Window_UnformattedTextPokemon\" => %i[initialize refresh],\n"
         "\t\t\t\"Game_Screen\" => %i[update],\n"
         "\t\t\t\"Game_System\" => %i[update],\n"
-        "\t\t\t\"Object\" => %i[getFormattedText drawFormattedChars pbDayNightTint pbUpdateSceneMap pbMapInterpreter],\n"
+        "\t\t\t\"Object\" => %i[getFormattedText drawFormattedChars pbDayNightTint pbUpdateSceneMap pbMapInterpreter\n"
+        "\t\t\t                pbGetTileset pbGetAutotile pbResolveBitmap pbGetTileBitmap],\n"
+        "\t\t\t\"Kernel.\" => %i[pbOnSpritesetCreate pbOnStartingMap],\n"
+        "\t\t\t\"ReflectedSprite\" => %i[initialize update],\n"
+        "\t\t\t\"Sprite_Picture\" => %i[initialize update],\n"
+        "\t\t\t\"AnimatedPlane\" => %i[initialize update],\n"
+        "\t\t\t\"AnimatedBitmap\" => %i[initialize update],\n"
+        "\t\t\t\"BushBitmap\" => %i[initialize],\n"
+        "\t\t\t\"Events\" => %i[onMapUpdate onSpritesetCreate],\n"
         "\t\t}\n"
         "\t\t@game_times = Hash.new(0.0)\n"
         "\t\t@game_counts = Hash.new(0)\n"
@@ -6238,13 +6394,15 @@ def patch_perf_trace_game_probes() -> None:
         "\t\tdef self.install_probes\n"
         "\t\t\t@probes_done = true\n"
         "\t\t\tPROBES.each do |cname, names|\n"
-        "\t\t\t\tklass = Object.const_get(cname) rescue nil\n"
+        "\t\t\t\tsingle = cname.end_with?(\".\")\n"
+        "\t\t\t\tklass = Object.const_get(cname.chomp(\".\")) rescue nil\n"
         "\t\t\t\tnext unless klass.is_a?(Module)\n"
+        "\t\t\t\tklass = klass.singleton_class if single\n"
         "\t\t\t\tmod = Module.new\n"
         "\t\t\t\tnames.each do |name|\n"
         "\t\t\t\t\tnext unless klass.method_defined?(name) || klass.private_method_defined?(name)\n"
         "\t\t\t\t\tnext if cname == \"Object\" && name.to_s.empty?\n"
-        "\t\t\t\t\tkey = cname == \"Object\" ? name.to_s : \"#{cname}##{name}\"\n"
+        "\t\t\t\t\tkey = cname == \"Object\" ? name.to_s : single ? \"#{cname}#{name}\" : \"#{cname}##{name}\"\n"
         "\t\t\t\t\tpriv = klass.private_method_defined?(name)\n"
         "\t\t\t\t\tmod.send(:define_method, name) do |*args, **kw, &blk|\n"
         "\t\t\t\t\t\tt = SwitchPerf.now\n"
@@ -7069,6 +7227,110 @@ def patch_switch2_perf_v0310() -> None:
     )
 
 
+def patch_switch2_fsdirread_v0313() -> None:
+    # Batched Horizon fsDirRead (128 entries/IPC) in scanRealDirMounted() for sdmc:/ directories.
+    # Closes FsDir before recursing so only 1 Horizon dir handle is open at a time.
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-fsdirread-v0313]",
+        [
+            (
+                "// [switch2-fs-mojibake-v4]\n#include <iconv.h>",
+                "// [switch2-fs-mojibake-v4]\n#include <iconv.h>\n"
+                "// [switch2-fsdirread-v0313]\n"
+                "#ifdef __SWITCH__\n"
+                "extern \"C\" {\n"
+                "#include <switch/services/fs.h>\n"
+                "#include <switch/runtime/devices/fs_dev.h>\n"
+                "}\n"
+                "#include <unistd.h>\n"
+                "#endif",
+            ),
+            (
+                "  void scanRealDirMounted(const std::string &fsBase, const std::string &virtDir) {\n"
+                "    std::string fsDir = virtDir.empty() ? fsBase : (fsBase + \"/\" + virtDir);\n"
+                "    DIR *d = opendir(fsDir.c_str());\n"
+                "    if (!d)\n"
+                "      return;\n"
+                "    // [switch2-scan-fast-v2] skip unused realDirs/realFiles insertions\n"
+                "    std::string lowerDir = virtDir;\n"
+                "    strTolower(lowerDir);\n"
+                "    std::vector<std::string> &dirList = p->fileLists[lowerDir];\n",
+                "  void scanRealDirMounted(const std::string &fsBase, const std::string &virtDir) {\n"
+                "    std::string fsDir = virtDir.empty() ? fsBase : (fsBase + \"/\" + virtDir);\n"
+                "    // [switch2-scan-fast-v2] skip unused realDirs/realFiles insertions\n"
+                "    std::string lowerDir = virtDir;\n"
+                "    strTolower(lowerDir);\n"
+                "    std::vector<std::string> &dirList = p->fileLists[lowerDir];\n"
+                "#ifdef __SWITCH__\n"
+                "    {\n"
+                "      std::string absDir;\n"
+                "      if (fsDir.compare(0, 5, \"sdmc:\") == 0) {\n"
+                "        absDir = fsDir;\n"
+                "      } else {\n"
+                "        char cwdBuf[FS_MAX_PATH];\n"
+                "        if (getcwd(cwdBuf, sizeof(cwdBuf)) && strncmp(cwdBuf, \"sdmc:\", 5) == 0) {\n"
+                "          if (fsDir == \".\") absDir = cwdBuf;\n"
+                "          else if (fsDir.compare(0, 2, \"./\") == 0) absDir = std::string(cwdBuf) + \"/\" + fsDir.substr(2);\n"
+                "          else absDir = std::string(cwdBuf) + \"/\" + fsDir;\n"
+                "        }\n"
+                "      }\n"
+                "      if (absDir.compare(0, 5, \"sdmc:\") == 0) {\n"
+                "        FsFileSystem *fs = fsdevGetDeviceFileSystem(\"sdmc\");\n"
+                "        std::string rel = absDir.substr(5);\n"
+                "        if (rel.empty()) rel = \"/\";\n"
+                "        while (rel.size() > 1 && rel.back() == '/') rel.pop_back();\n"
+                "        if (fs && rel.size() < FS_MAX_PATH) {\n"
+                "          char pathBuf[FS_MAX_PATH] = {};\n"
+                "          memcpy(pathBuf, rel.c_str(), rel.size());\n"
+                "          FsDir fsd;\n"
+                "          if (R_SUCCEEDED(fsFsOpenDirectory(fs, pathBuf, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &fsd))) {\n"
+                "            static bool loggedFsDirRead = false;\n"
+                "            if (!loggedFsDirRead) {\n"
+                "              loggedFsDirRead = true;\n"
+                "              Debug() << \"[fs] batched fsDirRead scan active\";\n"
+                "            }\n"
+                "            std::vector<FsDirectoryEntry> buf(128);\n"
+                "            std::vector<std::string> subdirs;\n"
+                "            for (;;) {\n"
+                "              s64 n = 0;\n"
+                "              if (R_FAILED(fsDirRead(&fsd, &n, buf.size(), buf.data())) || n <= 0) break;\n"
+                "              for (s64 i = 0; i < n; i++) {\n"
+                "                const char *nm = buf[static_cast<size_t>(i)].name;\n"
+                "                if (!nm[0] || !strcmp(nm, \".\") || !strcmp(nm, \"..\")) continue;\n"
+                "                std::string vpath = virtDir.empty() ? std::string(nm) : (virtDir + \"/\" + nm);\n"
+                "                if (buf[static_cast<size_t>(i)].type == FsDirEntryType_Dir) {\n"
+                "                  subdirs.push_back(std::move(vpath));\n"
+                "                } else {\n"
+                "                  std::string lowerCase = vpath;\n"
+                "                  strTolower(lowerCase);\n"
+                "                  if (!p->pathCache.contains(lowerCase)) {\n"
+                "                    std::string lowerFile(nm);\n"
+                "                    strTolower(lowerFile);\n"
+                "                    dirList.push_back(std::move(lowerFile));\n"
+                "                    p->pathCache.insert(lowerCase, vpath);\n"
+                "                  }\n"
+                "                  registerMojibakeAliases(p, vpath);\n"
+                "                }\n"
+                "              }\n"
+                "            }\n"
+                "            fsDirClose(&fsd);\n"
+                "            for (const auto &sd : subdirs)\n"
+                "              scanRealDirMounted(fsBase, sd);\n"
+                "            return;\n"
+                "          }\n"
+                "        }\n"
+                "      }\n"
+                "    }\n"
+                "#endif\n"
+                "    DIR *d = opendir(fsDir.c_str());\n"
+                "    if (!d)\n"
+                "      return;\n",
+            ),
+        ],
+    )
+
+
 if __name__ == "__main__":
     patch_switch_main()
     patch_gamepicker()
@@ -7117,6 +7379,8 @@ if __name__ == "__main__":
     patch_hud_frame_rate()
     patch_path_cache_timing()
     patch_path_cache_deferred()
+    patch_folder_lists_without_path_cache()
+    patch_folder_exists_without_path_cache()
     patch_gc_exists_rtp()
     patch_cache_gc_keep_tilesets()
     patch_audio_async_open()
@@ -7129,5 +7393,6 @@ if __name__ == "__main__":
     patch_log_level()
     patch_quickmenu_scaling_filter()
     patch_switch2_perf_v0310()
+    patch_switch2_fsdirread_v0313()
     write_switch2_cross_files()
     print("[done] mkxp-z Switch 2 patches applied cleanly")

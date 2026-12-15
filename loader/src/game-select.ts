@@ -12,7 +12,6 @@ import {
   saveLastSelectedGameId,
 } from './games';
 import { log, type SwitchApi } from './log';
-import { decodePngToRgba } from './png-decode';
 
 function engineBadgeColor(engine: GameEngine): [string, string] {
   switch (engine) {
@@ -158,8 +157,6 @@ export function runGameSelect(
     function loadIconsForGames(list: GameEntry[]): void {
       revokeAllIcons();
       const ImgCtor = (globalThis as any).Image;
-      const OffCanvasCtor = (globalThis as any).OffscreenCanvas;
-      const ImageDataCtor = (globalThis as any).ImageData;
 
       for (const g of list) {
         if (!g.iconPath) continue;
@@ -167,35 +164,6 @@ export function runGameSelect(
         icons.set(g.id, slot);
         void sw.readFile(g.iconPath).then(async (buf) => {
           if (finished || !buf) return;
-          const u8 = new Uint8Array(buf);
-          const isPng =
-            u8.byteLength >= 33 &&
-            u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47;
-
-          // 1. Decode PNGs via our spec-compliant RGBA32 decoder (supports palette+tRNS,
-          //    grayscale, 16-bit, RGB, RGBA, Adam7) so nx.js libpng quirks never corrupt icons!
-          if (isPng && OffCanvasCtor && ImageDataCtor) {
-            try {
-              const decoded = await decodePngToRgba(u8);
-              if (finished) return;
-              const oc = new OffCanvasCtor(decoded.width, decoded.height);
-              const octx = oc.getContext('2d');
-              if (octx) {
-                const imgData = new ImageDataCtor(decoded.rgba, decoded.width, decoded.height);
-                octx.putImageData(imgData, 0, 0);
-                slot.img = oc;
-                slot.width = decoded.width;
-                slot.height = decoded.height;
-                slot.loaded = true;
-                log(`[select] icon '${g.folderName}': ${decoded.width}x${decoded.height} ct=${decoded.colorType} bd=${decoded.bitDepth}`);
-                return;
-              }
-            } catch (err) {
-              log(`[select] png-decode failed for '${g.folderName}': ${String(err)}`);
-            }
-          }
-
-          // 2. Fallback to native Image (for JPEG / WebP icons)
           if (ImgCtor && typeof URL?.createObjectURL === 'function') {
             try {
               const blob = new Blob([buf]);

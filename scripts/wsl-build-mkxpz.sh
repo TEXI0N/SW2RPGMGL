@@ -19,7 +19,30 @@ if [ ! -d "$WORK_DIR/.git" ]; then
 fi
 
 echo "=== Applying Switch 2 (libounce + OunceVK) & Unified Loader patches ==="
+# A patch step is skipped when its marker is already in the file, so a changed step did nothing on an already
+# patched copy. When the script or the preloads changed since the last build: back to the clean sources first.
+PATCH_HASH="$(cd "$SCRIPT_DIR" && find patch-mkxpz-switch2.py mkxpz -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+PATCH_STAMP="$WORK_DIR/.git/sw2-patch-hash"
+PREV_DIR="/var/tmp/mkxp-z-sw2-prev"
+RESET=0
+if [ "$(cat "$PATCH_STAMP" 2>/dev/null || true)" != "$PATCH_HASH" ]; then
+  RESET=1
+  echo "=== Patches changed: resetting the patched sources (previous ones kept in $PREV_DIR) ==="
+  rm -rf "$PREV_DIR" "$PATCH_STAMP"
+  mkdir -p "$PREV_DIR"
+  (cd "$WORK_DIR" && git ls-files -m -z | while IFS= read -r -d '' f; do
+    if [ -f "$f" ]; then cp -p --parents "$f" "$PREV_DIR/"; fi
+  done)
+  git -C "$WORK_DIR" checkout -q -- .
+fi
 python3 "$SCRIPT_DIR/patch-mkxpz-switch2.py" "$WORK_DIR"
+if [ "$RESET" = 1 ]; then
+  # Files that came out the same keep their old time, so only what really changed is compiled again
+  (cd "$PREV_DIR" && find . -type f -print0 | while IFS= read -r -d '' f; do
+    if cmp -s "$f" "$WORK_DIR/$f"; then cp -p "$f" "$WORK_DIR/$f"; else echo "[changed] ${f#./}"; fi
+  done)
+  echo "$PATCH_HASH" > "$PATCH_STAMP"
+fi
 
 cd "$WORK_DIR"
 if [ ! -f "build-switch2/build.ninja" ]; then

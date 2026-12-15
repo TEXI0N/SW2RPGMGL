@@ -6,6 +6,7 @@ if "%~1"=="" (
     echo or run: make-ftp-safe.bat "C:\path\to\GameFolder"
     echo.
     echo It makes a Switch-safe copy in a "switch-safe" folder next to each game.
+    echo The files only Windows needs are left out; to keep them: make-ftp-safe.bat /all "C:\path\to\GameFolder"
     pause
     exit /b 1
 )
@@ -26,6 +27,9 @@ exit /b %SW2_RC%
 # non-ASCII file is renamed to _jp_0001.png, _jp_0002.ogg, ... and listed in _jp_map.txt
 # (and www/_jp_map.txt for MV / MZ). Every engine reads the map at start, so the game
 # sees the original names. The original folder is not changed.
+#
+# The browser runtime MV / MZ games bring along for Windows (nw.dll and the files that belong to it,
+# 100-250 MB) is left out of the copy, unless /all is given. Such a copy does not start on a PC.
 
 $ErrorActionPreference = 'Stop'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
@@ -180,6 +184,46 @@ function Convert-Folder([string]$root) {
     return $converted
 }
 
+# The Windows runtime of MV / MZ games (NW.js, Electron). Only these names, and only in the folder the runtime is in.
+$RuntimeFiles = @(
+    'nw.dll', 'nw_elf.dll', 'node.dll', 'ffmpeg.dll', 'ffmpegsumo.dll', 'pdf.dll', 'libegl.dll',
+    'libglesv2.dll', 'd3dcompiler_43.dll', 'd3dcompiler_46.dll', 'd3dcompiler_47.dll', 'dxcompiler.dll',
+    'dxil.dll', 'vulkan-1.dll', 'vk_swiftshader.dll', 'vk_swiftshader_icd.json', 'icudtl.dat',
+    'natives_blob.bin', 'snapshot_blob.bin', 'v8_context_snapshot.bin', 'nw.pak', 'nw_100_percent.pak',
+    'nw_200_percent.pak', 'resources.pak', 'chrome_100_percent.pak', 'chrome_200_percent.pak', 'nwjc.exe',
+    'chromedriver.exe', 'notification_helper.exe', 'payload.exe', 'nacl_irt_x86_64.nexe',
+    'nacl_irt_x86_32.nexe', 'debug.log'
+)
+
+# Removes the runtime from the copy; returns the bytes saved
+function Remove-WindowsRuntime([string]$root) {
+    $saved = [long]0
+    foreach ($data in [IO.Directory]::GetFiles($root, 'icudtl.dat', [IO.SearchOption]::AllDirectories)) {
+        $dir = [IO.Path]::GetDirectoryName($data)
+        if (-not ([IO.File]::Exists((Join-Path $dir 'nw.dll')) -or [IO.File]::Exists((Join-Path $dir 'resources.pak')))) { continue }
+        $list = New-Object System.Collections.Generic.List[string]
+        foreach ($f in [IO.Directory]::GetFiles($dir)) {
+            $file = [IO.Path]::GetFileName($f).ToLowerInvariant()
+            if ($RuntimeFiles -contains $file) { $list.Add($f) }
+            # the browser's own licence list (several MB), not a small page of the game
+            elseif ($file -eq 'credits.html' -and (New-Object IO.FileInfo $f).Length -gt 500KB) { $list.Add($f) }
+        }
+        foreach ($sub in @('locales', '*.pak'), @('locales', '*.pak.info'), @('swiftshader', '*.dll'), @('pnacl', '*')) {
+            $subDir = Join-Path $dir $sub[0]
+            if ([IO.Directory]::Exists($subDir)) {
+                foreach ($f in [IO.Directory]::GetFiles($subDir, $sub[1], [IO.SearchOption]::AllDirectories)) { if (-not $list.Contains($f)) { $list.Add($f) } }
+            }
+        }
+        foreach ($f in $list) {
+            $info = New-Object IO.FileInfo $f
+            $saved += $info.Length
+            $info.IsReadOnly = $false
+            $info.Delete()
+        }
+    }
+    return $saved
+}
+
 function New-SwitchCopy([string]$path) {
     if (-not [IO.Directory]::Exists($path)) {
         Write-Host "[error] Not a folder: $path"
@@ -200,6 +244,8 @@ function New-SwitchCopy([string]$path) {
         [void][IO.Directory]::CreateDirectory($outRoot)
         & robocopy $src $dst /E /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "copying failed (robocopy code $LASTEXITCODE)" }
+        $saved = [long]0
+        if (-not $script:KeepAll) { $saved = Remove-WindowsRuntime $dst }
         $converted = Convert-Folder $dst
     } catch {
         Write-Host "[error] $($_.Exception.Message)"
@@ -217,6 +263,7 @@ function New-SwitchCopy([string]$path) {
     Write-Host ''
     Write-Host '==================================================================='
     Write-Host "  '$name': $converted file(s) renamed"
+    if ($saved -gt 0) { Write-Host ('  Left out {0:N0} MB of files only Windows needs (this copy does not start on a PC)' -f ($saved / 1MB)) }
     Write-Host "  Switch-safe copy: $dst"
     Write-Host '  Copy this folder to sdmc:/switch/SW2RPGMGL/games/'
     Write-Host '  (the original folder was not changed)'
@@ -225,7 +272,9 @@ function New-SwitchCopy([string]$path) {
 }
 
 $rc = 0
+$script:KeepAll = $args -contains '/all'
 foreach ($a in $args) {
+    if ($a -eq '/all') { continue }
     if (New-SwitchCopy $a) { $rc = 1 }
 }
 exit $rc

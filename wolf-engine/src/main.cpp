@@ -55,7 +55,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.12"
+#define SW2RPGMGL_VERSION "0.3.13"
 #endif
 
 namespace {
@@ -332,6 +332,7 @@ std::string resolveAtVPath(s32 dirfd, u32 pathPtr) {
 }
 
 void writeVfsStatToWasm(u32 bufPtr, const wolf::VfsStat& st) {
+  if (!wasmRange(bufPtr, 96)) return;
   memset(wasmPtr(bufPtr), 0, 96);
   uint32_t mode = st.isDir ? 0040777u : 0100666u;
   writeWasmU32(bufPtr + 0, st.dev);
@@ -2428,7 +2429,9 @@ void w2c_env_emscripten_sleep(struct w2c_env*, u32 ms) {
 u32 w2c_env_emscripten_sample_gamepad_data(struct w2c_env*) { return 0; }
 u32 w2c_env_emscripten_get_num_gamepads(struct w2c_env*) { return g_gamepadExposed ? 1 : 0; }
 u32 w2c_env_emscripten_get_gamepad_status(struct w2c_env*, u32 index, u32 ptr) {
-  if (!g_gamepadExposed || index != 0) return static_cast<u32>(-7);  // EMSCRIPTEN_RESULT_NO_DATA
+  if (!g_gamepadExposed || index != 0 || !wasmRange(ptr, wolfpad::EVENT_SIZE)) {
+    return static_cast<u32>(-7);  // EMSCRIPTEN_RESULT_NO_DATA
+  }
   if (!g_gamepadReadLogged) {
     g_gamepadReadLogged = true;
     logMsg("[input] runtime reads the gamepad");
@@ -2592,6 +2595,30 @@ u32 w2c_env_0x5F_syscall_chdir(struct w2c_env*, u32 pathP) {
 std::set<std::string> g_mapsSinceReset;
 bool g_mapSinceGameDat = false;
 
+// Loading a save brings back the key ban ("Ban Input") that was on when the game saved. Games made for WOLF 2
+// ban the keys, save from their save menu and allow them again afterwards; after loading, the save menu runs
+// again with every key banned and the game cannot be played (Mad Father). Like WOLF 2, a load lets the keys
+// work again: the engine reads the save, then CommonEvent.dat; at the end of that frame the ban is lifted.
+// The 16 "key allowed" flags are a global of BrowserWoditor 0.6.3.0's woditor.wasm.
+constexpr u32 KEY_ALLOWED_FLAGS = 4581420;
+u64 g_engineFrame = 0;
+u64 g_saveReadFrame = 0;
+bool g_allowKeysAfterFrame = false;
+
+void allowKeysAfterLoad() {
+  g_allowKeysAfterFrame = false;
+  if (!wasmRange(KEY_ALLOWED_FLAGS, 16)) return;
+  uint8_t* flags = wasmMem() + KEY_ALLOWED_FLAGS;
+  bool banned = false;
+  for (int i = 0; i < 16; i++) {
+    if (flags[i] > 1) return;  // not the flags (another woditor.wasm): leave memory alone
+    banned = banned || flags[i] == 0;
+  }
+  if (!banned) return;
+  memset(flags, 1, 16);
+  logMsg("[load] the save had the keys banned; they work again");
+}
+
 void noteGameFileOpen(const std::string& vpath) {
   if (!g_mainLoopFn) return;
   std::string low = vpath;
@@ -2599,6 +2626,11 @@ void noteGameFileOpen(const std::string& vpath) {
   if (low.size() > 6 && low.compare(low.size() - 6, 6, ".wolfx") == 0) low.resize(low.size() - 6);
   const size_t slash = low.find_last_of('/');
   const std::string name = slash == std::string::npos ? low : low.substr(slash + 1);
+  if (name.size() > 4 && name.compare(name.size() - 4, 4, ".sav") == 0 && name != "system.sav") {
+    g_saveReadFrame = g_engineFrame;
+  } else if (name == "commonevent.dat" && g_saveReadFrame > 0 && g_engineFrame - g_saveReadFrame <= 120) {
+    g_allowKeysAfterFrame = true;
+  }
   if (name.size() > 4 && name.compare(name.size() - 4, 4, ".mps") == 0) {
     g_mapsSinceReset.insert(name);
     g_mapSinceGameDat = true;
@@ -2756,6 +2788,7 @@ u32 w2c_env_0x5F_syscall_getdents64(struct w2c_env*, u32 fd, u32 dirp, u32 count
   u32 pos = 0;
   size_t idx = startIdx;
   for (; idx < endIdx; idx++) {
+    if (!wasmRange(dirp + pos, 280)) break;
     const auto& ent = d.dirEntries[idx];
     memset(wasmPtr(dirp + pos), 0, 280);
     writeWasmU64(dirp + pos + 0, ent.ino);
@@ -2895,6 +2928,7 @@ u32 w2c_wasi__snapshot__preview1_fd_close(struct w2c_wasi__snapshot__preview1*, 
 }
 
 u32 w2c_wasi__snapshot__preview1_fd_fdstat_get(struct w2c_wasi__snapshot__preview1*, u32 fd, u32 statP) {
+  if (!wasmRange(statP, 24)) return 21;
   memset(wasmPtr(statP), 0, 24);
   auto it = g_fds.find(static_cast<int>(fd));
   wasmMem()[statP] = (fd <= 2) ? 2 : ((it != g_fds.end() && it->second.isDir) ? 3 : 4);
@@ -2920,6 +2954,7 @@ u32 w2c_wasi__snapshot__preview1_environ_sizes_get(struct w2c_wasi__snapshot__pr
 u32 w2c_wasi__snapshot__preview1_environ_get(struct w2c_wasi__snapshot__preview1*, u32 environP, u32 bufP) {
   u32 off = 0, idx = 0;
   for (const auto& s : emscriptenEnvStrings()) {
+    if (!wasmRange(environP + idx * 4, 4) || !wasmRange(bufP + off, s.size() + 1)) return 21;
     writeWasmU32(environP + idx * 4, bufP + off);
     memcpy(wasmPtr(bufP + off), s.c_str(), s.size() + 1);
     off += static_cast<u32>(s.size() + 1);
@@ -2955,19 +2990,28 @@ u32 w2c_env_alcGetString(struct w2c_env*, u32, u32 param) {
 }
 u32 w2c_env_alGetError(struct w2c_env*) { return g_alCtx ? static_cast<u32>(alGetError()) : 0u; }
 void w2c_env_alGenBuffers(struct w2c_env*, u32 n, u32 ptr) {
-  if (g_alCtx) alGenBuffers(static_cast<ALsizei>(n), reinterpret_cast<ALuint*>(wasmPtr(ptr)));
+  if (g_alCtx && n > 0 && wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(ALuint))) {
+    alGenBuffers(static_cast<ALsizei>(n), reinterpret_cast<ALuint*>(wasmPtr(ptr)));
+  }
 }
 void w2c_env_alDeleteBuffers(struct w2c_env*, u32 n, u32 ptr) {
-  if (g_alCtx) alDeleteBuffers(static_cast<ALsizei>(n), reinterpret_cast<const ALuint*>(wasmPtr(ptr)));
+  if (g_alCtx && n > 0 && wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(ALuint))) {
+    alDeleteBuffers(static_cast<ALsizei>(n), reinterpret_cast<const ALuint*>(wasmPtr(ptr)));
+  }
 }
 void w2c_env_alGenSources(struct w2c_env*, u32 n, u32 ptr) {
-  if (g_alCtx) alGenSources(static_cast<ALsizei>(n), reinterpret_cast<ALuint*>(wasmPtr(ptr)));
+  if (g_alCtx && n > 0 && wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(ALuint))) {
+    alGenSources(static_cast<ALsizei>(n), reinterpret_cast<ALuint*>(wasmPtr(ptr)));
+  }
 }
 void w2c_env_alDeleteSources(struct w2c_env*, u32 n, u32 ptr) {
-  if (g_alCtx) alDeleteSources(static_cast<ALsizei>(n), reinterpret_cast<const ALuint*>(wasmPtr(ptr)));
+  if (g_alCtx && n > 0 && wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(ALuint))) {
+    alDeleteSources(static_cast<ALsizei>(n), reinterpret_cast<const ALuint*>(wasmPtr(ptr)));
+  }
 }
 void w2c_env_alBufferData(struct w2c_env*, u32 buf, u32 fmt, u32 dataP, u32 sz, u32 freq) {
   if (g_alCtx) {
+    if (dataP && !wasmRange(dataP, sz)) return;
     alBufferData(buf, static_cast<ALenum>(fmt), dataP ? wasmPtr(dataP) : nullptr,
                  static_cast<ALsizei>(sz), static_cast<ALsizei>(freq));
   }
@@ -2975,16 +3019,22 @@ void w2c_env_alBufferData(struct w2c_env*, u32 buf, u32 fmt, u32 dataP, u32 sz, 
 void w2c_env_alSourcePlay(struct w2c_env*, u32 src) { if (g_alCtx) alSourcePlay(src); }
 void w2c_env_alSourceStop(struct w2c_env*, u32 src) { if (g_alCtx) alSourceStop(src); }
 void w2c_env_alSourceQueueBuffers(struct w2c_env*, u32 src, u32 n, u32 ptr) {
-  if (g_alCtx) alSourceQueueBuffers(src, static_cast<ALsizei>(n), reinterpret_cast<const ALuint*>(wasmPtr(ptr)));
+  if (g_alCtx && n > 0 && wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(ALuint))) {
+    alSourceQueueBuffers(src, static_cast<ALsizei>(n), reinterpret_cast<const ALuint*>(wasmPtr(ptr)));
+  }
 }
 void w2c_env_alSourceUnqueueBuffers(struct w2c_env*, u32 src, u32 n, u32 ptr) {
-  if (g_alCtx) alSourceUnqueueBuffers(src, static_cast<ALsizei>(n), reinterpret_cast<ALuint*>(wasmPtr(ptr)));
+  if (g_alCtx && n > 0 && wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(ALuint))) {
+    alSourceUnqueueBuffers(src, static_cast<ALsizei>(n), reinterpret_cast<ALuint*>(wasmPtr(ptr)));
+  }
 }
 void w2c_env_alSourcef(struct w2c_env*, u32 src, u32 p, f32 v) {
   if (g_alCtx) alSourcef(src, static_cast<ALenum>(p), v);
 }
 void w2c_env_alSourcefv(struct w2c_env*, u32 src, u32 p, u32 ptr) {
-  if (g_alCtx) alSourcefv(src, static_cast<ALenum>(p), reinterpret_cast<const ALfloat*>(wasmPtr(ptr)));
+  if (g_alCtx && wasmRange(ptr, 3 * sizeof(ALfloat))) {
+    alSourcefv(src, static_cast<ALenum>(p), reinterpret_cast<const ALfloat*>(wasmPtr(ptr)));
+  }
 }
 void w2c_env_alSourcei(struct w2c_env*, u32 src, u32 p, u32 v) {
   if (g_alCtx) alSourcei(src, static_cast<ALenum>(p), static_cast<ALint>(v));
@@ -3033,8 +3083,37 @@ void w2c_env_glClear(struct w2c_env*, u32 mask) {
 }
 void w2c_env_glClearColor(struct w2c_env*, f32 r, f32 g, f32 b, f32 a) { glClearColor(r, g, b, a); }
 void w2c_env_glCompileShader(struct w2c_env*, u32 s) { glCompileShader(s); }
+static uint64_t glMinPixelBytes(u32 w, u32 h, u32 fmt, u32 type) {
+  if (w == 0 || h == 0) return 0;
+  uint64_t bpp = 1;
+  switch (type) {
+    case GL_UNSIGNED_SHORT:
+    case GL_SHORT:
+    case GL_HALF_FLOAT:
+      bpp = (fmt == GL_RGBA) ? 8 : (fmt == GL_RGB ? 6 : (fmt == GL_LUMINANCE_ALPHA || fmt == GL_RG ? 4 : 2));
+      break;
+    case GL_UNSIGNED_SHORT_5_6_5:
+    case GL_UNSIGNED_SHORT_4_4_4_4:
+    case GL_UNSIGNED_SHORT_5_5_5_1:
+      bpp = 2;
+      break;
+    case GL_UNSIGNED_INT:
+    case GL_INT:
+    case GL_FLOAT:
+      bpp = (fmt == GL_RGBA) ? 16 : (fmt == GL_RGB ? 12 : (fmt == GL_LUMINANCE_ALPHA || fmt == GL_RG ? 8 : 4));
+      break;
+    case GL_UNSIGNED_BYTE:
+    case GL_BYTE:
+    default:
+      bpp = (fmt == GL_RGBA) ? 4 : (fmt == GL_RGB ? 3 : (fmt == GL_LUMINANCE_ALPHA || fmt == GL_RG ? 2 : 1));
+      break;
+  }
+  return static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * bpp;
+}
+
 void w2c_env_glCompressedTexImage2D(struct w2c_env*, u32 target, u32 level, u32 ifmt,
                                     u32 w, u32 h, u32 border, u32 sz, u32 dataP) {
+  if (dataP && !wasmRange(dataP, sz)) return;
   glCompressedTexImage2D(target, static_cast<GLint>(level), ifmt, static_cast<GLsizei>(w),
                          static_cast<GLsizei>(h), static_cast<GLint>(border),
                          static_cast<GLsizei>(sz), dataP ? wasmPtr(dataP) : nullptr);
@@ -3061,10 +3140,12 @@ void w2c_env_glDeleteFramebuffers(struct w2c_env*, u32 n, u32 ptr) {
 }
 void w2c_env_glDeleteProgram(struct w2c_env*, u32 p) { glDeleteProgram(p); }
 void w2c_env_glDeleteRenderbuffers(struct w2c_env*, u32 n, u32 ptr) {
+  if (n == 0 || !wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(GLuint))) return;
   glDeleteRenderbuffers(static_cast<GLsizei>(n), reinterpret_cast<const GLuint*>(wasmPtr(ptr)));
 }
 void w2c_env_glDeleteShader(struct w2c_env*, u32 s) { glDeleteShader(s); }
 void w2c_env_glDeleteTextures(struct w2c_env*, u32 n, u32 ptr) {
+  if (n == 0 || !wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(GLuint))) return;
   glDeleteTextures(static_cast<GLsizei>(n), reinterpret_cast<const GLuint*>(wasmPtr(ptr)));
 }
 void w2c_env_glDepthFunc(struct w2c_env*, u32 fn) { glDepthFunc(fn); }
@@ -3076,6 +3157,10 @@ void w2c_env_glDrawArrays(struct w2c_env*, u32 mode, u32 first, u32 count) {
   glDrawArrays(mode, static_cast<GLint>(first), static_cast<GLsizei>(count));
 }
 void w2c_env_glDrawElements(struct w2c_env*, u32 mode, u32 count, u32 type, u32 indicesP) {
+  if (!g_wasmElemBuf) {
+    uint64_t idxSz = (type == GL_UNSIGNED_INT) ? 4 : (type == GL_UNSIGNED_SHORT ? 2 : 1);
+    if (!wasmRange(indicesP, static_cast<uint64_t>(count) * idxSz)) return;
+  }
   if (g_wasmFbo == 0) g_gameFrameDirty = true;
   const void* ptr = g_wasmElemBuf
       ? reinterpret_cast<const void*>(static_cast<uintptr_t>(indicesP))
@@ -3092,30 +3177,37 @@ void w2c_env_glFramebufferTexture2D(struct w2c_env*, u32 t, u32 att, u32 tt, u32
 }
 void w2c_env_glFrontFace(struct w2c_env*, u32 mode) { glFrontFace(mode); }
 void w2c_env_glGenFramebuffers(struct w2c_env*, u32 n, u32 ptr) {
+  if (n == 0 || !wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(GLuint))) return;
   glGenFramebuffers(static_cast<GLsizei>(n), reinterpret_cast<GLuint*>(wasmPtr(ptr)));
 }
 void w2c_env_glGenRenderbuffers(struct w2c_env*, u32 n, u32 ptr) {
+  if (n == 0 || !wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(GLuint))) return;
   glGenRenderbuffers(static_cast<GLsizei>(n), reinterpret_cast<GLuint*>(wasmPtr(ptr)));
 }
 void w2c_env_glGenTextures(struct w2c_env*, u32 n, u32 ptr) {
+  if (n == 0 || !wasmRange(ptr, static_cast<uint64_t>(n) * sizeof(GLuint))) return;
   glGenTextures(static_cast<GLsizei>(n), reinterpret_cast<GLuint*>(wasmPtr(ptr)));
 }
 u32 w2c_env_glGetAttribLocation(struct w2c_env*, u32 prog, u32 nameP) {
-  return static_cast<u32>(glGetAttribLocation(prog, reinterpret_cast<const GLchar*>(wasmPtr(nameP))));
+  std::string name = wasmCStr(nameP);
+  return static_cast<u32>(glGetAttribLocation(prog, name.c_str()));
 }
 void w2c_env_glGetIntegerv(struct w2c_env*, u32 pname, u32 outP) {
   if (pname == GL_FRAMEBUFFER_BINDING) {
     writeWasmI32(outP, static_cast<int32_t>(g_wasmFbo));
     return;
   }
+  if (!wasmRange(outP, 4 * sizeof(GLint)) && !wasmRange(outP, sizeof(GLint))) return;
   glGetIntegerv(pname, reinterpret_cast<GLint*>(wasmPtr(outP)));
 }
 void w2c_env_glGetShaderInfoLog(struct w2c_env*, u32 s, u32 maxLen, u32 lenP, u32 logP) {
+  if (!wasmRange(logP, maxLen) || (lenP && !wasmRange(lenP, sizeof(GLsizei)))) return;
   glGetShaderInfoLog(s, static_cast<GLsizei>(maxLen),
                      lenP ? reinterpret_cast<GLsizei*>(wasmPtr(lenP)) : nullptr,
                      reinterpret_cast<GLchar*>(wasmPtr(logP)));
 }
 void w2c_env_glGetShaderiv(struct w2c_env*, u32 s, u32 pname, u32 outP) {
+  if (!wasmRange(outP, sizeof(GLint))) return;
   glGetShaderiv(s, pname, reinterpret_cast<GLint*>(wasmPtr(outP)));
 }
 u32 w2c_env_glGetString(struct w2c_env*, u32 name) {
@@ -3123,13 +3215,15 @@ u32 w2c_env_glGetString(struct w2c_env*, u32 name) {
   return staticWasmStr(s ? s : "");
 }
 u32 w2c_env_glGetUniformLocation(struct w2c_env*, u32 prog, u32 nameP) {
-  return static_cast<u32>(glGetUniformLocation(prog, reinterpret_cast<const GLchar*>(wasmPtr(nameP))));
+  std::string name = wasmCStr(nameP);
+  return static_cast<u32>(glGetUniformLocation(prog, name.c_str()));
 }
 void w2c_env_glLinkProgram(struct w2c_env*, u32 p) { glLinkProgram(p); }
 void w2c_env_glPixelStorei(struct w2c_env*, u32 pname, u32 param) {
   glPixelStorei(pname, static_cast<GLint>(param));
 }
 void w2c_env_glReadPixels(struct w2c_env*, u32 x, u32 y, u32 w, u32 h, u32 fmt, u32 type, u32 pixP) {
+  if (pixP && !wasmRange(pixP, glMinPixelBytes(w, h, fmt, type))) return;
   glReadPixels(static_cast<GLint>(x), static_cast<GLint>(y), static_cast<GLsizei>(w),
                static_cast<GLsizei>(h), fmt, type, pixP ? wasmPtr(pixP) : nullptr);
 }
@@ -3138,15 +3232,32 @@ void w2c_env_glRenderbufferStorage(struct w2c_env*, u32 t, u32 ifmt, u32 w, u32 
   glRenderbufferStorage(t, ifmt, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
 }
 void w2c_env_glShaderSource(struct w2c_env*, u32 s, u32 count, u32 strPtrArray, u32 lenArray) {
-  std::vector<const GLchar*> ptrs(count);
-  for (u32 i = 0; i < count; i++) {
-    ptrs[i] = reinterpret_cast<const GLchar*>(wasmPtr(readWasmU32(strPtrArray + i * 4)));
-  }
+  if (count == 0 || count > 4096 || !wasmRange(strPtrArray, static_cast<uint64_t>(count) * 4)) return;
+  if (lenArray && !wasmRange(lenArray, static_cast<uint64_t>(count) * sizeof(GLint))) return;
   const GLint* lens = lenArray ? reinterpret_cast<const GLint*>(wasmPtr(lenArray)) : nullptr;
+  std::vector<std::string> safeStrs;
+  std::vector<const GLchar*> ptrs(count);
+  if (!lens) safeStrs.resize(count);
+  for (u32 i = 0; i < count; i++) {
+    u32 sp = readWasmU32(strPtrArray + i * 4);
+    if (lens && lens[i] >= 0) {
+      if (!wasmRange(sp, static_cast<uint64_t>(lens[i]))) return;
+      ptrs[i] = reinterpret_cast<const GLchar*>(wasmPtr(sp));
+    } else {
+      if (!lens) {
+        safeStrs[i] = wasmCStr(sp);
+        ptrs[i] = safeStrs[i].c_str();
+      } else {
+        if (!wasmRange(sp, 1)) return;
+        ptrs[i] = reinterpret_cast<const GLchar*>(wasmPtr(sp));
+      }
+    }
+  }
   glShaderSource(s, static_cast<GLsizei>(count), ptrs.data(), lens);
 }
 void w2c_env_glTexImage2D(struct w2c_env*, u32 target, u32 lvl, u32 ifmt, u32 w, u32 h,
                           u32 border, u32 fmt, u32 type, u32 pixP) {
+  if (pixP && !wasmRange(pixP, glMinPixelBytes(w, h, fmt, type))) return;
   glTexImage2D(target, static_cast<GLint>(lvl), static_cast<GLint>(ifmt),
                static_cast<GLsizei>(w), static_cast<GLsizei>(h), static_cast<GLint>(border),
                fmt, type, pixP ? wasmPtr(pixP) : nullptr);
@@ -3154,6 +3265,7 @@ void w2c_env_glTexImage2D(struct w2c_env*, u32 target, u32 lvl, u32 ifmt, u32 w,
 void w2c_env_glTexParameteri(struct w2c_env*, u32 t, u32 p, u32 v) { glTexParameteri(t, p, static_cast<GLint>(v)); }
 void w2c_env_glTexSubImage2D(struct w2c_env*, u32 target, u32 lvl, u32 xo, u32 yo,
                              u32 w, u32 h, u32 fmt, u32 type, u32 pixP) {
+  if (pixP && !wasmRange(pixP, glMinPixelBytes(w, h, fmt, type))) return;
   glTexSubImage2D(target, static_cast<GLint>(lvl), static_cast<GLint>(xo), static_cast<GLint>(yo),
                   static_cast<GLsizei>(w), static_cast<GLsizei>(h), fmt, type,
                   pixP ? wasmPtr(pixP) : nullptr);
@@ -3161,19 +3273,23 @@ void w2c_env_glTexSubImage2D(struct w2c_env*, u32 target, u32 lvl, u32 xo, u32 y
 void w2c_env_glUniform1f(struct w2c_env*, u32 loc, f32 v0) { glUniform1f(static_cast<GLint>(loc), v0); }
 void w2c_env_glUniform1i(struct w2c_env*, u32 loc, u32 v0) { glUniform1i(static_cast<GLint>(loc), static_cast<GLint>(v0)); }
 void w2c_env_glUniform2fv(struct w2c_env*, u32 loc, u32 cnt, u32 ptr) {
+  if (cnt == 0 || !wasmRange(ptr, static_cast<uint64_t>(cnt) * 2 * sizeof(GLfloat))) return;
   glUniform2fv(static_cast<GLint>(loc), static_cast<GLsizei>(cnt), reinterpret_cast<const GLfloat*>(wasmPtr(ptr)));
 }
 void w2c_env_glUniform3fv(struct w2c_env*, u32 loc, u32 cnt, u32 ptr) {
+  if (cnt == 0 || !wasmRange(ptr, static_cast<uint64_t>(cnt) * 3 * sizeof(GLfloat))) return;
   glUniform3fv(static_cast<GLint>(loc), static_cast<GLsizei>(cnt), reinterpret_cast<const GLfloat*>(wasmPtr(ptr)));
 }
 void w2c_env_glUniform4f(struct w2c_env*, u32 loc, f32 x, f32 y, f32 z, f32 w) {
   glUniform4f(static_cast<GLint>(loc), x, y, z, w);
 }
 void w2c_env_glUniform4fv(struct w2c_env*, u32 loc, u32 cnt, u32 ptr) {
+  if (cnt == 0 || !wasmRange(ptr, static_cast<uint64_t>(cnt) * 4 * sizeof(GLfloat))) return;
   glUniform4fv(static_cast<GLint>(loc), static_cast<GLsizei>(cnt), reinterpret_cast<const GLfloat*>(wasmPtr(ptr)));
 }
 void w2c_env_glUseProgram(struct w2c_env*, u32 p) { glUseProgram(p); }
 void w2c_env_glVertexAttribPointer(struct w2c_env*, u32 idx, u32 sz, u32 type, u32 norm, u32 stride, u32 ptr) {
+  if (!g_wasmArrayBuf && !wasmRange(ptr, 4)) return;
   const void* hostPtr = g_wasmArrayBuf
       ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr))
       : reinterpret_cast<const void*>(wasmPtr(ptr));
@@ -3185,7 +3301,12 @@ void w2c_env_glViewport(struct w2c_env*, u32 x, u32 y, u32 w, u32 h) {
 }
 
 // --- Emscripten C++ Exception & SjLj Runtime ---
+inline bool validExcHeader(u32 excPtr) {
+  return excPtr >= 24 && wasmRange(excPtr - 24, 24);
+}
+
 static void excInitHeader(u32 excPtr, u32 type, u32 destructor) {
+  if (!validExcHeader(excPtr)) return;
   u32 p = excPtr - 24;
   writeWasmU32(p + 16, 0);
   writeWasmU32(p + 4, type);
@@ -3196,7 +3317,7 @@ static void excInitHeader(u32 excPtr, u32 type, u32 destructor) {
 
 static u32 findMatchingCatchImpl(const u32* types, size_t n) {
   u32 thrown = g_excLast;
-  if (!thrown) { w2c_woditor_0x5Femscripten_tempret_set(&g_inst, 0); return 0; }
+  if (!thrown || !validExcHeader(thrown)) { w2c_woditor_0x5Femscripten_tempret_set(&g_inst, 0); return 0; }
   u32 p = thrown - 24;
   writeWasmU32(p + 16, thrown);
   u32 thrownType = readWasmU32(p + 4);
@@ -3216,6 +3337,7 @@ static u32 findMatchingCatchImpl(const u32* types, size_t n) {
 u32 w2c_env_llvm_eh_typeid_for(struct w2c_env*, u32 t) { return t; }
 
 void w2c_env_0x5F_cxa_throw(struct w2c_env*, u32 ptr, u32 type, u32 destructor) {
+  if (!validExcHeader(ptr)) unwindOrJump(JMP_EXIT);
   std::string rttiName = type ? wasmCStr(readWasmU32(type + 4)) : "(null)";
   logMsg("[__cxa_throw] ptr=%u type=%s jmpDepth=%d", ptr, rttiName.c_str(), g_jmpDepth);
   excInitHeader(ptr, type, destructor);
@@ -3228,6 +3350,7 @@ void w2c_env_0x5F_cxa_throw(struct w2c_env*, u32 ptr, u32 type, u32 destructor) 
 void w2c_env_0x5F_cxa_rethrow(struct w2c_env*) {
   if (g_excCaught.empty()) unwindOrJump(JMP_EXIT);
   u32 ptr = g_excCaught.back();
+  if (!validExcHeader(ptr)) unwindOrJump(JMP_EXIT);
   u32 p = ptr - 24;
   wasmMem()[p + 13] = 1;
   wasmMem()[p + 12] = 0;
@@ -3250,6 +3373,7 @@ u32 w2c_env_0x5F_cxa_find_matching_catch_4(struct w2c_env*, u32 a0, u32 a1) {
 }
 
 u32 w2c_env_0x5F_cxa_begin_catch(struct w2c_env*, u32 ptr) {
+  if (!validExcHeader(ptr)) return 0;
   u32 p = ptr - 24;
   if (!wasmMem()[p + 12]) {
     wasmMem()[p + 12] = 1;
@@ -3487,7 +3611,9 @@ int main(int argc, char* argv[]) {
 
     int frameJmp = setjmp(g_topJmp);
     if (frameJmp == 0) {
+      ++g_engineFrame;
       w2c_woditor_dynCall_v(&g_inst, g_mainLoopFn);
+      if (g_allowKeysAfterFrame) allowKeysAfterLoad();
     } else {
       logMsg("[wasm2c] Frame loop exited via jump (%d)", frameJmp);
       break;

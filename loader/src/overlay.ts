@@ -1,43 +1,22 @@
 /**
  * Switch 2 in-game Quick Overlay Menu (Minus button) + optional FPS/Memory HUD.
  */
-import { FILTER_LABELS, type BrowserHost, type DisplayMode, type FilterMode } from './browser-host';
+import type { BrowserHost, FilterMode } from './browser-host';
 import type { GameEntry } from './games';
 import type { InputBridge } from './input';
-import { getSwitch, log } from './log';
-import { drawPointerArrow, nextStickMouseMode, releaseStickMouse, renderPointerPixi, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse } from './stick-mouse';
+import { getSwitch } from './log';
 import { uiScale } from './output-size';
-import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode, type PerfHudSnapshot } from './perf-hud';
-import { edgeKeys, createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys, renderOver } from './quick-menu-ui';
+import { drawMinusHoldHint, drawPerfHud, type PerfHudSnapshot } from './perf-hud';
+import { createQuickMenu } from './quick-menu';
+import { createScreenOverlay, renderOver } from './quick-menu-ui';
+import { drawPointerArrow, renderPointerPixi, stickMouse } from './stick-mouse';
 
 export interface OverlayController {
   isOpen(): boolean;
   tickAndDraw(): void;
 }
 
-const DISPLAY_MODES: DisplayMode[] = ['fit', 'pixel', 'stretch'];
 const FILTER_MODES: FilterMode[] = ['auto', 'nearest', 'bilinear', 'trilinear', 'bicubic'];
-
-function relaunchLoader(returnNroPath?: string | null): void {
-  const sw = getSwitch();
-  try {
-    if (returnNroPath && typeof sw?.Application === 'function') {
-      log(`[overlay] returning to launcher NRO -> ${returnNroPath}`);
-      const app = new sw.Application(returnNroPath);
-      app.launch();
-      return;
-    }
-    const selfApp = sw?.Application?.self;
-    if (selfApp && typeof selfApp.launch === 'function') {
-      log('[overlay] relaunching SW2RPGMGL -> Game Select');
-      selfApp.launch();
-      return;
-    }
-  } catch (err) {
-    log(`[overlay] launcher handoff failed (${String(err)}), falling back to exit()`);
-  }
-  sw?.exit();
-}
 
 export function createOverlay(
   host: BrowserHost,
@@ -45,14 +24,19 @@ export function createOverlay(
   game: GameEntry,
   returnNroPath?: string | null,
 ): OverlayController {
-  let open = false;
-  let hudMode: HudMode = 'off';
-  let selected = 0;
-
-  let page: 'main' | 'controls' = 'main';
-  const controls = createControlsPage(game.gameDir, log);
-  // keys held when the menu opened (or on the last frame) do nothing until released
-  let prevKeys = { up: true, down: true, left: true, right: true, a: true, b: true, x: true };
+  const menu = createQuickMenu({
+    engine: 'MV', runtime: globalThis as any, host, input, game, returnNroPath,
+    filterModes: FILTER_MODES,
+    hint: 'A: Confirm  •  B / Minus: Resume  •  X: Menu  •  Y: Dash  •  ZL/ZR: Plugin Hotkeys',
+    accent: '#5c7cfa',
+    highlight: 'rgba(92, 124, 250, 0.32)',
+    onClose: () => host.markLetterboxDirty(),
+    onHudMode: (mode) => {
+      (globalThis as any).__drHudMode = mode;
+      lastGlKey = '';
+      host.markLetterboxDirty();
+    },
+  });
 
   // Rolling FPS counter (for Basic HUD & fallback)
   let fpsFrames = 0;
@@ -89,8 +73,8 @@ export function createOverlay(
       backend: isGl ? 'WebGL2' : (host.isDirectGpu() ? '2D GPU' : '2D'),
       // __drPerfStats is only refreshed while the Pro HUD is active; Basic must use the live counter or it
       // shows the last Pro value frozen after switching Pro -> Basic.
-      fps: hudMode === 'pro' ? (st?.fps ?? fpsDisplay) : fpsDisplay,
-      frameMs: hudMode === 'pro' && st?.frameMs ? st.frameMs : (fpsDisplay > 0 ? 1000 / fpsDisplay : 16.7),
+      fps: menu.hudMode() === 'pro' ? (st?.fps ?? fpsDisplay) : fpsDisplay,
+      frameMs: menu.hudMode() === 'pro' && st?.frameMs ? st.frameMs : (fpsDisplay > 0 ? 1000 / fpsDisplay : 16.7),
       updateMs: st?.updateMs,
       renderMs: st?.renderMs,
       ticksPerFrame: st?.ticksPerFrame,
@@ -110,8 +94,8 @@ export function createOverlay(
   }
 
   function drawHud(ctx: any, ui = 1) {
-    if (hudMode === 'off') return;
-    drawPerfHud(ctx, hudMode, buildHudSnapshot(), ui);
+    if (menu.hudMode() === 'off') return;
+    drawPerfHud(ctx, menu.hudMode(), buildHudSnapshot(), ui);
   }
 
   // The HUD only occupies the top-left corner, so it is rasterized into a small cached canvas that is
@@ -125,7 +109,7 @@ export function createOverlay(
   let hudKey = '';
 
   function hudContentKey(): string {
-    if (hudMode === 'pro') {
+    if (menu.hudMode() === 'pro') {
       const now = performance.now();
       if (now - lastProHudDrawMs >= 250) {
         lastProHudDrawMs = now;
@@ -138,7 +122,7 @@ export function createOverlay(
 
   /** Returns the cached HUD canvas (at `ui` pixels per 720p unit), redrawn only when its content changed. */
   function renderHudCached(ui: number): { canvas: any; changed: boolean } | null {
-    if (hudMode === 'off' || typeof OffscreenCanvas === 'undefined') return null;
+    if (menu.hudMode() === 'off' || typeof OffscreenCanvas === 'undefined') return null;
     const w = Math.ceil(HUD_MAX_W * ui);
     const h = Math.ceil(HUD_MAX_H * ui);
     if (!hudCanvas || hudCanvas.width !== w || hudCanvas.height !== h) {
@@ -153,105 +137,6 @@ export function createOverlay(
     hudCtx.clearRect(0, 0, hudCanvas.width, hudCanvas.height);
     drawHud(hudCtx, ui);
     return { canvas: hudCanvas, changed: true };
-  }
-
-  function setOpen(next: boolean) {
-    if (open === next) return;
-    open = next;
-    input.setOverlayOpen(open);
-    page = 'main';
-    if (open) {
-      prevKeys = { up: true, down: true, left: true, right: true, a: true, b: true, x: true };
-    } else {
-      host.markLetterboxDirty();
-    }
-  }
-
-  function items() {
-    return [
-      { label: 'Resume Game', run: () => { setOpen(false); } },
-      {
-        label: `Display Mode: ${host.getDisplayMode().toUpperCase()}`,
-        run: () => {
-          const idx = (DISPLAY_MODES.indexOf(host.getDisplayMode()) + 1) % DISPLAY_MODES.length;
-          host.setDisplayMode(DISPLAY_MODES[idx]);
-          log(`[overlay] displayMode -> ${DISPLAY_MODES[idx]}`);
-        },
-      },
-      {
-        label: `Scaling Filter: ${FILTER_LABELS[host.getFilterMode()]}`,
-        run: () => {
-          const idx = (FILTER_MODES.indexOf(host.getFilterMode()) + 1) % FILTER_MODES.length;
-          host.setFilterMode(FILTER_MODES[idx]);
-          log(`[overlay] filterMode -> ${FILTER_MODES[idx]}`);
-        },
-      },
-      {
-        label: `Input: ${STICK_MOUSE_LABELS[stickMouse.mode]}`,
-        run: () => {
-          releaseStickMouse(stickMouse, (globalThis as any).TouchInput);
-          stickMouse.mode = nextStickMouseMode(stickMouse.mode);
-          saveStickMouseSettings(game.gameDir, stickMouse, log);
-          log(`[overlay] input -> ${STICK_MOUSE_LABELS[stickMouse.mode]}`);
-        },
-      },
-      {
-        label: 'Controls…',
-        run: () => {
-          page = 'controls';
-          controls.reset();
-        },
-      },
-      {
-        label: `Performance HUD: ${HUD_MODE_LABELS[hudMode]}`,
-        run: () => {
-          hudMode = nextHudMode(hudMode);
-          (globalThis as any).__drHudMode = hudMode;
-          lastGlKey = '';
-          host.markLetterboxDirty();
-        },
-      },
-      {
-        label: 'Run Garbage Collector (gc)',
-        run: () => {
-          try { (globalThis as any).gc?.(); log('[overlay] manual gc() triggered'); } catch { /* ignore */ }
-        },
-      },
-      {
-        label: 'Return to Game Select',
-        run: () => {
-          relaunchLoader(returnNroPath);
-        },
-      },
-      {
-        label: 'Exit to hbmenu (kaiHEN)',
-        run: () => {
-          log('[overlay] clean exit requested');
-          getSwitch()?.exit();
-        },
-      },
-    ];
-  }
-
-  /** ui: canvas pixels per 720p unit (the screen canvas: uiScale; the game canvas in WebGL: gameCanvasUiScale). */
-  function drawMenu(ctx: any, ui: number) {
-    const w = ctx.canvas?.width || 1280;
-    const h = ctx.canvas?.height || 720;
-    const accent = '#5c7cfa';
-    const highlight = 'rgba(92, 124, 250, 0.32)';
-    if (page === 'controls') {
-      drawQuickMenuPanel(ctx, w, h, ui, controls.panel(accent, highlight));
-      return;
-    }
-    drawQuickMenuPanel(ctx, w, h, ui, {
-      title: `${game.title} - Switch 2 (MV)`,
-      hint: 'A: Confirm  •  B / Minus: Resume  •  X: Menu  •  Y: Dash  •  ZL/ZR: Plugin Hotkeys',
-      rows: items().map((it) => it.label),
-      selected,
-      footer: `Saves: ${game.saveDir}/`,
-      accent,
-      highlight,
-    });
   }
 
   // WebGL games: the menu and the hold hint are drawn at screen resolution and shown over the whole screen
@@ -297,7 +182,7 @@ export function createOverlay(
   }
 
   return {
-    isOpen: () => open,
+    isOpen: () => menu.isOpen(),
     tickAndDraw() {
       const ctx = host.getScreenContext();
       const gl = !ctx ? host.getWebGLContext() : null;
@@ -305,27 +190,9 @@ export function createOverlay(
 
       updateFpsCounter();
 
-      if (input.isMinusJustPressed()) {
-        setOpen(!open);
-        selected = 0;
-      }
-
-      if (open) {
-        const held = readMenuKeys(input.pollGamepadRaw());
-        const k = edgeKeys(held, prevKeys);
-        prevKeys = held;
-        if (page === 'controls') {
-          if (controls.handle(k) === 'back') page = 'main';
-        } else {
-          const list = items();
-          if (k.up) selected = (selected + list.length - 1) % list.length;
-          if (k.down) selected = (selected + 1) % list.length;
-          if (k.b) { setOpen(false); }
-          else if (k.a) list[selected]?.run();
-        }
-      } else {
-        prevKeys = { up: false, down: false, left: false, right: false, a: false, b: false, x: false };
-      }
+      if (input.isMinusJustPressed()) menu.toggle();
+      menu.handleInput();
+      const open = menu.isOpen();
 
       const holdProgress = open ? 0 : input.getMinusHoldProgress();
       if (ctx) {
@@ -339,8 +206,8 @@ export function createOverlay(
           drawMinusHoldHint(ctx, ctx.canvas?.width || 1280, ctx.canvas?.height || 720, holdProgress, uiScale(ctx.canvas));
         }
         if (open) {
-          drawMenu(ctx, uiScale(ctx.canvas));
-        } else if (hudMode !== 'off') {
+          menu.draw(ctx, ctx.canvas?.width || 1280, ctx.canvas?.height || 720, uiScale(ctx.canvas));
+        } else if (menu.hudMode() !== 'off') {
           const ui = uiScale(ctx.canvas);
           const cached = renderHudCached(ui);
           if (cached) {
@@ -379,7 +246,7 @@ export function createOverlay(
         }
         return;
       }
-      if (!open && hudMode === 'off') {
+      if (!open && menu.hudMode() === 'off') {
         lastGlKey = '';
         return;
       }
@@ -396,8 +263,7 @@ export function createOverlay(
         return;
       }
 
-      const key = `menu|${page}|${selected}|${controls.key()}|${host.getDisplayMode()}|${host.getFilterMode()}|${hudMode}|${stickMouse.mode}`;
-      renderScreenOverlay(renderer, gw, gh, key, (c, ui) => drawMenu(c, ui));
+      renderScreenOverlay(renderer, gw, gh, menu.key(), (c, ui) => menu.draw(c, c.canvas.width, c.canvas.height, ui));
     },
   };
 }

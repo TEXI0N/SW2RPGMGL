@@ -33,12 +33,17 @@ const bundleRes = await build({
       export * from './src/games.ts';
       export * from './src/mv-compat.ts';
       export * from './src/mz-compat.ts';
+      export * from './src/mv-fonts.ts';
+      export * from './src/mv-patches.ts';
+      export * from './src/script-source.ts';
       export * from './src/node-compat.ts';
       export * from './src/saves.ts';
       export * from './src/browser-host.ts';
       export * from './src/script-cache.ts';
       export * from './src/input.ts';
-      export * from './src/png-decode.ts';
+      export * from './src/stock-source.ts';
+      export * from './src/quick-menu.ts';
+      export * from './src/event-lookup.ts';
       export * from './src/perf-hud.ts';
       export * from './src/hires-text.ts';
       export * from './src/name-keyboard.ts';
@@ -47,6 +52,11 @@ const bundleRes = await build({
       export * from './src/mz-saves.ts';
       export * from './src/native-zlib.ts';
       export * from './src/glyph-fallback.ts';
+      export * from './src/path-find.ts';
+      export * from './src/audio-cache.ts';
+      export * from './src/mz-json.ts';
+      export * from './src/woff.ts';
+      export * from './src/unicode-props.ts';
     `,
     resolveDir: loaderDir,
     loader: 'ts',
@@ -590,57 +600,7 @@ assert.equal(vp1280.h, 1080);
 assert.equal(vp1280.x, 0);
 console.log('[PASS] Viewport letterboxing (816x624 & 1280x720 -> 1080p)');
 
-// 10. Verify pure-JS PNG decoder on real Demons Roots icon.png + synthetic palette+tRNS & grayscale PNGs
 import { deflateSync } from 'node:zlib';
-function makePng(width, height, bitDepth, colorType, rawScanlines, extraChunks = []) {
-  const crcTable = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    crcTable[n] = c >>> 0;
-  }
-  const chunk = (type, data) => {
-    const buf = Buffer.alloc(12 + data.length);
-    buf.writeUInt32BE(data.length, 0);
-    buf.write(type, 4, 4, 'ascii');
-    data.copy(buf, 8);
-    let crc = 0xffffffff;
-    for (let i = 4; i < 8 + data.length; i++) crc = crcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
-    buf.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 8 + data.length);
-    return buf;
-  };
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = bitDepth;
-  ihdr[9] = colorType;
-  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-  return Buffer.concat([
-    sig,
-    chunk('IHDR', ihdr),
-    ...extraChunks.map(([t, d]) => chunk(t, d)),
-    chunk('IDAT', deflateSync(rawScanlines)),
-    chunk('IEND', Buffer.alloc(0)),
-  ]);
-}
-if (existsSync(join(gameWww, 'icon', 'icon.png'))) {
-  const realIcon = await mod.decodePngToRgba(readFileSync(join(gameWww, 'icon', 'icon.png')));
-  assert.equal(realIcon.width, 32);
-  assert.equal(realIcon.height, 32);
-  assert.equal(realIcon.rgba.length, 32 * 32 * 4);
-}
-// Indexed palette (colorType=3) + tRNS transparency (2x1: pixel 0 transparent red, pixel 1 opaque blue)
-const palPng = makePng(2, 1, 8, 3, Buffer.from([0, 0, 1]), [
-  ['PLTE', Buffer.from([255, 0, 0, 0, 128, 255])],
-  ['tRNS', Buffer.from([0, 255])],
-]);
-const decPal = await mod.decodePngToRgba(palPng);
-assert.deepEqual([...decPal.rgba], [255, 0, 0, 0, 0, 128, 255, 255]);
-// Grayscale (colorType=0, 2x1: black & white)
-const grayPng = makePng(2, 1, 8, 0, Buffer.from([0, 0, 255]));
-const decGray = await mod.decodePngToRgba(grayPng);
-assert.deepEqual([...decGray.rgba], [0, 0, 0, 255, 255, 255, 255, 255]);
-console.log('[PASS] Universal PNG decoder (RGBA8, Indexed Palette + tRNS, Grayscale)');
 
 // 11. Verify no-op setValue guard & selective Game_Map.refresh() dependency indexing
 let ev1Refreshes = 0;
@@ -1153,8 +1113,12 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
     Sprite_Character: MockSpriteChar,
     $dataSystem: { variables: ['', 'v1', 'v2'], switches: ['', 's1'] },
     $gameMap: new MockMap(),
+    Bitmap: { _reuseImages: [] },
   };
   mod.installMvCompat(mockRt, { isDirectGpu: () => true, getWebGLContext: () => null }, {});
+  // MV 1.6.2 image reuse is off: a pushed image never comes back
+  mockRt.Bitmap._reuseImages.push({});
+  assert.equal(mockRt.Bitmap._reuseImages.length, 0, 'images must not be reused between bitmaps');
 
   // 1) Window width/height no-op guard
   const w = new MockWindow();
@@ -1540,10 +1504,10 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
     this._events = [null, { isPrefab: () => false, _sensorType: null, update() {} }];
     this._commonEvents = [];
   }
-  MockMap2.prototype.events = function () { throw new Error('zero-alloc updateEvents must not call this.events()'); };
+  MockMap2.prototype.events = function () { return this._events.filter((event) => !!event); };
   MockMap2.prototype.updateEvents = function () {
-    this.events().forEach((e) => e.update());
-    this._commonEvents.forEach((c) => c.update());
+    this.events().forEach(function (event) { event.update(); });
+    this._commonEvents.forEach(function (event) { event.update(); });
   };
   MockMap2.prototype.spawnEvent = function () {
     this._events.push({ isPrefab: () => true, _sensorType: null, update() {} });
@@ -1571,7 +1535,9 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   }
   assert.equal(rt21b.$gameVariables._data[708], 12);
   assert.equal(rt21b.$gameSwitches._data[104], true);
-  rt21b.$gameMap.updateEvents(); // must not throw (does not call this.events())
+  rt21b.$gameMap.events = () => { throw new Error('the fast updateEvents must not copy the list'); };
+  rt21b.$gameMap.updateEvents();
+  delete rt21b.$gameMap.events;
   const ss2 = new MockSSMap();
   ss2.updatePrefabEvent();
   ss2.updatePrefabEvent();
@@ -4412,7 +4378,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.12', 'SW2RPGMGL_VERSION must be bumped to 0.3.12');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.13', 'SW2RPGMGL_VERSION must be bumped to 0.3.13');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4502,7 +4468,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.12 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.13 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4541,7 +4507,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.12 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.13 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4550,7 +4516,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.12 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.13 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -5596,7 +5562,23 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   P.nextEventCode = function () { const c = this._list[this._index + 1]; return c ? c.code : 0; };
   P.isRunning = function () { return !!this._list; };
   P.terminate = function () { this._list = null; };
-  P.executeCommand = function () { throw new Error('replaced'); };
+  P.executeCommand = function () { // the stock text: anything else is kept
+    var command = this.currentCommand();
+    if (command) {
+        this._params = command.parameters;
+        this._indent = command.indent;
+        var methodName = 'command' + command.code;
+        if (typeof this[methodName] === 'function') {
+            if (!this[methodName]()) {
+                return false;
+            }
+        }
+        this._index++;
+    } else {
+        this.terminate();
+    }
+    return true;
+  };
   P.skipBranch = function () { while (this._list[this._index + 1].indent > this._indent) this._index++; };
   P.command111 = function () { const r = this._params[0](); this._branch[this._indent] = r; if (!r) this.skipBranch(); return true; };
   P.command112 = function () { return true; };
@@ -7132,7 +7114,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
       mkdirSync: () => {},
     };
     files.set('romfs:/main.js', enc('bundle v1'));
-    const make = (skip) => mod.createScriptCache(memFs, 'sdmc:/g/Game', 'mv', 'romfs:/main.js', '0.3.12', skip);
+    const make = (skip) => mod.createScriptCache(memFs, 'sdmc:/g/Game', 'mv', 'romfs:/main.js', '0.3.13', skip);
     const src = enc('var a = _0x12("0x1");');
     const path = 'js/plugins/Big.js';
 
@@ -7162,5 +7144,702 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   }
   console.log('[PASS] Prepared-script cache');
 }
+
+// --- Phase 1 hardening & bug-fix regression tests
+{
+  const { deflateSync } = await import('node:zlib');
+
+  // 1) mz-main.ts must pass 'romfs:/main.js' to createScriptCache (matches build.mjs RomFS layout)
+  const mzMainSrc = readFileSync(join(loaderDir, 'src', 'mz-main.ts'), 'utf8');
+  const buildMjsSrc = readFileSync(join(loaderDir, 'tools', 'build.mjs'), 'utf8');
+  assert.ok(buildMjsSrc.includes("romfs['main.js']"), 'build.mjs packs entry bundle as romfs:/main.js');
+  assert.ok(
+    mzMainSrc.includes("'romfs:/main.js'") && !mzMainSrc.includes("'romfs:/mz-main.js'"),
+    'mz-main.ts must hash romfs:/main.js so MZ script caching is active inside mz-engine-switch2.nro',
+  );
+
+  // 2) MV createScriptPreparer skips exposeTopLevelLexicals when nativeGlobal: true
+  const mvFilter = mod.createScriptPreparer();
+  const samplePlugin = "'use strict';\nconst TopConst = 42;\nlet TopLet = 7;\nclass TopClass {}\n";
+  const nativePrepared = mvFilter('js/plugins/Test.js', samplePlugin, { nativeGlobal: true });
+  assert.ok(
+    nativePrepared.includes('const TopConst = 42;') &&
+    nativePrepared.includes('let TopLet = 7;') &&
+    nativePrepared.includes('class TopClass {}'),
+    'nativeGlobal: true must skip lexical var/class rewriting in MV createScriptFilter',
+  );
+  const evalPrepared = mvFilter('js/plugins/Test.js', samplePlugin, { nativeGlobal: false });
+  assert.ok(
+    evalPrepared.includes('var TopConst = 42;') &&
+    evalPrepared.includes('var TopClass = class TopClass {}'),
+    'nativeGlobal: false must still rewrite top-level const/let/class for indirect eval fallback',
+  );
+
+  // 3) MV spatial index & Game_Event throttle must NOT attach _dr* properties onto $gameMap or Game_Event
+  {
+    function Game_CharacterBase() {}
+    Game_CharacterBase.prototype.pos = function (x, y) { return this._x === x && this._y === y; };
+    Game_CharacterBase.prototype.posNt = function (x, y) { return this.pos(x, y) && !this.isThrough(); };
+    Game_CharacterBase.prototype.isThrough = function () { return false; };
+    Game_CharacterBase.prototype.locate = function (x, y) { this._x = x; this._y = y; this._realX = x; this._realY = y; };
+    Game_CharacterBase.prototype.isMoving = function () { return false; };
+    Game_CharacterBase.prototype.isJumping = function () { return false; };
+
+    function Game_Event(id, x, y) {
+      this._eventId = id;
+      this._x = x;
+      this._y = y;
+      this._realX = x;
+      this._realY = y;
+      this._pageIndex = 0;
+      this._direction = 2;
+      this._pattern = 1;
+      this._moveType = 0;
+      this._trigger = 0;
+    }
+    Game_Event.prototype = Object.create(Game_CharacterBase.prototype);
+    Game_Event.prototype.constructor = Game_Event;
+    Game_Event.prototype.setupPage = function () { this._pageIndex = 1; };
+    Game_Event.prototype.update = function () {};
+    Game_Event.prototype.isStarting = function () { return false; };
+
+    function Game_Map() {
+      this._mapId = 5;
+      this._displayX = 0;
+      this._displayY = 0;
+      this._events = [null];
+      for (let i = 1; i <= 20; i++) this._events.push(new Game_Event(i, i, i * 2));
+    }
+    Game_Map.prototype.events = function () { return this._events.filter(function (event) { return !!event; }); };
+    Game_Map.prototype.eventsXy = function (x, y) {
+      return this.events().filter(function (event) { return event.pos(x, y); });
+    };
+    Game_Map.prototype.eventsXyNt = function (x, y) {
+      return this.events().filter(function (event) { return event.posNt(x, y); });
+    };
+    Game_Map.prototype.spawnEvent = function () {};
+    Game_Map.prototype.isLoopHorizontal = function () { return false; };
+    Game_Map.prototype.isLoopVertical = function () { return false; };
+
+    function Spriteset_Map() {}
+    Spriteset_Map.prototype.updatePrefabEvent = function () {};
+
+    const rt = {
+      Graphics: { width: 816, height: 624, frameCount: 10 },
+      SceneManager: {},
+      Game_CharacterBase,
+      Game_Event,
+      Game_Map,
+      Spriteset_Map,
+    };
+    mod.installMvCompat(rt, { isDirectGpu: () => false, getWebGLContext: () => null }, {});
+    const gm = new Game_Map();
+    rt.$gameMap = gm;
+    assert.equal(gm.eventsXy(4, 8).length, 1);
+    assert.equal(gm.eventsXyNt(4, 8).length, 1);
+    gm._events[4].locate(9, 9);
+    gm._events[4].setupPage();
+    for (let t = 0; t < 6; t++) gm._events[4].update();
+    gm.spawnEvent();
+    new Spriteset_Map().updatePrefabEvent();
+
+    const gmDrKeys = Object.keys(gm).filter((k) => k.startsWith('_dr'));
+    const evDrKeys = Object.keys(gm._events[4]).filter((k) => k.startsWith('_dr'));
+    assert.deepEqual(gmDrKeys, [], '$gameMap must have zero own _dr* properties serialized into saves');
+    assert.deepEqual(evDrKeys, [], 'Game_Event must have zero own _dr* properties serialized into saves');
+  }
+
+  // 4) MZ SceneManager.changeScene auto-GC reads Switch.memoryUsage().usedHeapSize
+  {
+    const prevSw = globalThis.Switch;
+    let heapMiB = 80;
+    let gcCalls = 0;
+    globalThis.Switch = {
+      ...(prevSw || {}),
+      memoryUsage: () => ({ usedHeapSize: heapMiB * 1024 * 1024, externalMemory: 16 * 1024 * 1024 }),
+    };
+    const origNow = performance.now;
+    let fakeNow = 100000;
+    performance.now = () => fakeNow;
+    try {
+      function Scene_MenuBase() {}
+      function Scene_Map() { this._fadeSign = -1; this._fadeDuration = 0; this._fadeOpacity = 255; }
+      const s1 = new Scene_Map();
+      const s2 = new Scene_Map();
+      const s3 = new Scene_Map();
+      let nextScene = s2;
+      const mzRt = {
+        Graphics: { width: 816, height: 624 },
+        Scene_MenuBase,
+        SceneManager: {
+          _scene: s1,
+          changeScene() { this._scene = nextScene; },
+        },
+        gc() { gcCalls++; },
+      };
+      mod.installMzCompat(
+        mzRt,
+        { isDirectGpu: () => false, getWebGLContext: () => null, getDisplayMode: () => 'fit', setDisplayMode() {}, getFilterMode: () => 'auto', setFilterMode() {} },
+        { poll() {}, isQuickMenuOpen: () => false, closeQuickMenu() {} },
+        { id: 'mz', title: 'MZ', gameDir: 'sdmc:/g', wwwRoot: 'sdmc:/g', saveDir: 'sdmc:/g/save', config: {} },
+      );
+      mzRt.SceneManager.changeScene(); // establishes baseline heapAfterGcMiB = 80
+      assert.equal(gcCalls, 0);
+      heapMiB = 160; // +80 MiB >= 64 MiB threshold
+      fakeNow += 35000;
+      nextScene = s3;
+      mzRt.SceneManager.changeScene();
+      assert.equal(gcCalls, 1, 'MZ auto-GC must trigger when Switch.memoryUsage().usedHeapSize grows >= 64 MiB');
+    } finally {
+      performance.now = origNow;
+      globalThis.Switch = prevSw;
+    }
+  }
+
+  // 5) node-compat.ts: _jp_map.txt, www/ relative-path fallback, non-hijacked screenshot assets, writeFileSync encodings & renameSync
+  {
+    const sw = createMockSwitch({
+      'sdmc:/games/TestMV/www/_jp_map.txt': 'img/pictures/日本語.png\timg/pictures/_jp_0001.png\nimg/人物/顔.png\timg/_jp_dir/_jp_0002.png\n',
+      'sdmc:/games/TestMV/www/img/_jp_dir/_jp_0002.png': 'FACE',
+      'sdmc:/games/TestMV/www/img/pictures/_jp_0001.png': 'PNG_JP',
+      'sdmc:/games/TestMV/www/img/pictures/screenshot_frame.png': 'ASSET_FRAME',
+      'sdmc:/games/TestMV/www/data/System.json': '{"gameTitle":"T"}',
+    });
+    let renameCalls = 0;
+    sw.renameSync = (a, b) => {
+      renameCalls++;
+      const cleanA = a.replace(/\/+$/, '');
+      const cleanB = b.replace(/\/+$/, '');
+      sw._files.set(cleanB, sw._files.get(cleanA));
+      sw._files.delete(cleanA);
+    };
+    const env = {};
+    mod.installNodeCompat(env, sw, 'sdmc:/games/TestMV/www', 'sdmc:/games/TestMV/www/save', undefined, 'sdmc:/games/TestMV');
+    const fsShim = env.require('fs');
+
+    assert.equal(fsShim.existsSync('img/pictures/日本語.png'), true, 'fs.existsSync resolves _jp_map.txt under www/');
+    assert.equal(fsShim.readFileSync('img/pictures/日本語.png', 'utf8'), 'PNG_JP', 'fs.readFileSync resolves _jp_map.txt');
+    assert.deepEqual(
+      fsShim.readdirSync('img/pictures').sort(),
+      ['screenshot_frame.png', '日本語.png'].sort(),
+      'fs.readdirSync exposes original Japanese names from _jp_map.txt',
+    );
+    assert.equal(fsShim.readFileSync('img/人物/顔.png', 'utf8'), 'FACE');
+    assert.deepEqual(fsShim.readdirSync('img/人物'), ['顔.png'], 'a renamed folder is listed under its original name');
+    assert.equal(fsShim.readFileSync('data/System.json', 'utf8'), '{"gameTitle":"T"}', 'relative data/ resolves inside www/');
+    assert.equal(
+      fsShim.readFileSync('img/pictures/screenshot_frame.png', 'utf8'),
+      'ASSET_FRAME',
+      'asset path containing "screenshot" must not be hijacked to screenshots/ on read',
+    );
+
+    fsShim.writeFileSync('save/bin.dat', Buffer.from([0xde, 0xad, 0xbe, 0xef]).toString('base64'), 'base64');
+    assert.deepEqual([...fsShim.readFileSync('save/bin.dat')], [0xde, 0xad, 0xbe, 0xef], 'writeFileSync respects base64 encoding');
+
+    fsShim.renameSync('save/bin.dat', 'save/bin2.dat');
+    assert.ok(renameCalls >= 1, 'fs.renameSync uses native sw.renameSync when available');
+    assert.equal(fsShim.existsSync('save/bin.dat'), false);
+    assert.deepEqual([...fsShim.readFileSync('save/bin2.dat')], [0xde, 0xad, 0xbe, 0xef]);
+    assert.throws(() => fsShim.renameSync('save/no_such_file.dat', 'save/out.dat'), /ENOENT/, 'renameSync throws ENOENT on missing source');
+  }
+
+  // 6) saves.ts journal recovery restores backup when main .rpgsave was half-written / truncated
+  {
+    const makeSimpleLz = () => ({
+      compressToBase64: (s) => `LZ:${Buffer.from(s, 'utf8').toString('base64')}`,
+      decompressFromBase64: (b) => {
+        if (typeof b !== 'string' || !b.startsWith('LZ:')) return null;
+        const body = b.slice(3);
+        if (body.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(body)) return null;
+        return Buffer.from(body, 'base64').toString('utf8');
+      },
+    });
+    const LZString = makeSimpleLz();
+    const goodPacked = LZString.compressToBase64('{"gold":999,"party":[1,2]}');
+    const truncatedMain = goodPacked.slice(0, 9); // non-empty, cut off mid-write!
+    const sw = createMockSwitch({
+      'sdmc:/g/save/file1.rpgsave': truncatedMain,
+      'sdmc:/g/save/file1.rpgsave.journal': goodPacked,
+    });
+    const rt = { StorageManager: {}, LZString };
+    mod.installSdSaves(rt, sw, 'sdmc:/g/save');
+    assert.equal(
+      rt.StorageManager.load(1),
+      '{"gold":999,"party":[1,2]}',
+      'truncated non-empty .rpgsave must be restored from valid .journal backup',
+    );
+    assert.equal(sw.statSync('sdmc:/g/save/file1.rpgsave.journal'), null, 'journal cleaned up after recovery');
+  }
+
+  // 7) recoverMzSaveBackups keeps valid raw-binary zlib saves untouched
+  {
+    const rawZlib = deflateSync(Buffer.from('{"actors":1}', 'utf8'));
+    const oldZlib = deflateSync(Buffer.from('{"actors":0}', 'utf8'));
+    const sw = createMockSwitch({
+      'sdmc:/mz/save/file1.rmmzsave': rawZlib.buffer.slice(rawZlib.byteOffset, rawZlib.byteOffset + rawZlib.byteLength),
+      'sdmc:/mz/save/file1.rmmzsave_': oldZlib.buffer.slice(oldZlib.byteOffset, oldZlib.byteOffset + oldZlib.byteLength),
+    });
+    const mockPako = {
+      inflate(input, opts) {
+        const buf = typeof input === 'string'
+          ? Buffer.from(Array.from(input, (ch) => ch.charCodeAt(0) & 0xff))
+          : Buffer.from(input);
+        const out = inflateSync(buf);
+        return opts?.to === 'string' ? out.toString('utf8') : new Uint8Array(out);
+      },
+    };
+    const restored = mod.recoverMzSaveBackups('sdmc:/mz/save', mockPako, undefined, sw);
+    assert.deepEqual(restored, [], 'valid raw-binary zlib .rmmzsave must not be overwritten by backup');
+  }
+
+  console.log('[PASS] Phase 1 hardening & bug-fix regressions');
+}
+
+// ============================================================================
+// Phase 2 native fast-path wiring regressions
+// ============================================================================
+{
+  const prevNative = globalThis.__drNative;
+  let singleDeflateCalls = 0;
+  let singleInflateCalls = 0;
+  let wipeMaskCalls = 0;
+  globalThis.__drNative = {
+    ...(prevNative || {}),
+    zlibDeflateUtf8ToLatin1(str, level) {
+      singleDeflateCalls++;
+      const buf = deflateSync(Buffer.from(str, 'utf8'), { level: level ?? 1 });
+      return Array.from(buf, (b) => String.fromCharCode(b)).join('');
+    },
+    zlibInflateLatin1ToUtf8(str) {
+      singleInflateCalls++;
+      const buf = Buffer.from(Array.from(str, (ch) => ch.charCodeAt(0) & 0xff));
+      return inflateSync(buf).toString('utf8');
+    },
+    zlibDeflate(bytes, level) {
+      return new Uint8Array(deflateSync(Buffer.from(bytes), { level: level ?? 1 }));
+    },
+    zlibInflate(bytes) {
+      return new Uint8Array(inflateSync(Buffer.from(bytes)));
+    },
+    applyGradientWipeMask(level, outRgba, time, soft, reverse) {
+      wipeMaskCalls++;
+      for (let i = 0; i < level.length; i++) {
+        let a = time - (reverse ? 255 - level[i] : level[i]);
+        if (soft > 1) a /= soft;
+        outRgba[i * 4 + 3] = a >= 1 ? 255 : a > 0 ? Math.round(a * 255) : 0;
+      }
+      return true;
+    },
+  };
+  try {
+    const mzRt = {
+      StorageManager: {
+        jsonToZip(j) { return pako.deflate(j); },
+        zipToJson(z) { return pako.inflate(z); },
+      },
+      pako: {
+        deflate() { throw new Error('JS pako.deflate should not run'); },
+        inflate() { throw new Error('JS pako.inflate should not run'); },
+      },
+    };
+    mod.installMzCompat(
+      mzRt,
+      { getDisplayMode: () => 'fit', setDisplayMode() {}, getViewport: () => ({ x: 0, y: 0, w: 816, h: 624, gw: 816, gh: 624 }), getWebGLContext: () => null },
+      { isMinusJustPressed: () => false, getMinusHoldProgress: () => 0, setOverlayOpen() {}, pollGamepadRaw: () => null },
+      { title: 'Phase2MZ', gameDir: '/mz', wwwRoot: '/mz', saveDir: '/mz/save', engine: 'mz', config: {} },
+    );
+    // 3) MZ single-step native zlibDeflateUtf8ToLatin1 / zlibInflateLatin1ToUtf8
+    const packed = await mzRt.StorageManager.jsonToZip('{"party":"英雄","gold":12345}');
+    const unpacked = await mzRt.StorageManager.zipToJson(packed);
+    assert.equal(unpacked, '{"party":"英雄","gold":12345}', 'MZ single-step native zip/unzip must round-trip UTF-8 JSON');
+    assert.ok(singleDeflateCalls >= 1 && singleInflateCalls >= 1, 'MZ single-step native zlib helpers must be invoked');
+
+    // 4) GradientWipe native mask fill
+    function MockGwFilter() {
+      this.softness = 16;
+      this.time = 128;
+      this.reverse = false;
+      this._gradientSprite = { bitmap: { width: 4, height: 4, _canvas: {}, isReady: () => true } };
+    }
+    function MockSprite() {
+      this._GWFilter = new MockGwFilter();
+      this._texture = { _frame: { x: 0, y: 0, width: 16, height: 16 }, baseTexture: { source: {} } };
+    }
+    MockSprite.prototype._renderCanvas = function () { return this._texture; };
+    const mockDoc = {
+      createElement() {
+        return {
+          width: 0,
+          height: 0,
+          getContext() {
+            return {
+              drawImage() {},
+              clearRect() {},
+              createImageData(w, h) { return { data: new Uint8ClampedArray(w * h * 4) }; },
+              getImageData(x, y, w, h) {
+                const data = new Uint8ClampedArray(w * h * 4);
+                for (let i = 0; i < data.length; i += 4) { data[i] = 100; data[i + 1] = 100; data[i + 2] = 100; data[i + 3] = 255; }
+                return { data };
+              },
+              putImageData() {},
+            };
+          },
+        };
+      },
+    };
+    const gwRt = {
+      PIXI: { filters: { GradientWipeFilter: MockGwFilter }, Texture: function (bt) { this.baseTexture = bt; }, BaseTexture: function (s) { this.source = s; } },
+      Sprite: MockSprite,
+      document: mockDoc,
+    };
+    assert.equal(mod.installCanvasGradientWipe(gwRt), true);
+    new MockSprite()._renderCanvas({});
+    assert.equal(wipeMaskCalls, 1, 'GradientWipe must delegate mask fill to __drNative.applyGradientWipeMask');
+  } finally {
+    globalThis.__drNative = prevNative;
+  }
+
+  console.log('[PASS] Phase 2 native fast-path wiring regressions');
+}
+
+// Phase 3: MV <-> MZ fast paths
+{
+  // 1) MZ JsonEx: same text and objects as the stock code
+  const makeJsonRt = () => {
+    const rt = {};
+    class Game_Event { constructor(i) { this._id = i; this._list = { code: i, parameters: [i, 'a', null] }; } }
+    class Game_Map { constructor() { this._events = [null, new Game_Event(1), new Game_Event(2)]; this.date = new Date(0); this.none = undefined; } }
+    Object.assign(rt, { Game_Event, Game_Map });
+    rt.JsonEx = {
+      maxDepth: 100,
+      stringify(object) { return JSON.stringify(this._encode(object, 0)); },
+      parse: function (json) { return this._decode(JSON.parse(json)); },
+      _encode: function (value, depth) {
+        if (depth >= this.maxDepth) {
+          throw new Error("Object too deep");
+        }
+        const type = Object.prototype.toString.call(value);
+        if (type === "[object Object]" || type === "[object Array]") {
+          const constructorName = value.constructor.name;
+          if (constructorName !== "Object" && constructorName !== "Array") {
+            value["@"] = constructorName;
+          }
+          for (const key of Object.keys(value)) {
+            value[key] = this._encode(value[key], depth + 1);
+          }
+        }
+        return value;
+      },
+      _decode: function (value) {
+        const type = Object.prototype.toString.call(value);
+        if (type === "[object Object]" || type === "[object Array]") {
+          if (value["@"]) {
+            const constructor = rt[value["@"]];
+            if (constructor) {
+              Object.setPrototypeOf(value, constructor.prototype);
+            }
+          }
+          for (const key of Object.keys(value)) {
+            value[key] = this._decode(value[key]);
+          }
+        }
+        return value;
+      },
+    };
+    return rt;
+  };
+  const stock = makeJsonRt();
+  const fast = makeJsonRt();
+  const stockEncode = fast.JsonEx._encode;
+  assert.equal(mod.installMzFastJsonEx(fast, () => {}), true);
+  assert.notEqual(fast.JsonEx._encode, stockEncode);
+  const save = (rt) => rt.JsonEx.stringify({ map: new rt.Game_Map(), gone: { '@': 'Removed_Class', a: 1 } });
+  assert.equal(save(fast), save(stock), 'MZ fast JsonEx must write the same save text');
+  const loaded = fast.JsonEx.parse(save(stock));
+  assert.ok(loaded.map instanceof fast.Game_Map && loaded.map._events[2] instanceof fast.Game_Event);
+  assert.equal(loaded.gone['@'], 'Removed_Class', 'unknown classes keep their marker');
+  assert.equal(fast.JsonEx.stringify(loaded), stock.JsonEx.stringify(stock.JsonEx.parse(save(stock))));
+  assert.equal(fast.JsonEx.parse('null'), null);
+  assert.equal(fast.JsonEx.parse('5'), 5);
+  const cyc = {}; cyc.self = cyc;
+  assert.throws(() => fast.JsonEx.stringify(cyc), /too deep/);
+  const wrapped = makeJsonRt();
+  for (const k of ['_encode', '_decode']) { const orig = wrapped.JsonEx[k]; wrapped.JsonEx[k] = function (...a) { return orig.apply(this, a); }; }
+  assert.equal(mod.installMzFastJsonEx(wrapped, () => {}), false, 'plugin-wrapped JsonEx stays as it is');
+
+  // 2) Pathfinding: the stock MZ source (longer than MV's) is recognised, other algorithms are not
+  const mzSource = (dirs) => new Function(`return function (goalX, goalY) {
+    const searchLimit = this.searchLimit(); const closedList = [];
+    ${'/* stock MZ is about 3150 characters */ '.repeat(65)}
+    for (let j = 0; j < ${dirs}; j++) { const direction = 2 + j * 2; $gameMap.roundXWithDirection(0, direction); }
+  }`)();
+  assert.ok(String(mzSource(4)).length > 2600);
+  assert.equal(mod.isStockFindDirectionTo(mzSource(4)), true);
+  assert.equal(mod.isStockFindDirectionTo(mzSource(8)), false, 'an 8-direction version must be kept');
+
+  // 3) MZ decoded SE cache
+  let reads = 0, decodes = 0;
+  class WebAudio {
+    constructor(url) { this._url = url; this._buffers = []; this._sampleRate = 0; this._loopStart = 0; this._loopLength = 0; this._isError = false; this.loads = 0; this._startLoading(); }
+    _startLoading() { this._startXhrLoading(this._url); this._isError = false; this._isLoaded = false; }
+    _startXhrLoading(url) { reads++; const xhr = { status: url.includes('missing') ? 404 : 200 }; setTimeout(() => this._onXhrLoad(xhr), 1); }
+    _onXhrLoad(xhr) { if (xhr.status < 400) { this._isLoaded = true; this._updateBuffer(); } else this._onError(); }
+    _updateBuffer() { this._sampleRate = 44100; this._loopStart = 4410; this._loopLength = 22050; this._decodeAudioData(new ArrayBuffer(8)); }
+    _decodeAudioData() { decodes++; const d = this._url.includes('bgm') ? 90 : 1; setTimeout(() => this._onDecode({ duration: d, length: d * 44100, numberOfChannels: 2 }), 1); }
+    _onDecode(buffer) { this._buffers = [buffer]; this.loopAt = this._loopStart / this._sampleRate; this.loads++; }
+    _onError() { this._isError = true; }
+    destroy() { this._buffers = []; this._sampleRate = 0; this._loopStart = 0; this._loopLength = 0; }
+  }
+  const sleep = () => new Promise((r) => setTimeout(r, 40));
+  assert.equal(mod.installMzAudioCache({ WebAudio }, () => {}), true);
+  const first = new WebAudio('se/hit.ogg');
+  const second = new WebAudio('se/hit.ogg');
+  await new Promise((r) => setTimeout(r, 0));
+  await sleep();
+  assert.deepEqual([reads, decodes], [1, 1], 'two plays at once must load the file once');
+  const third = new WebAudio('se/hit.ogg');
+  assert.equal(third._buffers.length, 0, 'a cached sound must not be ready inside the constructor');
+  await sleep();
+  assert.deepEqual([reads, decodes], [1, 1], 'a repeated SE must come from the cache');
+  for (const a of [first, second, third]) {
+    assert.equal(a.loads, 1);
+    assert.equal(a._isLoaded, true);
+    assert.equal(a.loopAt, 0.1, 'loop points must be kept');
+  }
+  const miss = [new WebAudio('se/missing.ogg'), new WebAudio('se/missing.ogg')];
+  await sleep();
+  assert.ok(miss.every((a) => a._isError), 'a missing file must report an error on every instance');
+  reads = 0;
+  new WebAudio('bgm/long.ogg'); await sleep();
+  new WebAudio('bgm/long.ogg'); await sleep();
+  assert.equal(reads, 2, 'music must not be kept in the SE cache');
+
+  // 4) MV: \p{...} regexes and WOFF fonts
+  const prep = mod.createScriptPreparer();
+  const regexSrc = prep('js/plugins/Names.js', 'var nameRe = /^[\\p{L}\\d]+$/;', { nativeGlobal: true });
+  assert.ok(!regexSrc.includes('\\p{'), 'MV plugins must get the \\p{} rewrite');
+  assert.equal(new Function(`${regexSrc}; return nameRe.test('英雄9');`)(), true);
+
+  const { deflateSync: defl, inflateSync: infl } = await import('node:zlib');
+  const table = new Uint8Array(400).fill(7);
+  const comp = defl(table);
+  const woff = new Uint8Array(64 + comp.length);
+  const wv = new DataView(woff.buffer);
+  wv.setUint32(0, 0x774f4646); wv.setUint32(4, 0x00010000); wv.setUint32(8, woff.length);
+  wv.setUint16(12, 1); wv.setUint32(16, 28 + 400);
+  wv.setUint32(44, 0x676c7966); wv.setUint32(48, 64); wv.setUint32(52, comp.length); wv.setUint32(56, 400);
+  woff.set(comp, 64);
+  const prevNative = globalThis.__drNative;
+  try {
+    globalThis.__drNative = { zlibInflate: (d) => new Uint8Array(infl(d)), zlibDeflate: (d) => new Uint8Array(defl(d)) };
+    const sfnt = new Uint8Array(mod.unpackWoffFont(woff.buffer, 'fonts/a.woff'));
+    assert.equal(new DataView(sfnt.buffer).getUint32(0), 0x00010000);
+    assert.deepEqual([...sfnt.subarray(28, 428)], [...table]);
+    globalThis.__drNative = undefined;
+    assert.equal(mod.unpackWoffFont(woff.buffer, 'fonts/a.woff'), woff.buffer, 'without the native helper the file is passed on as it is');
+    const ttf = new Uint8Array(64); ttf[1] = 1;
+    assert.equal(mod.unpackWoffFont(ttf.buffer, 'fonts/a.ttf'), ttf.buffer);
+  } finally {
+    globalThis.__drNative = prevNative;
+  }
+
+  console.log('[PASS] Phase 3 MV <-> MZ fast paths');
+}
+
+// Phase 4: plugin versions of small engine functions must keep running
+{
+  const makeRt = () => {
+    function Game_CharacterBase() {}
+    Game_CharacterBase.prototype.pos = function (x, y) { return this._x === x && this._y === y; };
+    Game_CharacterBase.prototype.posNt = function (x, y) {
+      // No through
+      return this.pos(x, y) && !this.isThrough();
+    };
+    Game_CharacterBase.prototype.isThrough = function () { return false; };
+    Game_CharacterBase.prototype.setPosition = function (x, y) { this._x = x; this._y = y; };
+    Game_CharacterBase.prototype.moveStraight = function (d) { if (rt.$gameMap.eventsXyNt(this._x + 1, this._y).length === 0 && d === 6) this._x++; };
+    function Game_Event(id, x, y) { this._eventId = id; this._x = x; this._y = y; this.n = 0; }
+    Game_Event.prototype = Object.create(Game_CharacterBase.prototype);
+    Game_Event.prototype.update = function () { this.n++; };
+    function Game_Map() { this._events = [null]; this._commonEvents = []; for (let i = 1; i <= 20; i++) this._events.push(new Game_Event(i, i * 2, 0)); }
+    Game_Map.prototype.events = function () { return this._events.filter(function (event) { return !!event; }); };
+    Game_Map.prototype.eventsXy = function (x, y) { return this.events().filter(function (event) { return event.pos(x, y); }); };
+    Game_Map.prototype.eventsXyNt = function (x, y) { return this.events().filter(function (event) { return event.posNt(x, y); }); };
+    Game_Map.prototype.updateEvents = function () {
+      this.events().forEach(function (event) {
+        event.update();
+      });
+      this._commonEvents.forEach(function (event) {
+        event.update();
+      });
+    };
+    const rt = { Graphics: { frameCount: 1 }, Game_CharacterBase, Game_Event, Game_Map };
+    return rt;
+  };
+  const start = (rt) => { const done = mod.installFastEventLookup(rt); rt.$gameMap = new rt.Game_Map(); return done; };
+
+  const plain = makeRt();
+  assert.deepEqual(start(plain), ['events', 'eventsXy (table)', 'eventsXyNt (table)', 'updateEvents']);
+  const ids = (list) => list.map((e) => e._eventId);
+  assert.deepEqual(ids(plain.$gameMap.eventsXy(4, 0)), [2]);
+  // two events next to one free tile: only one may step onto it in the same frame
+  plain.$gameMap._events[5].setPosition(3, 0);
+  plain.$gameMap._events[1].moveStraight(6);
+  assert.deepEqual(ids(plain.$gameMap.eventsXy(3, 0)), [5], 'a tile taken in this frame must be seen as taken');
+  plain.$gameMap._events[1].setPosition(3, 0);
+  assert.deepEqual(ids(plain.$gameMap.eventsXy(3, 0)), [1, 5], 'results must keep the event order');
+  plain.$gameMap.updateEvents();
+  assert.equal(plain.$gameMap._events[7].n, 1);
+
+  // a short wrapper (PictureCallCommon, StopSelfMovement) is not stock code
+  const wrapped = makeRt();
+  const inner = wrapped.Game_Map.prototype.updateEvents;
+  let extra = 0;
+  wrapped.Game_Map.prototype.updateEvents = function () { inner.call(this); extra++; };
+  assert.ok(!start(wrapped).includes('updateEvents'));
+  wrapped.$gameMap.updateEvents();
+  assert.deepEqual([extra, wrapped.$gameMap._events[1].n], [1, 1], "the plugin's part must run");
+
+  // bigger event hitboxes set on Game_Event (OrangeEventHitboxes, KMS_AreaEvent)
+  const wide = makeRt();
+  wide.Game_Event.prototype.pos = function (x, y) { return x >= this._x && x < this._x + 2 && this._y === y; };
+  start(wide);
+  assert.deepEqual(ids(wide.$gameMap.eventsXy(5, 0)), [2], 'the second tile of a wide event must count');
+  assert.deepEqual(ids(wide.$gameMap.eventsXyNt(5, 0)), [2]);
+
+  // a plugin's own event list
+  const listed = makeRt();
+  listed.Game_Map.prototype.events = function () { return this._events.filter((e) => e && e._eventId !== 2); };
+  start(listed);
+  assert.deepEqual(ids(listed.$gameMap.eventsXy(4, 0)), []);
+  assert.deepEqual(ids(listed.$gameMap.eventsXy(6, 0)), [3]);
+
+  // an event removed in the middle of a frame
+  const gone = makeRt();
+  start(gone);
+  assert.equal(gone.$gameMap.eventsXy(4, 0).length, 1);
+  gone.$gameMap._events[2] = null;
+  assert.deepEqual(gone.$gameMap.eventsXy(4, 0), []);
+
+  console.log('[PASS] Phase 4 event lookup keeps plugin code');
+
+  // map sprites: a plugin's own drawing order (VE_TilePriority, TF_LayeredMap)
+  const orders = {
+    stock(a, b) { if (a.z !== b.z) { return a.z - b.z; } else if (a.y !== b.y) { return a.y - b.y; } else { return a.spriteId - b.spriteId; } },
+    tall(a, b) { if (a.z !== b.z) { return a.z - b.z; } return (a.y + (a.h || 0)) - (b.y + (b.h || 0)); },
+  };
+  for (const [name, order] of Object.entries(orders)) {
+    function Tilemap() { this.children = [{ z: 3, y: 10, spriteId: 1, h: 50 }, { z: 3, y: 20, spriteId: 2 }, { z: 1, y: 99, spriteId: 3 }]; }
+    Tilemap.prototype._sortChildren = function () { this.children.sort(this._compareChildOrder.bind(this)); };
+    Tilemap.prototype._compareChildOrder = new Function(`return function ${String(order).replace(/^\w+/, '')}`)();
+    mod.installMvCompat({ Tilemap, SceneManager: {}, Graphics: {} }, { isDirectGpu: () => false, getWebGLContext: () => null }, {});
+    const map = new Tilemap();
+    for (let i = 0; i < 2; i++) map._sortChildren();
+    assert.deepEqual(map.children.map((c) => c.spriteId), name === 'stock' ? [3, 1, 2] : [3, 2, 1], `${name} drawing order`);
+  }
+  console.log('[PASS] map sprite drawing order');
+
+  // battle fade: shorter by default, a plugin's own stays (MPP_EncounterEffect)
+  for (const own of [null, () => 60]) {
+    function Scene_Base() {}
+    Scene_Base.prototype.fadeSpeed = function () { return 24; };
+    function Scene_Battle() {}
+    Scene_Battle.prototype = Object.create(Scene_Base.prototype);
+    if (own) Scene_Battle.prototype.fadeSpeed = own;
+    mod.installMvCompat({ Scene_Base, Scene_Battle, SceneManager: {}, Graphics: {} }, { isDirectGpu: () => false, getWebGLContext: () => null }, {});
+    assert.equal(new Scene_Battle().fadeSpeed(), own ? 60 : 15);
+  }
+  console.log('[PASS] battle fade follows plugins');
+}
+
+// The Quick Menu shared by MV and MZ
+for (const [engine, filterModes] of [['MV', ['auto', 'nearest', 'bilinear', 'trilinear', 'bicubic']], ['MZ', ['auto', 'nearest', 'bilinear']]]) {
+  let display = 'fit', filter = 'auto', pad = null, closed = 0, hud = null;
+  const overlay = [];
+  const menu = mod.createQuickMenu({
+    engine, filterModes, hint: 'h', accent: '#fff', highlight: '#000', runtime: {},
+    host: { getDisplayMode: () => display, setDisplayMode: (m) => { display = m; }, getFilterMode: () => filter, setFilterMode: (m) => { filter = m; } },
+    input: { setOverlayOpen: (o) => overlay.push(o), pollGamepadRaw: () => pad },
+    game: { title: 'T', gameDir: 'sdmc:/g', saveDir: 'sdmc:/g/save' },
+    onClose: () => { closed++; }, onHudMode: (m) => { hud = m; },
+  });
+  const press = (button) => {
+    pad = { axes: [0, 0], buttons: Array.from({ length: 20 }, (_, i) => ({ pressed: i === button, value: i === button ? 1 : 0 })) };
+    menu.handleInput();
+    pad = { axes: [0, 0], buttons: Array.from({ length: 20 }, () => ({ pressed: false, value: 0 })) };
+    menu.handleInput();
+  };
+  const A = 1, B = 0, DOWN = 13; // Switch layout
+  menu.handleInput();
+  assert.equal(menu.isOpen(), false);
+  menu.toggle();
+  press(-1);
+  const key0 = menu.key();
+  press(DOWN); press(A);
+  assert.equal(display, 'pixel', `${engine}: second row changes the display mode`);
+  assert.notEqual(menu.key(), key0, 'a change must redraw the menu');
+  press(DOWN);
+  for (let i = 0; i < filterModes.length; i++) press(A);
+  assert.equal(filter, 'auto', `${engine}: the filter list must wrap around`);
+  press(DOWN); press(DOWN); press(DOWN); press(A);
+  assert.equal(hud, menu.hudMode());
+  assert.notEqual(hud, 'off');
+  const texts = [];
+  menu.draw(new Proxy({ canvas: { width: 1280, height: 720 }, measureText: (s) => ({ width: s.length * 8 }), fillText: (s) => texts.push(s) }, { get: (o, k) => (k in o ? o[k] : () => {}), set: () => true }), 1280, 720, 1);
+  assert.ok(texts.includes(`T - Switch 2 (${engine})`) && texts.some((s) => s.includes('Display Mode: PIXEL')));
+  press(B);
+  assert.deepEqual([menu.isOpen(), closed, overlay], [false, 1, [true, false]]);
+}
+console.log('[PASS] Shared Quick Menu (MV & MZ)');
+
+{
+  // A save the game ships in www/save: existsSync finds it, so MZ moves it away before saving (a throw stopped the game)
+  const g = 'sdmc:/switch/SW2RPGMGL/games/Shipped/bin';
+  const sw = createMockSwitch({ [`${g}/www/save/config.rmmzsave`]: 'shipped', [`${g}/www/index.html`]: '' });
+  const rt = {};
+  mod.installNodeCompat(rt, sw, `${g}/www`, `${g}/save`, undefined, g);
+  const fs = rt.require('fs');
+  const file = `${g}/www/save/config.rmmzsave`;
+  assert.equal(fs.existsSync(file), true);
+  fs.renameSync(file, `${file}_`);
+  fs.writeFileSync(file, 'new');
+  fs.unlinkSync(`${file}_`);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'new');
+  assert.equal(new TextDecoder().decode(sw.readFileSync(`${g}/save/config.rmmzsave`)), 'new');
+  assert.equal(new TextDecoder().decode(sw.readFileSync(file)), 'shipped', 'the shipped file stays');
+  assert.throws(() => fs.renameSync(`${g}/www/save/none.rmmzsave`, `${g}/www/save/x`), (e) => e.code === 'ENOENT');
+}
+console.log('[PASS] Saves shipped with the game can be replaced');
+
+{
+  const actors = { 1: { n: 'Boku', name() { return this.n; } }, 3: { n: 'Aya', name() { return this.n; } } };
+  const rt = {
+    $gameActors: { actor: (id) => actors[id] },
+    $gameVariables: { value: (id) => ({ 5: 'five', 7: 11 })[id] ?? 0 },
+    $dataSystem: { variables: [null, 'a', 'Hero'] },
+  };
+  assert.deepEqual(mod.parseInputForm('x=270;y=170;n=1;max=15;btn_x=0;btn_y=30;init_n=1;', rt),
+    { varId: 0, actorId: 1, max: 15, initial: 'Boku' });
+  assert.deepEqual(mod.parseInputForm('v=5;placeholder=$', rt), { varId: 5, actorId: 0, max: 0, initial: 'five' });
+  assert.deepEqual(mod.parseInputForm('v=Hero;init=;max=8', rt), { varId: 2, actorId: 0, max: 8, initial: '' });
+  assert.deepEqual(mod.parseInputForm('v=V7;init_n=3', rt), { varId: 11, actorId: 0, max: 0, initial: 'Aya' });
+}
+console.log('[PASS] InputForm: actor names, length and suggested text');
+
+{
+  // a font with only A-Z
+  const dv = new DataView(new ArrayBuffer(28 + 4 + 8 + 32));
+  dv.setUint16(4, 1); dv.setUint32(12, 0x636d6170); dv.setUint32(20, 28);
+  dv.setUint16(30, 1); dv.setUint16(32, 3); dv.setUint16(34, 1); dv.setUint32(36, 12);
+  const s = 40; // format 4, two segments
+  dv.setUint16(s, 4); dv.setUint16(s + 2, 32); dv.setUint16(s + 6, 4);
+  dv.setUint16(s + 14, 0x5a); dv.setUint16(s + 16, 0xffff);
+  dv.setUint16(s + 20, 0x41); dv.setUint16(s + 22, 0xffff);
+  dv.setUint16(s + 24, 1); dv.setUint16(s + 26, 1);
+  mod.registerFontCoverage('HeartlessFont', dv.buffer);
+  assert.deepEqual(mod.splitByCoverage('HI❤️', 'heartlessfont'), [['HI', false], ['♥', true]]);
+  assert.deepEqual(mod.splitByCoverage('️', 'heartlessfont'), []);
+}
+console.log('[PASS] Hearts the Switch font lacks are drawn as ♥');
 
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

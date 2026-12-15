@@ -137,9 +137,27 @@ export function installSdSaves(
     } catch { /* ignore */ }
   };
 
-  // Recover any interrupted journal left by an unexpected power loss.
-  // Verify the main save file is non-empty before discarding the journal, so a truncated
-  // write on crash restores the previous good save instead of deleting the backup.
+  installNativeSaveCodec(codec);
+
+  const unpackSave = (raw: string | null): { ok: boolean; isJson: boolean } => {
+    if (raw === null || raw.trim().length === 0) return { ok: false, isJson: false };
+    try {
+      const dec = codec.decompressFromBase64(raw);
+      if (typeof dec !== 'string' || dec.length === 0) return { ok: false, isJson: false };
+      try {
+        JSON.parse(dec);
+        return { ok: true, isJson: true };
+      } catch {
+        return { ok: true, isJson: false };
+      }
+    } catch {
+      return { ok: false, isJson: false };
+    }
+  };
+
+  // Recover any interrupted journal or temp write left by an unexpected power loss.
+  // Verify the main save actually decompresses (and parses as JSON whenever the backup is JSON)
+  // before discarding `.journal`, so a half-written truncated `.rpgsave` restores the good backup.
   try {
     const entries = sw.readDirSync(`${cleanDir}/`) ?? [];
     for (const entry of entries) {
@@ -148,16 +166,30 @@ export function installSdSaves(
         const origPath = filePath(origName);
         const journalPath = filePath(entry);
         const origData = existsFile(origPath) ? readText(origPath) : null;
-        const origValid = origData !== null && origData.trim().length > 0;
-        if (!origValid) {
-          const data = readText(journalPath);
-          if (data !== null && data.trim().length > 0) {
-            sw.writeFileSync(origPath, data);
-            log(`[saves] restored journal for ${origName} (main save missing or empty)`);
-          }
+        const journalData = readText(journalPath);
+        const jCheck = unpackSave(journalData);
+        const oCheck = unpackSave(origData);
+        const origValid = oCheck.ok && (!jCheck.isJson || oCheck.isJson);
+        if (!origValid && journalData !== null && journalData.trim().length > 0 && (jCheck.ok || origData === null || origData.trim().length === 0)) {
+          sw.writeFileSync(origPath, journalData);
+          log(`[saves] restored journal for ${origName} (main save missing or truncated)`);
         }
         removeFile(journalPath);
         log(`[saves] recovered journal for ${origName}`);
+      }
+    }
+    for (const entry of sw.readDirSync(`${cleanDir}/`) ?? []) {
+      if (entry.endsWith('.tmp')) {
+        const origName = entry.slice(0, -'.tmp'.length);
+        const origPath = filePath(origName);
+        const tmpPath = filePath(entry);
+        if (!existsFile(origPath)) {
+          const tmpData = readText(tmpPath);
+          if (!unpackSave(tmpData).ok || tmpData === null) continue; // not a finished save: maybe a plugin's own file
+          sw.writeFileSync(origPath, tmpData);
+          log(`[saves] restored completed .tmp for ${origName}`);
+        }
+        removeFile(tmpPath);
       }
     }
   } catch { /* ignore */ }
@@ -172,21 +204,27 @@ export function installSdSaves(
         ensuredDirs.add(dir);
       }
     }
+    const hasRename = typeof (sw as any).renameSync === 'function';
+    const tmp = `${path}.tmp`;
     const journal = `${path}.journal`;
     const hadPrev = existsFile(path);
-    if (hadPrev) {
-      if (typeof (sw as any).renameSync === 'function') {
-        try {
+    if (hasRename) {
+      try {
+        sw.writeFileSync(tmp, content);
+        if (hadPrev) {
           removeFile(journal);
           (sw as any).renameSync(path, journal);
-        } catch {
-          const prev = readText(path);
-          if (prev !== null) sw.writeFileSync(journal, prev);
         }
-      } else {
-        const prev = readText(path);
-        if (prev !== null) sw.writeFileSync(journal, prev);
+        (sw as any).renameSync(tmp, path);
+        if (hadPrev) removeFile(journal);
+        return;
+      } catch {
+        removeFile(tmp);
       }
+    }
+    if (hadPrev) {
+      const prev = readText(path);
+      if (prev !== null) sw.writeFileSync(journal, prev);
     }
     sw.writeFileSync(path, content);
     if (hadPrev) removeFile(journal);
@@ -202,8 +240,6 @@ export function installSdSaves(
     }
     slotCache.set(path, val);
   };
-
-  installNativeSaveCodec(codec);
 
   // Keep plugin-chained localFilePath intact (SoundTest.rpgsave, achievements.rpgsave, etc.)
   manager.localFilePath = (id: any) => resolveSlotPath(id);

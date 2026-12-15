@@ -6,18 +6,26 @@ import { hasNativeZlib, nativeInflate } from './native-zlib';
 import { installNativeApng } from './apng-native';
 import { textStatsSinceLast } from './text-stats';
 import type { AssetReader } from './assets';
-import { FILTER_LABELS, MZ_FILTER_MODES, replaceHtmlDialogs, syncCanvas2DPluginPrototypes, type BrowserHost, type DisplayMode, type ScriptFilter } from './browser-host';
+import { MZ_FILTER_MODES, replaceHtmlDialogs, syncCanvas2DPluginPrototypes, type BrowserHost, type ScriptFilter } from './browser-host';
 import type { GameEntry } from './games';
 import type { InputBridge } from './input';
 import { errorText, getSwitch, log } from './log';
 import { installMzNativeSaveZip, recoverMzSaveBackups } from './mz-saves';
 import { wrapAsmFactory } from './asm-native';
+import { installMzAudioCache } from './audio-cache';
+import { installMzFastJsonEx } from './mz-json';
+import { installFastEventLookup } from './event-lookup';
+import { installFastPathfinding } from './path-find';
+import { rewriteUnsupportedUnicodeProps } from './unicode-props';
+import { decodeWoffToSfnt } from './woff';
 import { installFastBattle } from './mz-battle';
 import { addAnimated, installMzIncrementalTilemap } from './mz-tilemap';
-import { foldObfuscatedStringTable, isSceneHiddenForGc, stripTopLevelUseStrict } from './mv-compat';
-import { drawMinusHoldHint, drawPerfHud, HUD_MODE_LABELS, nextHudMode, type HudMode } from './perf-hud';
-import { edgeKeys, createControlsPage, createScreenOverlay, drawQuickMenuPanel, readMenuKeys, renderOver } from './quick-menu-ui';
-import { nextStickMouseMode, releaseStickMouse, renderPointerPixi, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse } from './stick-mouse';
+import { isSceneHiddenForGc } from './mv-compat';
+import { foldObfuscatedStringTable, hoistTopLevelLexicals, stripTopLevelUseStrict } from './script-source';
+import { drawMinusHoldHint, drawPerfHud } from './perf-hud';
+import { createQuickMenu } from './quick-menu';
+import { createScreenOverlay, renderOver } from './quick-menu-ui';
+import { renderPointerPixi, stickMouse } from './stick-mouse';
 
 export const DEFAULT_MZ_SCRIPTS: string[] = [
   'js/libs/pixi.js',
@@ -97,280 +105,6 @@ const DEFAULT_SKIP_MZ_PLUGINS = [
   'nwjs_devtools',
 ];
 
-const UNICODE_PROP_FALLBACKS: Record<string, string> = {
-  L: 'A-Za-z\\u00C0-\\u024F\\u0370-\\u1FFF\\u3040-\\u30FF\\u3400-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF',
-  Letter: 'A-Za-z\\u00C0-\\u024F\\u0370-\\u1FFF\\u3040-\\u30FF\\u3400-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF',
-  N: '0-9\\uFF10-\\uFF19',
-  Number: '0-9\\uFF10-\\uFF19',
-  Nd: '0-9\\uFF10-\\uFF19',
-  Pc: '_',
-  M: '\\u0300-\\u036F',
-  Cf: '\\u200B-\\u200F\\uFEFF',
-  P: '\\u0021-\\u002F\\u003A-\\u0040\\u005B-\\u0060\\u007B-\\u007E\\u2000-\\u206F\\u3000-\\u303F\\uFF01-\\uFF0F',
-  S: '$+<=>^|~',
-  Z: ' \\u00A0\\u3000',
-  C: '\\u0000-\\u001F\\u007F-\\u009F',
-};
-
-/** True when `pos` sits inside a regex character class `[...]` that opens earlier on the same line. */
-function insideCharClass(source: string, pos: number): boolean {
-  let open = false;
-  const lineStart = Math.max(source.lastIndexOf('\n', pos - 1) + 1, pos - 400);
-  for (let i = lineStart; i < pos; i++) {
-    const c = source.charCodeAt(i);
-    if (c === 92) { i++; continue; } // backslash: skip the escaped character
-    if (c === 91) open = true; // [
-    else if (c === 93) open = false; // ]
-  }
-  return open;
-}
-
-/**
- * Rewrite ES2018 `\p{...}` / `\P{...}` Unicode property escapes into BMP character ranges so
- * V8 built without full ICU (`v8_enable_i18n_support=false`) parses MZ plugins like `Fs.js`.
- * Inside a character class (`[\p{L}\d]`) the ranges are inserted as they are; on their own they get
- * brackets (`\p{M}` -> `[\u0300-\u036F]`, `\P{M}` -> `[^\u0300-\u036F]`). In a string
- * (`new RegExp("\\p{L}+", "u")`) the backslashes are doubled.
- */
-export function rewriteUnsupportedUnicodeProps(source: string): string {
-  if (!source.includes('\\p{') && !source.includes('\\P{')) return source;
-  return source.replace(/(\\?)\\([pP])\{([^}]+)\}/g, (_match, strEsc: string, kind: string, rawProp: string, offset: number) => {
-    const key = String(rawProp).trim().replace(/^(General_Category|gc)=/i, '');
-    const ranges = UNICODE_PROP_FALLBACKS[key] ?? 'A-Za-z0-9_';
-    const inClass = insideCharClass(source, offset);
-    let out: string;
-    if (inClass) {
-      // a negated property inside a class has no simple range form; keep the class valid
-      out = kind === 'P' ? '\\u0000-\\uFFFF' : ranges;
-    } else {
-      out = kind === 'P' ? `[^${ranges}]` : `[${ranges}]`;
-    }
-    if (strEsc) out = out.replace(/\\/g, '\\\\'); // inside a JS string: "\\u0300" stays "\\u0300"
-    return out;
-  });
-}
-
-/**
- * Hoist top-level `const`, `let`, and `class` declarations to `var` so separate
- * `(0, eval)(...)` plugin loads share global bindings just like browser `<script>` tags
- * (e.g. `NUUN_Base.js`'s `const NUUN_Base_Ver = 140;` read by `NUUN_BattleStyleEX_Default.js`).
- */
-export function hoistTopLevelLexicals(source: string): string {
-  const len = source.length;
-  let out = '';
-  let lastEmit = 0;
-  let i = 0;
-  let braceDepth = 0;
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  // Track template literal `${ ... }` brace depth stack
-  const tplBraceStack: number[] = [];
-  // Track top-level `class Name { ... }` closing brace so we can export to globalThis without ASI hazards
-  let pendingClassExport: string | null = null;
-  let expectingClassBody = false;
-  // Track whether the previous significant token allows a regex literal (`/`)
-  let canStartRegex = true;
-
-  const isIdentStart = (c: number) =>
-    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36 || c >= 128;
-  const isIdentPart = (c: number) =>
-    isIdentStart(c) || (c >= 48 && c <= 57);
-
-  while (i < len) {
-    const ch = source.charCodeAt(i);
-
-    // Line comment
-    if (ch === 47 /* / */ && i + 1 < len && source.charCodeAt(i + 1) === 47) {
-      const nl = source.indexOf('\n', i + 2);
-      i = nl < 0 ? len : nl;
-      continue;
-    }
-
-    // Block comment
-    if (ch === 47 /* / */ && i + 1 < len && source.charCodeAt(i + 1) === 42 /* * */) {
-      const end = source.indexOf('*/', i + 2);
-      i = end < 0 ? len : end + 2;
-      continue;
-    }
-
-    // Regex literal
-    if (ch === 47 /* / */ && canStartRegex) {
-      i++;
-      let inClass = false;
-      while (i < len) {
-        const c = source.charCodeAt(i);
-        if (c === 92 /* \ */) { i += 2; continue; }
-        if (c === 91 /* [ */) { inClass = true; i++; continue; }
-        if (c === 93 /* ] */) { inClass = false; i++; continue; }
-        if (c === 47 /* / */ && !inClass) { i++; break; }
-        if (c === 10 || c === 13) break;
-        i++;
-      }
-      while (i < len && isIdentPart(source.charCodeAt(i))) i++;
-      canStartRegex = false;
-      continue;
-    }
-
-    // Single or double quoted string
-    if (ch === 34 /* " */ || ch === 39 /* ' */) {
-      const quote = ch;
-      i++;
-      while (i < len) {
-        const c = source.charCodeAt(i);
-        if (c === 92 /* \ */) { i += 2; continue; }
-        if (c === quote) { i++; break; }
-        if (c === 10 || c === 13) break;
-        i++;
-      }
-      canStartRegex = false;
-      continue;
-    }
-
-    // Template literal
-    if (ch === 96 /* ` */) {
-      i++;
-      while (i < len) {
-        const c = source.charCodeAt(i);
-        if (c === 92 /* \ */) { i += 2; continue; }
-        if (c === 96 /* ` */) { i++; break; }
-        if (c === 36 /* $ */ && i + 1 < len && source.charCodeAt(i + 1) === 123 /* { */) {
-          tplBraceStack.push(braceDepth);
-          braceDepth++;
-          i += 2;
-          canStartRegex = true;
-          break;
-        }
-        i++;
-      }
-      if (i <= len && source.charCodeAt(i - 1) === 96) canStartRegex = false;
-      continue;
-    }
-
-    // Braces / Parens / Brackets
-    if (ch === 123 /* { */) {
-      if (braceDepth === 0 && expectingClassBody) expectingClassBody = false;
-      braceDepth++;
-      i++;
-      canStartRegex = true;
-      continue;
-    }
-    if (ch === 125 /* } */) {
-      braceDepth = Math.max(0, braceDepth - 1);
-      i++;
-      // Resume template literal if closing `${ ... }`
-      if (tplBraceStack.length > 0 && braceDepth === tplBraceStack[tplBraceStack.length - 1]) {
-        tplBraceStack.pop();
-        while (i < len) {
-          const c = source.charCodeAt(i);
-          if (c === 92 /* \ */) { i += 2; continue; }
-          if (c === 96 /* ` */) { i++; break; }
-          if (c === 36 /* $ */ && i + 1 < len && source.charCodeAt(i + 1) === 123 /* { */) {
-            tplBraceStack.push(braceDepth);
-            braceDepth++;
-            i += 2;
-            canStartRegex = true;
-            break;
-          }
-          i++;
-        }
-        if (source.charCodeAt(i - 1) === 96) canStartRegex = false;
-      } else {
-        if (braceDepth === 0 && pendingClassExport && !expectingClassBody) {
-          const cls = pendingClassExport;
-          pendingClassExport = null;
-          out += source.slice(lastEmit, i) + `;globalThis[${JSON.stringify(cls)}]=${cls};`;
-          lastEmit = i;
-        }
-        canStartRegex = true;
-      }
-      continue;
-    }
-    if (ch === 40 /* ( */) { parenDepth++; i++; canStartRegex = true; continue; }
-    if (ch === 41 /* ) */) { parenDepth = Math.max(0, parenDepth - 1); i++; canStartRegex = false; continue; }
-    if (ch === 91 /* [ */) { bracketDepth++; i++; canStartRegex = true; continue; }
-    if (ch === 93 /* ] */) { bracketDepth = Math.max(0, bracketDepth - 1); i++; canStartRegex = false; continue; }
-
-    // Whitespace
-    if (ch <= 32) { i++; continue; }
-
-    // Identifiers / keywords
-    if (isIdentStart(ch)) {
-      const start = i;
-      i++;
-      while (i < len && isIdentPart(source.charCodeAt(i))) i++;
-      const word = source.slice(start, i);
-
-      // Check previous non-whitespace char to avoid rewriting property access like `obj.const`
-      let prevIdx = start - 1;
-      while (prevIdx >= 0 && source.charCodeAt(prevIdx) <= 32) prevIdx--;
-      const prevChar = prevIdx >= 0 ? source.charCodeAt(prevIdx) : 0;
-      const isProp = prevChar === 46 /* . */;
-
-      if (!isProp && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-        if (word === 'const' || word === 'let') {
-          // Ensure followed by whitespace, `{`, or `[` (actual declaration, not `let = 1`)
-          let j = i;
-          while (j < len && source.charCodeAt(j) <= 32) j++;
-          const nextCh = j < len ? source.charCodeAt(j) : 0;
-          if (
-            j > i &&
-            (isIdentStart(nextCh) || nextCh === 123 /* { */ || nextCh === 91 /* [ */)
-          ) {
-            out += source.slice(lastEmit, start) + 'var';
-            lastEmit = i;
-            canStartRegex = true;
-            continue;
-          }
-        } else if (
-          word === 'class' &&
-          prevChar !== 61 /* = */ &&
-          prevChar !== 40 /* ( */ &&
-          prevChar !== 44 /* , */ &&
-          prevChar !== 58 /* : */ &&
-          prevChar !== 63 /* ? */
-        ) {
-          // Top-level named `class Foo ... { ... }` -> keep declaration intact & export to globalThis after `}`
-          let j = i;
-          while (j < len && source.charCodeAt(j) <= 32) j++;
-          if (j > i && j < len && isIdentStart(source.charCodeAt(j))) {
-            const nameStart = j;
-            j++;
-            while (j < len && isIdentPart(source.charCodeAt(j))) j++;
-            const className = source.slice(nameStart, j);
-            if (className !== 'extends') {
-              pendingClassExport = className;
-              expectingClassBody = true;
-              canStartRegex = false;
-              continue;
-            }
-          }
-        }
-      }
-
-      canStartRegex =
-        word === 'return' || word === 'case' || word === 'throw' || word === 'in' ||
-        word === 'of' || word === 'typeof' || word === 'void' || word === 'delete' ||
-        word === 'new' || word === 'else' || word === 'do' || word === 'yield' || word === 'await';
-      continue;
-    }
-
-    // Punctuation / numbers
-    if (ch >= 48 && ch <= 57) {
-      i++;
-      while (i < len && (isIdentPart(source.charCodeAt(i)) || source.charCodeAt(i) === 46)) i++;
-      canStartRegex = false;
-      continue;
-    }
-
-    // Operators & punctuation (`+`, `-`, `*`, `=`, `,`, `;`, `:`, `?`, `!`, `&`, `|`, `^`, `~`, `<`, `>`, `%`)
-    canStartRegex = !(ch === 46 /* . */);
-    i++;
-  }
-
-  if (lastEmit === 0) return source;
-  return out + source.slice(lastEmit);
-}
-
 export function createMzScriptPreparer(extraSkipPlugins?: string[]): ScriptFilter {
   const skipSet = new Set<string>(DEFAULT_SKIP_MZ_PLUGINS);
   if (Array.isArray(extraSkipPlugins)) {
@@ -427,111 +161,6 @@ export function installEffekseerShim(runtime: Record<string, any>): void {
     },
     setLogEnabled() {},
   };
-}
-
-/**
- * Convert WOFF 1.0 (`wOFF` + zlib-compressed SFNT tables) to a raw TrueType/OpenType
- * SFNT `ArrayBuffer` that FreeType / Skia (`nx.js` `FontFace`) can render cleanly.
- * Passes valid raw TTF/OTF/TTC files through unchanged; returns `null` for unsupported
- * formats (such as `.woff2` Brotli) so we never register a broken tofu-box font face.
- */
-export function decodeWoffToSfnt(
-  raw: ArrayBuffer,
-  inflate?: (data: Uint8Array) => Uint8Array,
-): ArrayBuffer | null {
-  if (!raw || raw.byteLength < 12) return null;
-  const view = new DataView(raw);
-  const sig = view.getUint32(0, false);
-
-  // Already a valid raw SFNT / TrueType / OpenType / TTC font
-  if (
-    sig === 0x00010000 || // TrueType
-    sig === 0x4f54544f || // 'OTTO' (CFF OpenType)
-    sig === 0x74727565 || // 'true' (Apple TrueType)
-    sig === 0x74746366    // 'ttcf' (TrueType Collection)
-  ) {
-    return raw;
-  }
-
-  // WOFF 1.0 ('wOFF' = 0x774F4646)
-  if (sig !== 0x774f4646 || raw.byteLength < 44) return null;
-
-  const flavor = view.getUint32(4, false);
-  const numTables = view.getUint16(12, false);
-  const totalSfntSize = view.getUint32(16, false);
-  if (numTables === 0 || 44 + numTables * 20 > raw.byteLength) return null;
-
-  interface WoffEntry {
-    tag: number;
-    offset: number;
-    compLength: number;
-    origLength: number;
-    origChecksum: number;
-  }
-  const entries: WoffEntry[] = [];
-  for (let i = 0; i < numTables; i++) {
-    const off = 44 + i * 20;
-    entries.push({
-      tag: view.getUint32(off, false),
-      offset: view.getUint32(off + 4, false),
-      compLength: view.getUint32(off + 8, false),
-      origLength: view.getUint32(off + 12, false),
-      origChecksum: view.getUint32(off + 16, false),
-    });
-  }
-
-  // Compute SFNT offset table fields
-  let entrySelector = 0;
-  let searchRange = 16;
-  while (searchRange * 2 <= numTables * 16) {
-    searchRange *= 2;
-    entrySelector++;
-  }
-  const rangeShift = numTables * 16 - searchRange;
-
-  // Compute exact output buffer size (12-byte header + 16*numTables directory + 4-byte aligned tables)
-  const dirEnd = 12 + numTables * 16;
-  let calcSize = dirEnd;
-  for (const e of entries) {
-    calcSize += (e.origLength + 3) & ~3;
-  }
-  const outSize = Math.max(totalSfntSize, calcSize);
-  const outBuf = new ArrayBuffer(outSize);
-  const outBytes = new Uint8Array(outBuf);
-  const outView = new DataView(outBuf);
-
-  outView.setUint32(0, flavor, false);
-  outView.setUint16(4, numTables, false);
-  outView.setUint16(6, searchRange, false);
-  outView.setUint16(8, entrySelector, false);
-  outView.setUint16(10, rangeShift, false);
-
-  const srcBytes = new Uint8Array(raw);
-  let writeOff = dirEnd;
-  for (let i = 0; i < numTables; i++) {
-    const e = entries[i];
-    if (e.offset + e.compLength > srcBytes.byteLength) return null;
-    const compSlice = srcBytes.subarray(e.offset, e.offset + e.compLength);
-    let tableData: Uint8Array;
-    if (e.compLength < e.origLength) {
-      if (typeof inflate !== 'function') return null;
-      tableData = inflate(compSlice);
-      if (!tableData || tableData.byteLength < e.origLength) return null;
-    } else {
-      tableData = compSlice;
-    }
-
-    const dirOff = 12 + i * 16;
-    outView.setUint32(dirOff, e.tag, false);
-    outView.setUint32(dirOff + 4, e.origChecksum, false);
-    outView.setUint32(dirOff + 8, writeOff, false);
-    outView.setUint32(dirOff + 12, e.origLength, false);
-
-    outBytes.set(tableData.subarray(0, e.origLength), writeOff);
-    writeOff += (e.origLength + 3) & ~3;
-  }
-
-  return outBuf;
 }
 
 /**
@@ -709,7 +338,6 @@ export interface MzCompatOptions {
   onFatalError?: (title: string, detail: string) => void;
 }
 
-const DISPLAY_MODES: DisplayMode[] = ['fit', 'pixel', 'stretch'];
 
 /**
  * Screen snapshots. SceneManager.snapForBackground (menus, battles, map changes) read the picture back from
@@ -1117,22 +745,6 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
         return null;
       }
     };
-
-    const BmpProto = runtime.Bitmap?.prototype;
-    if (BmpProto && typeof BmpProto.destroy === 'function' && !BmpProto.__drHueDestroyHooked) {
-      BmpProto.__drHueDestroyHooked = true;
-      const origBmpDestroy = BmpProto.destroy;
-      BmpProto.destroy = function () {
-        const rts = this?._drHueRts;
-        if (rts) {
-          this._drHueRts = null;
-          for (const k in rts) {
-            try { rts[k]?.destroy?.(true); } catch { /* ignore */ }
-          }
-        }
-        return origBmpDestroy.apply(this, arguments);
-      };
-    }
 
     const origSprRefresh = SprProto._refresh;
     const origSprUpdCf = SprProto._updateColorFilter;
@@ -1856,87 +1468,8 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
       log('[mz-compat] Shiroin_TallGrass: disabled wading stencil masks, 20 Hz tick & fast scroll');
     }
 
-    // O(1) per-frame spatial index for Game_Map.eventsXy / eventsXyNt (replaces O(N) filter+alloc per call)
-    const GmSpatialProto = runtime.Game_Map?.prototype;
-    const GcbProto = runtime.Game_CharacterBase?.prototype;
-    if (
-      GmSpatialProto &&
-      !GmSpatialProto.__drSpatialEvents &&
-      typeof GmSpatialProto.eventsXy === 'function' &&
-      String(GmSpatialProto.eventsXy).includes('this.events().filter') &&
-      typeof GmSpatialProto.eventsXyNt === 'function' &&
-      String(GmSpatialProto.eventsXyNt).includes('this.events().filter') &&
-      GcbProto &&
-      String(GcbProto.pos ?? '').includes('this._x === x')
-    ) {
-      GmSpatialProto.__drSpatialEvents = true;
-      // Keep spatial index in a WeakMap (never on $gameMap itself) so JsonEx never serializes it into save files.
-      const gridStateByMap = new WeakMap<object, { grid: Map<number, any[]>; fc: number; mapId: number; len: number }>();
-      const ensureGrid = (gm: any) => {
-        const fc = runtime.Graphics?.frameCount ?? 0;
-        const evs = gm._events;
-        const len = evs?.length || 0;
-        let st = gridStateByMap.get(gm);
-        if (st && st.fc === fc && st.mapId === gm._mapId && st.len === len) {
-          return st.grid;
-        }
-        if (!st) {
-          st = { grid: new Map<number, any[]>(), fc: -1, mapId: -1, len: -1 };
-          gridStateByMap.set(gm, st);
-        }
-        const grid = st.grid;
-        grid.clear();
-        if (Array.isArray(evs)) {
-          for (let i = 0, n = evs.length; i < n; i++) {
-            const ev = evs[i];
-            if (!ev) continue;
-            const key = (((ev._x | 0) & 0x7fff) << 15) | ((ev._y | 0) & 0x7fff);
-            let bucket = grid.get(key);
-            if (!bucket) {
-              bucket = [ev];
-              grid.set(key, bucket);
-            } else {
-              bucket.push(ev);
-            }
-          }
-        }
-        st.fc = fc;
-        st.mapId = gm._mapId;
-        st.len = len;
-        return grid;
-      };
-      const origLocate = GcbProto.locate;
-      if (typeof origLocate === 'function' && !GcbProto.__drGridLocate) {
-        GcbProto.__drGridLocate = true;
-        GcbProto.locate = function () {
-          const gm = runtime.$gameMap;
-          const st = gm ? gridStateByMap.get(gm) : undefined;
-          if (st) st.fc = -1;
-          return origLocate.apply(this, arguments);
-        };
-      }
-      GmSpatialProto.eventsXy = function (x: number, y: number) {
-        const bucket = ensureGrid(this).get((((x | 0) & 0x7fff) << 15) | ((y | 0) & 0x7fff));
-        if (!bucket) return [];
-        const out: any[] = [];
-        for (let i = 0; i < bucket.length; i++) {
-          const ev = bucket[i];
-          if (ev._x === x && ev._y === y) out.push(ev);
-        }
-        return out;
-      };
-      GmSpatialProto.eventsXyNt = function (x: number, y: number) {
-        const bucket = ensureGrid(this).get((((x | 0) & 0x7fff) << 15) | ((y | 0) & 0x7fff));
-        if (!bucket) return [];
-        const out: any[] = [];
-        for (let i = 0; i < bucket.length; i++) {
-          const ev = bucket[i];
-          if (ev._x === x && ev._y === y && !ev.isThrough()) out.push(ev);
-        }
-        return out;
-      };
-      log('[mz-compat] Game_Map.eventsXy/eventsXyNt: O(1) spatial index enabled');
-    }
+    const eventLookup = installFastEventLookup(runtime);
+    if (eventLookup.length) log(`[mz-compat] fast event lookup: ${eventLookup.join(', ')}`);
 
     // VisuMZ_5_TiledMZ hot-path optimizations:
     // 1. O(1) cached lookup in TiledTilemap._getTileData (replaces O(N) linear scan per tile per repaint).
@@ -2578,7 +2111,19 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
       const blur = Math.max(0, Number(sh.blurStrength) || 0);
       const key = `${rX}|${rY}|${color}|${blur}`;
       let baked = tfShadowCache.get(key);
+      if (baked && (baked._destroyed || !baked.baseTexture)) {
+        tfShadowCache.delete(key);
+        baked = undefined;
+      }
       if (!baked) {
+        if (tfShadowCache.size >= 64) {
+          const oldestKey = tfShadowCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            const oldBmp = tfShadowCache.get(oldestKey);
+            tfShadowCache.delete(oldestKey);
+            try { oldBmp?.destroy?.(); } catch { /* ignore */ }
+          }
+        }
         const pad = Math.ceil(blur * 2.5) + 2;
         const w = rX * 2 + pad * 2;
         const h = rY * 2 + pad * 2;
@@ -2636,26 +2181,38 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
       }
       return false;
     };
+    type KekeState = { checkedPage: number; autoSkip: boolean };
+    const kekeByEvent = new WeakMap<object, KekeState>();
+    const getKekeState = (ev: any): KekeState => {
+      let st = kekeByEvent.get(ev);
+      if (!st) {
+        st = { checkedPage: -999, autoSkip: false };
+        kekeByEvent.set(ev, st);
+      }
+      return st;
+    };
     const checkKekeBalloonPage = (ev: any) => {
+      if (!ev || typeof ev !== 'object') return;
+      const st = getKekeState(ev);
       const idx = ev._pageIndex;
-      if (ev._drKekeCheckedPage === idx) return;
-      ev._drKekeCheckedPage = idx;
-      if (ev._drKekeAutoSkip) {
+      if (st.checkedPage === idx) return;
+      st.checkedPage = idx;
+      if (st.autoSkip) {
         ev._loopBalloonDeletedKe = false;
-        ev._drKekeAutoSkip = false;
+        st.autoSkip = false;
       }
       if (ev._loopBalloonDeletedKe || ev._loopBalloonCommentKe) return;
       const curPage = typeof ev.page === 'function' ? ev.page() : null;
       const page0 = idx !== 0 ? ev.event?.()?.pages?.[0] : null;
       if (!pageHasBalloonTag(curPage) && !pageHasBalloonTag(page0)) {
         ev._loopBalloonDeletedKe = true;
-        ev._drKekeAutoSkip = true;
+        st.autoSkip = true;
       }
     };
     const origSetupPage = GeProto.setupPage;
     if (typeof origSetupPage === 'function') {
       GeProto.setupPage = function () {
-        this._drKekeCheckedPage = -999;
+        if (this && typeof this === 'object') getKekeState(this).checkedPage = -999;
         const r = origSetupPage.call(this);
         checkKekeBalloonPage(this);
         return r;
@@ -2664,7 +2221,9 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
     const origEvUpdate = GeProto.update;
     if (typeof origEvUpdate === 'function') {
       GeProto.update = function () {
-        if (this._drKekeCheckedPage !== this._pageIndex) checkKekeBalloonPage(this);
+        if (this && typeof this === 'object' && getKekeState(this).checkedPage !== this._pageIndex) {
+          checkKekeBalloonPage(this);
+        }
         return origEvUpdate.call(this);
       };
     }
@@ -3593,6 +3152,10 @@ export function installMzCompat(
     WebAudio.prototype._shouldUseDecoder = () => false;
   }
 
+  installMzAudioCache(runtime, log);
+  installMzFastJsonEx(runtime, log);
+  if (installFastPathfinding(runtime)) log('[mz-compat] typed-array pathfinding (findDirectionTo)');
+
   // 2. Disable PIXI v5 async createImageBitmap path (nx.js Images are already decoded)
   if (PIXI?.settings) {
     PIXI.settings.CREATE_IMAGE_BITMAP = false;
@@ -3638,10 +3201,6 @@ export function installMzCompat(
   installMzOpenTypePixelFontCompat(runtime);
 
   // 4. WebGL2 Minus (-) Quick Menu + Basic/Pro Performance HUD rendered through PIXI v5 over FBO 0!
-  let overlayOpen = false;
-  let hudMode: HudMode = 'off';
-  let selected = 0;
-
   let fpsFrames = 0;
   let fpsLast = performance.now();
   let fpsDisplay = 60;
@@ -3717,102 +3276,14 @@ export function installMzCompat(
 
   let lastOverlayRenderKey = '';
 
-  const returnToLauncher = () => {
-    const sw = getSwitch();
-    try {
-      if (options.returnNroPath && typeof sw?.Application === 'function') {
-        log(`[mz-overlay] returning to launcher NRO -> ${options.returnNroPath}`);
-        new sw.Application(options.returnNroPath).launch();
-        return;
-      }
-      if (typeof sw?.Application?.self?.launch === 'function') {
-        sw.Application.self.launch();
-        return;
-      }
-    } catch (err) {
-      log(`[mz-overlay] handoff failed (${String(err)}), exiting`);
-    }
-    sw?.exit();
-  };
-
-  const setOverlayOpen = (next: boolean) => {
-    if (overlayOpen === next) return;
-    overlayOpen = next;
-    input.setOverlayOpen(next);
-    lastOverlayRenderKey = '';
-    mzMenuPage = 'main';
-    if (next) {
-      // Prime edge flags so holding A/B/D-pad while pressing Minus (-) never immediately closes or fires Resume
-      mzPrevKeys = { up: true, down: true, left: true, right: true, a: true, b: true, x: true };
-    }
-  };
-  let mzMenuPage: 'main' | 'controls' = 'main';
-  const mzControls = createControlsPage(game.gameDir, log);
-  let mzPrevKeys = { up: true, down: true, left: true, right: true, a: true, b: true, x: true };
-
-
-  const menuItems = () => [
-    { label: 'Resume Game', run: () => setOverlayOpen(false) },
-    {
-      label: `Display Mode: ${host.getDisplayMode().toUpperCase()}`,
-      run: () => {
-        const idx = (DISPLAY_MODES.indexOf(host.getDisplayMode()) + 1) % DISPLAY_MODES.length;
-        host.setDisplayMode(DISPLAY_MODES[idx]);
-        lastOverlayRenderKey = '';
-        log(`[mz-overlay] displayMode -> ${DISPLAY_MODES[idx]}`);
-      },
-    },
-    {
-      // WebGL: Auto (the game's own choice), Crisp or Smooth (browser-host.ts texParameteri)
-      label: `Scaling Filter: ${FILTER_LABELS[MZ_FILTER_MODES.includes(host.getFilterMode()) ? host.getFilterMode() : 'auto']}`,
-      run: () => {
-        const cur = MZ_FILTER_MODES.indexOf(host.getFilterMode());
-        const next = MZ_FILTER_MODES[(cur + 1) % MZ_FILTER_MODES.length];
-        host.setFilterMode(next);
-        lastOverlayRenderKey = '';
-        log(`[mz-overlay] filterMode -> ${next}`);
-      },
-    },
-    {
-      label: `Input: ${STICK_MOUSE_LABELS[stickMouse.mode]}`,
-      run: () => {
-        releaseStickMouse(stickMouse, runtime.TouchInput);
-        stickMouse.mode = nextStickMouseMode(stickMouse.mode);
-        saveStickMouseSettings(game.gameDir, stickMouse, log);
-        log(`[mz-overlay] input -> ${STICK_MOUSE_LABELS[stickMouse.mode]}`);
-      },
-    },
-    {
-      label: 'Controls…',
-      run: () => {
-        mzMenuPage = 'controls';
-        mzControls.reset();
-        lastOverlayRenderKey = '';
-      },
-    },
-    {
-      label: `Performance HUD: ${HUD_MODE_LABELS[hudMode]}`,
-      run: () => {
-        hudMode = nextHudMode(hudMode);
-        lastOverlayRenderKey = '';
-      },
-    },
-    {
-      label: 'Run Garbage Collector (gc)',
-      run: () => {
-        try { runtime.gc?.(); log('[mz-overlay] manual gc() triggered'); } catch { /* ignore */ }
-      },
-    },
-    { label: 'Return to Game Select', run: returnToLauncher },
-    {
-      label: 'Exit to hbmenu (kaiHEN)',
-      run: () => {
-        log('[mz-overlay] clean exit requested');
-        getSwitch()?.exit();
-      },
-    },
-  ];
-
+  const menu = createQuickMenu({
+    engine: 'MZ', runtime, host, input, game, returnNroPath: options.returnNroPath,
+    filterModes: MZ_FILTER_MODES,
+    hint: 'A: Confirm  •  B / Minus: Resume  •  X: Menu  •  Y: Dash',
+    accent: '#3dd6a5',
+    highlight: 'rgba(61, 214, 165, 0.25)',
+    onChange: () => { lastOverlayRenderKey = ''; },
+  });
 
   const drawOverlayAndHud = (renderer: any) => {
     const gw = Graphics?.width || 816;
@@ -3826,23 +3297,9 @@ export function installMzCompat(
       fpsLast = now;
     }
 
-    if (overlayOpen) {
-      const held = readMenuKeys(input.pollGamepadRaw());
-      const k = edgeKeys(held, mzPrevKeys);
-      mzPrevKeys = held;
-      if (mzMenuPage === 'controls') {
-        if (mzControls.handle(k) === 'back') mzMenuPage = 'main';
-      } else {
-        const list = menuItems();
-        if (k.up) selected = (selected + list.length - 1) % list.length;
-        if (k.down) selected = (selected + 1) % list.length;
-        if (k.b) setOverlayOpen(false);
-        else if (k.a) list[selected]?.run();
-      }
-    } else {
-      mzPrevKeys = { up: false, down: false, left: false, right: false, a: false, b: false, x: false };
-    }
-
+    menu.handleInput();
+    const overlayOpen = menu.isOpen();
+    const hudMode = menu.hudMode();
     const holdProgress = overlayOpen ? 0 : input.getMinusHoldProgress();
     // The HUD (game resolution) first; the menu and the hold hint are drawn at screen resolution on top.
     if (!overlayOpen && hudMode !== 'off') drawMzHud(renderer, gw, gh);
@@ -3853,32 +3310,14 @@ export function installMzCompat(
     mzScreenOverlay ??= createScreenOverlay(PIXI);
     const so = mzScreenOverlay.canvasFor(ssw, ssh);
     if (!so) return;
-    const screenKey = overlayOpen
-      // every row's text is part of the key, so changing any setting redraws the menu
-      ? `menu|${mzMenuPage}|${selected}|${mzControls.key()}|${menuItems().map((it) => it.label).join('|')}`
-      : `hold|${Math.round(holdProgress * 10)}`;
+    const screenKey = overlayOpen ? menu.key() : `hold|${Math.round(holdProgress * 10)}`;
     if (so.fresh || screenKey !== mzScreenKey) {
       mzScreenKey = screenKey;
       const c = so.ctx;
       const ui = ssw / 1280;
       c.clearRect(0, 0, ssw, ssh);
-      if (overlayOpen) {
-        const accent = '#3dd6a5';
-        const highlight = 'rgba(61, 214, 165, 0.25)';
-        drawQuickMenuPanel(c, ssw, ssh, ui, mzMenuPage === 'controls'
-          ? mzControls.panel(accent, highlight)
-          : {
-              title: `${game.title} - Switch 2 (MZ)`,
-              hint: 'A: Confirm  •  B / Minus: Resume  •  X: Menu  •  Y: Dash',
-              rows: menuItems().map((it) => it.label),
-              selected,
-              footer: `Saves: ${game.saveDir}/`,
-              accent,
-              highlight,
-            });
-      } else {
-        drawMinusHoldHint(c, ssw, ssh, holdProgress, ui);
-      }
+      if (overlayOpen) menu.draw(c, ssw, ssh, ui);
+      else drawMinusHoldHint(c, ssw, ssh, holdProgress, ui);
       mzScreenOverlay.upload();
     }
     try {
@@ -3936,6 +3375,7 @@ export function installMzCompat(
   // Performance HUD at the game's resolution (only redrawn when its content changes)
   let mzHudOverlay: ReturnType<typeof createScreenOverlay> | null = null;
   const drawMzHud = (renderer: any, gw: number, gh: number) => {
+    const hudMode = menu.hudMode();
     const glc = host.getWebGLContext();
     const ssw = glc?.drawingBufferWidth || runtime.screen?.width || 1280;
     const ssh = glc?.drawingBufferHeight || runtime.screen?.height || 720;
@@ -4074,10 +3514,7 @@ export function installMzCompat(
 
       // Poll Minus (-) BEFORE SceneManager.updateInputData() so opening/closing the Quick Menu
       // never leaks physical button 8 into game input on the toggle frame.
-      if (input.isMinusJustPressed()) {
-        setOverlayOpen(!overlayOpen);
-        selected = 0;
-      }
+      if (input.isMinusJustPressed()) menu.toggle();
 
       const gl = host.getWebGLContext();
       // Clear only right before drawing. Between two scenes nothing is drawn and the last picture has to stay,
@@ -4094,7 +3531,7 @@ export function installMzCompat(
       }
       mzDrewFrame = false;
 
-      if (overlayOpen) {
+      if (menu.isOpen()) {
         if (this._canRender?.() && this._app?.renderer) {
           this._app.render();
           drawOverlayAndHud(this._app.renderer);
@@ -4155,7 +3592,7 @@ export function installMzCompat(
         }
       }
 
-      if (hudMode === 'pro') {
+      if (menu.hudMode() === 'pro') {
         const nowTick = performance.now();
         const fDelta = Math.max(0, Math.min(250, nowTick - mzHudPrevFrameMs));
         mzHudPrevFrameMs = nowTick;
@@ -4248,9 +3685,10 @@ export function installMzCompat(
     const readMemMiB = () => {
       try {
         const m = (globalThis as any).Switch?.memoryUsage?.();
+        const heapBytes = m?.usedHeapSize ?? m?.heapUsed ?? m?.used;
         return {
           ext: typeof m?.externalMemory === 'number' ? m.externalMemory / (1024 * 1024) : -1,
-          heap: typeof m?.heapUsed === 'number' ? m.heapUsed / (1024 * 1024) : -1,
+          heap: typeof heapBytes === 'number' ? heapBytes / (1024 * 1024) : -1,
         };
       } catch {
         return { ext: -1, heap: -1 };

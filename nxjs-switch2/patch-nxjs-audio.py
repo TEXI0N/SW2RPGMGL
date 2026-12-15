@@ -256,3 +256,43 @@ if "[switch2] empty packets" not in s:
         s = s.replace(old, new)
     p.write_text(s, encoding="utf-8", newline="\n")
     print("[patched] media-decoder.cc (empty packets)")
+
+# [switch2-audio-prune] Auto-disconnect finished one-shot AudioBufferSourceNodes from their downstream
+# outputs after rendering so long sessions with hundreds of SEs don't accumulate dead edges in destination/gain inputs.
+p_ag = SRC / "audio-graph.cc"
+s_ag = p_ag.read_bytes().decode("utf-8").replace("\r\n", "\n")
+if "[switch2-audio-prune]" not in s_ag:
+    old_rq = """	// Sources not reachable from the destination still progress through their
+	// schedule (so `ended` fires even for unconnected/indirect sources).
+	for (nx_audio_node *n : g->nodes) {
+		if (n->type == NX_AUDIO_NODE_BUFFER_SOURCE &&
+		    n->processed_quantum != g->quantum_id)
+			process_node(g, n, t0);
+	}
+	g->frames_rendered += Q;"""
+    new_rq = """	// [switch2-audio-prune] Sources not reachable from the destination still progress
+	// through their schedule; finished one-shot buffer sources are auto-disconnected.
+	for (nx_audio_node *n : g->nodes) {
+		if (n->type != NX_AUDIO_NODE_BUFFER_SOURCE)
+			continue;
+		if (n->playback_state == NX_AUDIO_SOURCE_FINISHED) {
+			if (!n->outputs.empty()) {
+				for (nx_audio_node *d : n->outputs) {
+					d->inputs.erase(
+					    std::remove(d->inputs.begin(), d->inputs.end(), n),
+					    d->inputs.end());
+				}
+				n->outputs.clear();
+			}
+			continue;
+		}
+		if (n->processed_quantum != g->quantum_id)
+			process_node(g, n, t0);
+	}
+	g->frames_rendered += Q;"""
+    assert s_ag.count(old_rq) == 1, ("audio-graph.cc prune", s_ag.count(old_rq))
+    s_ag = s_ag.replace(old_rq, new_rq)
+    p_ag.write_text(s_ag, encoding="utf-8", newline="\n")
+    print("[patched] audio-graph.cc (prune)")
+else:
+    print("[ok] audio-graph.cc (prune) already patched")

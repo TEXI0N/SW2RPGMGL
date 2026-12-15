@@ -2,12 +2,15 @@
 # Makes a Switch-safe copy of a game whose file or folder names use Japanese (or other
 # non-ASCII) characters: the Switch can't show, copy or delete such files reliably.
 #
-# Usage: ./make-ftp-safe.sh "/path/to/GameFolder" [...]
+# Usage: ./make-ftp-safe.sh [--all] "/path/to/GameFolder" [...]
 #
 # Output: "<parent>/switch-safe/<GameFolder>/", a full copy of the game where every
 # non-ASCII file is renamed to _jp_0001.png, _jp_0002.ogg, ... and listed in _jp_map.txt
 # (and www/_jp_map.txt for MV / MZ). Every engine reads the map at start, so the game
 # sees the original names. The original folder is not changed.
+#
+# The browser runtime MV / MZ games bring along for Windows (nw.dll and the files that belong to it,
+# 100-250 MB) is left out of the copy, unless --all is given. Such a copy does not start on a PC.
 # Needs bash, coreutils, findutils and iconv (all standard on Linux).
 
 export LC_ALL=C
@@ -147,8 +150,47 @@ convert_folder() {
     printf '%s\n' "$converted" >&3
 }
 
+# The Windows runtime of MV / MZ games (NW.js, Electron). Only these names, and only in the folder the runtime is in.
+RUNTIME_FILES="
+    nw.dll nw_elf.dll node.dll ffmpeg.dll ffmpegsumo.dll pdf.dll libegl.dll libglesv2.dll
+    d3dcompiler_43.dll d3dcompiler_46.dll d3dcompiler_47.dll dxcompiler.dll dxil.dll vulkan-1.dll
+    vk_swiftshader.dll vk_swiftshader_icd.json icudtl.dat natives_blob.bin snapshot_blob.bin
+    v8_context_snapshot.bin nw.pak nw_100_percent.pak nw_200_percent.pak resources.pak
+    chrome_100_percent.pak chrome_200_percent.pak nwjc.exe chromedriver.exe notification_helper.exe
+    payload.exe nacl_irt_x86_64.nexe nacl_irt_x86_32.nexe debug.log
+"
+KEEP_ALL=0
+
+# Removes the runtime from the copy; prints the bytes saved
+remove_windows_runtime() {
+    local root="$1" saved=0 data dir file name low size
+    while IFS= read -r -d '' data; do
+        dir=$(dirname -- "$data")
+        has_entry "$dir" nw.dll || has_entry "$dir" resources.pak || continue
+        while IFS= read -r -d '' file; do
+            name=${file##*/}
+            low=$(printf '%s' "$name" | tr 'A-Z' 'a-z')
+            size=$(stat -c %s -- "$file")
+            case "${file#"$dir"/}" in
+                */*) ;; # found in one of the runtime's folders below
+                *)
+                    if [ "$low" = credits.html ]; then
+                        # the browser's own licence list (several MB), not a small page of the game
+                        [ "$size" -gt 512000 ] || continue
+                    else
+                        case " $(echo $RUNTIME_FILES) " in *" $low "*) ;; *) continue ;; esac
+                    fi ;;
+            esac
+            rm -f -- "$file" && saved=$((saved + size))
+        done < <(find "$dir" -maxdepth 1 -type f -print0
+                 find "$dir" -mindepth 2 -type f \( -ipath "$dir/locales/*.pak" -o -ipath "$dir/locales/*.pak.info" \
+                     -o -ipath "$dir/swiftshader/*.dll" -o -ipath "$dir/pnacl/*" \) -print0)
+    done < <(find "$root" -type f -iname icudtl.dat -print0)
+    printf '%s' "$saved"
+}
+
 make_switch_copy() {
-    local src name outroot outname dst converted title
+    local src name outroot outname dst converted title saved=0
     if [ ! -d "$1" ]; then
         printf '[error] Not a folder: %s\n' "$1"
         return 1
@@ -170,6 +212,7 @@ make_switch_copy() {
         rm -rf -- "$dst"
         return 1
     fi
+    [ "$KEEP_ALL" = 1 ] || saved=$(remove_windows_runtime "$dst")
     if ! converted=$( { convert_folder "$dst" >&4; } 3>&1 ) || [ -z "$converted" ]; then
         printf '[error] renaming failed\n'
         rm -rf -- "$dst"
@@ -186,15 +229,18 @@ make_switch_copy() {
     echo ""
     echo "==================================================================="
     printf "  '%s': %s file(s) renamed\n" "$name" "$converted"
+    [ "$saved" -gt 0 ] && printf '  Left out %s MB of files only Windows needs (this copy does not start on a PC)\n' "$((saved / 1048576))"
     printf '  Switch-safe copy: %s\n' "$dst"
     echo "  Copy this folder to sdmc:/switch/SW2RPGMGL/games/"
     echo "  (the original folder was not changed)"
     echo "==================================================================="
 }
 
+if [ "${1:-}" = --all ]; then KEEP_ALL=1; shift; fi
 if [ $# -eq 0 ]; then
-    echo "Usage: $0 /path/to/GameFolder [...]"
+    echo "Usage: $0 [--all] /path/to/GameFolder [...]"
     echo "Makes a Switch-safe copy in a \"switch-safe\" folder next to each game."
+    echo "The files only Windows needs are left out; --all keeps them."
     exit 1
 fi
 command -v iconv >/dev/null 2>&1 || { echo "[error] iconv is missing"; exit 1; }

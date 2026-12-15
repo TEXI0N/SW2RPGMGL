@@ -31,11 +31,10 @@ import {
   detectMvWebGLReason,
   extractIndexScripts,
   installMvCompat,
-  installTilemapTrampoline,
   mountIndexHtmlCanvases,
-  registerFontFamilySync,
-  registerGameFonts,
 } from './mv-compat';
+import { registerFontFamilySync, registerGameFonts } from './mv-fonts';
+import { installTilemapTrampoline } from './mv-patches';
 import { installNodeCompat } from './node-compat';
 import { applyOutputSize, uiScale } from './output-size';
 import { createOverlay } from './overlay';

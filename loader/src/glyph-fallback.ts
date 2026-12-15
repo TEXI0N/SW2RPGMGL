@@ -161,6 +161,16 @@ const LOOKALIKES: Record<number, number[]> = {
   0x2018: [0x27], 0x2019: [0x27], 0x201c: [0x22], 0x201d: [0x22], 0x30fb: [0xb7],
 };
 
+/**
+ * Characters the Switch system font lacks as well (it drew a dot instead of "❤"): the one it has in their
+ * place. Variation selectors only pick a glyph's style and are never drawn.
+ */
+function systemFontChar(cp: number, ch: string): string {
+  if (cp === 0xfe0e || cp === 0xfe0f) return '';
+  if (cp === 0x2763 || cp === 0x2764 || (cp >= 0x1f493 && cp <= 0x1f49f)) return '\u2665';
+  return ch;
+}
+
 function lookalikeFor(cov: Coverage, cp: number): number {
   const list = LOOKALIKES[cp];
   if (list) for (const alt of list) if (covers(cov, alt)) return alt;
@@ -224,9 +234,11 @@ export function splitByCoverage(text: string, primary: string): Array<[string, b
   }
   if (!missing) return null;
   const runs: Array<[string, boolean]> = [];
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
+  for (const raw of text) {
+    const cp = raw.codePointAt(0)!;
     const fb = !isControl(cp) && !covers(cov, cp);
+    const ch = fb ? systemFontChar(cp, raw) : raw;
+    if (!ch) continue;
     const joinable = isControl(cp) || (isSpace(cp) && !fb);
     const last = runs[runs.length - 1];
     if (last && (last[1] === fb || joinable)) last[0] += ch;

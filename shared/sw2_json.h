@@ -1,5 +1,5 @@
-// Small JSON reader/writer for sw2rpgmgl.json (the same code as the launcher's), so a change keeps the rest of
-// the file as it was.
+// Small JSON reader/writer for sw2rpgmgl.json and launcher.json, shared by the launcher and the WOLF engine.
+// A change keeps the rest of the file as it was.
 #pragma once
 
 #include <cctype>
@@ -229,6 +229,5 @@ inline void jsonRemove(JVal& o, const std::string& key) {
         if (o.obj[k].first == key) { o.obj.erase(o.obj.begin() + static_cast<long>(k)); return; }
     }
 }
-
 
 }  // namespace sw2json

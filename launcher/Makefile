@@ -14,7 +14,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE   := SW2RPGMGL
 APP_AUTHOR  := Texion
-APP_VERSION := 0.3.12
+APP_VERSION := 0.3.13
 APP_ICON    := ../loader/icon.jpg
 
 TARGET      := SW2RPGMGL
@@ -28,6 +28,7 @@ ARCH        := $(SWITCH2_CPU) -mtp=soft -fPIE -ftls-model=local-exec
 CXXFLAGS    := -O2 -Wall -Wextra -std=c++20 -pthread -ffunction-sections -fdata-sections \
                $(ARCH) -D__SWITCH__ -D__SWITCH2__ -D_DEFAULT_SOURCE \
                -DSW2RPGMGL_VERSION=\"$(APP_VERSION)\" \
+               -I../shared \
                -I$(DEVKITPRO)/portlibs/switch2/include \
                -I$(DEVKITPRO)/portlibs/switch/include \
                -I$(DEVKITPRO)/portlibs/switch/include/freetype2 \
@@ -53,7 +54,7 @@ all: $(BUILD)/$(TARGET).nro
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/main.o: src/main.cpp src/exe_icon.h Makefile | $(BUILD)
+$(BUILD)/main.o: src/main.cpp src/exe_icon.h ../shared/sw2_json.h Makefile | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD)/$(TARGET).elf: $(OBJS)

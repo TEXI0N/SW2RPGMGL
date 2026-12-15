@@ -65,7 +65,7 @@ async function launchMzGame(
   setNativeScripts(game.config.nativeScripts !== false, log);
   const scriptPreparer = createMzScriptPreparer(game.config.skipPlugins);
   const scriptCache = createScriptCache(sw, game.gameDir, 'mz',
-    'romfs:/mz-main.js', SW2RPGMGL_VERSION, game.config.skipPlugins);
+    'romfs:/main.js', SW2RPGMGL_VERSION, game.config.skipPlugins);
   const host = createBrowserHost(assets, scriptPreparer, screen, {
     scriptCache,
     gameTitle: game.title,

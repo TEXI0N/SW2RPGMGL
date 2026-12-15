@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "exe_icon.h"
+#include "sw2_json.h"
 
 #include <algorithm>
 #include <cctype>
@@ -47,7 +48,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.12"
+#define SW2RPGMGL_VERSION "0.3.13"
 #endif
 
 namespace {
@@ -138,16 +139,70 @@ std::string readTextFile(const std::string& p, size_t maxBytes = 512 * 1024) {
     return out;
 }
 
-std::vector<std::string> listDirNames(const std::string& dir) {
-    std::vector<std::string> names;
+struct DirEntryInfo {
+    std::string name;
+    bool isDir = false;
+    uint64_t size = 0;
+};
+
+std::vector<DirEntryInfo> listDirEntries(const std::string& dir) {
+    std::vector<DirEntryInfo> out;
+    if (dir.compare(0, 5, "sdmc:") == 0) {
+        FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc");
+        std::string p = dir.substr(5);
+        if (p.empty()) p = "/";
+        if (fs && p.size() < FS_MAX_PATH) {
+            char path[FS_MAX_PATH] = {};
+            memcpy(path, p.c_str(), p.size());
+            FsDir d;
+            if (R_SUCCEEDED(fsFsOpenDirectory(fs, path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &d))) {
+                static std::atomic<bool> loggedFsDirRead{false};
+                if (!loggedFsDirRead.exchange(true)) {
+                    logMsg("[scan] batched fsDirRead active");
+                }
+                std::vector<FsDirectoryEntry> buf(128);
+                for (;;) {
+                    s64 n = 0;
+                    if (R_FAILED(fsDirRead(&d, &n, buf.size(), buf.data())) || n <= 0) break;
+                    for (s64 i = 0; i < n; i++) {
+                        const FsDirectoryEntry& e = buf[static_cast<size_t>(i)];
+                        if (!e.name[0]) continue;
+                        if (strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0) continue;
+                        out.push_back({e.name, e.type == FsDirEntryType_Dir, static_cast<uint64_t>(e.file_size)});
+                    }
+                }
+                fsDirClose(&d);
+                return out;
+            }
+        }
+    }
     DIR* d = opendir(dir.c_str());
-    if (!d) return names;
+    if (!d) return out;
     while (struct dirent* ent = readdir(d)) {
         if (ent->d_name[0] == '\0') continue;
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        names.emplace_back(ent->d_name);
+        bool dirFlag = false;
+        uint64_t sz = 0;
+        if (ent->d_type == DT_DIR) {
+            dirFlag = true;
+        } else if (ent->d_type == DT_UNKNOWN) {
+            struct stat st {};
+            if (stat((dir + "/" + ent->d_name).c_str(), &st) == 0) {
+                dirFlag = S_ISDIR(st.st_mode);
+                sz = static_cast<uint64_t>(st.st_size);
+            }
+        }
+        out.push_back({ent->d_name, dirFlag, sz});
     }
     closedir(d);
+    return out;
+}
+
+std::vector<std::string> listDirNames(const std::string& dir) {
+    auto entries = listDirEntries(dir);
+    std::vector<std::string> names;
+    names.reserve(entries.size());
+    for (auto& e : entries) names.push_back(std::move(e.name));
     return names;
 }
 
@@ -210,224 +265,7 @@ std::string readGameConfigText(const std::string& gameDir) {
     return readTextFile(gameDir + "/" + kOldGameCfgName, 256 * 1024);
 }
 
-// Small JSON value: enough to edit the settings file while keeping everything else in it as it was.
-struct JVal {
-    enum Type { Null, Bool, Num, Str, Arr, Obj } type = Null;
-    bool b = false;
-    std::string s;  // string, or the text of a number
-    std::vector<JVal> arr;
-    std::vector<std::pair<std::string, JVal>> obj;
-};
-
-struct JParser {
-    const std::string& t;
-    size_t i = 0;
-    void ws() {
-        while (i < t.size() && (t[i] == ' ' || t[i] == '\t' || t[i] == '\n' || t[i] == '\r')) i++;
-    }
-    bool lit(const char* w) {
-        size_t n = strlen(w);
-        if (t.compare(i, n, w) == 0) { i += n; return true; }
-        return false;
-    }
-    bool hex4(unsigned& cp) {
-        if (i + 4 > t.size()) return false;
-        cp = 0;
-        for (int k = 0; k < 4; k++) {
-            char c = t[i++];
-            cp <<= 4;
-            if (c >= '0' && c <= '9') cp |= static_cast<unsigned>(c - '0');
-            else if (c >= 'a' && c <= 'f') cp |= static_cast<unsigned>(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') cp |= static_cast<unsigned>(c - 'A' + 10);
-            else return false;
-        }
-        return true;
-    }
-    static void putUtf8(std::string& o, unsigned cp) {
-        if (cp < 0x80) o.push_back(static_cast<char>(cp));
-        else if (cp < 0x800) { o.push_back(static_cast<char>(0xC0 | (cp >> 6))); o.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
-        else if (cp < 0x10000) {
-            o.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-            o.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            o.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else {
-            o.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-            o.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-            o.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            o.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        }
-    }
-    bool str(std::string& o) {
-        if (i >= t.size() || t[i] != '"') return false;
-        i++;
-        while (i < t.size()) {
-            char c = t[i++];
-            if (c == '"') return true;
-            if (c != '\\') { o.push_back(c); continue; }
-            if (i >= t.size()) return false;
-            char e = t[i++];
-            switch (e) {
-                case '"': case '\\': case '/': o.push_back(e); break;
-                case 'b': o.push_back('\b'); break;
-                case 'f': o.push_back('\f'); break;
-                case 'n': o.push_back('\n'); break;
-                case 'r': o.push_back('\r'); break;
-                case 't': o.push_back('\t'); break;
-                case 'u': {
-                    unsigned cp = 0;
-                    if (!hex4(cp)) return false;
-                    if (cp >= 0xD800 && cp < 0xDC00 && t.compare(i, 2, "\\u") == 0) {
-                        i += 2;
-                        unsigned lo = 0;
-                        if (!hex4(lo)) return false;
-                        if (lo >= 0xDC00 && lo < 0xE000) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                    }
-                    putUtf8(o, cp);
-                    break;
-                }
-                default: return false;
-            }
-        }
-        return false;
-    }
-    bool val(JVal& v, int depth = 0) {
-        if (depth > 32) return false;
-        ws();
-        if (i >= t.size()) return false;
-        const char c = t[i];
-        if (c == '{') {
-            v.type = JVal::Obj;
-            i++;
-            ws();
-            if (i < t.size() && t[i] == '}') { i++; return true; }
-            for (;;) {
-                ws();
-                std::string k;
-                if (!str(k)) return false;
-                ws();
-                if (i >= t.size() || t[i] != ':') return false;
-                i++;
-                JVal x;
-                if (!val(x, depth + 1)) return false;
-                v.obj.emplace_back(std::move(k), std::move(x));
-                ws();
-                if (i < t.size() && t[i] == ',') { i++; continue; }
-                if (i < t.size() && t[i] == '}') { i++; return true; }
-                return false;
-            }
-        }
-        if (c == '[') {
-            v.type = JVal::Arr;
-            i++;
-            ws();
-            if (i < t.size() && t[i] == ']') { i++; return true; }
-            for (;;) {
-                JVal x;
-                if (!val(x, depth + 1)) return false;
-                v.arr.push_back(std::move(x));
-                ws();
-                if (i < t.size() && t[i] == ',') { i++; continue; }
-                if (i < t.size() && t[i] == ']') { i++; return true; }
-                return false;
-            }
-        }
-        if (c == '"') { v.type = JVal::Str; return str(v.s); }
-        if (lit("true")) { v.type = JVal::Bool; v.b = true; return true; }
-        if (lit("false")) { v.type = JVal::Bool; v.b = false; return true; }
-        if (lit("null")) { v.type = JVal::Null; return true; }
-        const size_t st = i;
-        while (i < t.size() && (std::isdigit(static_cast<unsigned char>(t[i])) || t[i] == '+' || t[i] == '-' ||
-                                t[i] == '.' || t[i] == 'e' || t[i] == 'E')) {
-            i++;
-        }
-        if (i == st) return false;
-        v.type = JVal::Num;
-        v.s = t.substr(st, i - st);
-        return true;
-    }
-};
-
-bool parseJson(const std::string& text, JVal& out) {
-    JParser p{text};
-    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) p.i = 3;
-    p.ws();
-    if (p.i >= text.size()) { out = JVal{}; out.type = JVal::Obj; return true; }  // empty file
-    if (!p.val(out)) return false;
-    p.ws();
-    return p.i == text.size();
-}
-
-void jsonEscape(std::string& o, const std::string& s) {
-    o += '"';
-    for (unsigned char c : s) {
-        if (c == '"' || c == '\\') { o += '\\'; o += static_cast<char>(c); }
-        else if (c == '\n') o += "\\n";
-        else if (c == '\r') o += "\\r";
-        else if (c == '\t') o += "\\t";
-        else if (c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
-        else o += static_cast<char>(c);
-    }
-    o += '"';
-}
-
-void jsonWrite(std::string& o, const JVal& v, int ind) {
-    switch (v.type) {
-        case JVal::Null: o += "null"; break;
-        case JVal::Bool: o += v.b ? "true" : "false"; break;
-        case JVal::Num: o += v.s; break;
-        case JVal::Str: jsonEscape(o, v.s); break;
-        case JVal::Arr: {
-            if (v.arr.empty()) { o += "[]"; break; }
-            bool flat = true;
-            for (const auto& x : v.arr) flat = flat && x.type != JVal::Arr && x.type != JVal::Obj;
-            if (flat) {
-                o += '[';
-                for (size_t k = 0; k < v.arr.size(); k++) { if (k) o += ", "; jsonWrite(o, v.arr[k], ind); }
-                o += ']';
-                break;
-            }
-            o += "[\n";
-            for (size_t k = 0; k < v.arr.size(); k++) {
-                o.append(static_cast<size_t>(ind + 2), ' ');
-                jsonWrite(o, v.arr[k], ind + 2);
-                if (k + 1 < v.arr.size()) o += ',';
-                o += '\n';
-            }
-            o.append(static_cast<size_t>(ind), ' ');
-            o += ']';
-            break;
-        }
-        case JVal::Obj: {
-            if (v.obj.empty()) { o += "{}"; break; }
-            o += "{\n";
-            for (size_t k = 0; k < v.obj.size(); k++) {
-                o.append(static_cast<size_t>(ind + 2), ' ');
-                jsonEscape(o, v.obj[k].first);
-                o += ": ";
-                jsonWrite(o, v.obj[k].second, ind + 2);
-                if (k + 1 < v.obj.size()) o += ',';
-                o += '\n';
-            }
-            o.append(static_cast<size_t>(ind), ' ');
-            o += '}';
-            break;
-        }
-    }
-}
-
-const JVal* jsonGet(const JVal& o, const std::string& key) {
-    for (const auto& [k, v] : o.obj) if (k == key) return &v;
-    return nullptr;
-}
-void jsonSet(JVal& o, const std::string& key, JVal v) {
-    for (auto& [k, x] : o.obj) if (k == key) { x = std::move(v); return; }
-    o.obj.emplace_back(key, std::move(v));
-}
-void jsonRemove(JVal& o, const std::string& key) {
-    for (size_t k = 0; k < o.obj.size(); k++) {
-        if (o.obj[k].first == key) { o.obj.erase(o.obj.begin() + static_cast<long>(k)); return; }
-    }
-}
+using namespace sw2json;  // JVal, parseJson, jsonWrite, jsonGet / jsonSet / jsonRemove
 
 struct GameCfgFile {
     JVal root;
@@ -1596,18 +1434,14 @@ std::atomic<bool> g_cancelScan{false};
 
 void scanGamesRoot(const std::string& rootDir, const std::string& idPrefix, std::vector<GameEntry>& games) {
     if (!isDir(rootDir)) return;
-    for (const auto& name : listDirNames(rootDir)) {
+    for (const auto& ent : listDirEntries(rootDir)) {
         if (g_cancelScan) return;
+        if (!ent.isDir) continue;
+        const std::string& name = ent.name;
         if (name.empty() || name[0] == '.') continue;
         std::string lower = toLower(name);
         if (IGNORED_DIRS.count(lower)) continue;
-        if (endsWithIgnoreCase(lower, ".nro") || endsWithIgnoreCase(lower, ".ini") ||
-            endsWithIgnoreCase(lower, ".log") || endsWithIgnoreCase(lower, ".json") ||
-            endsWithIgnoreCase(lower, ".txt") || endsWithIgnoreCase(lower, ".md")) {
-            continue;
-        }
         std::string dir = rootDir + "/" + name;
-        if (!isDir(dir)) continue;
 
         std::string fullId = idPrefix.empty() ? name : (idPrefix + "/" + name);
         GameEntry g;
@@ -1617,11 +1451,12 @@ void scanGamesRoot(const std::string& rootDir, const std::string& idPrefix, std:
             continue;
         }
         // Check 1 level deeper for nested unzip folders
-        for (const auto& sub : listDirNames(dir)) {
+        for (const auto& subEnt : listDirEntries(dir)) {
             if (g_cancelScan) return;
+            if (!subEnt.isDir) continue;
+            const std::string& sub = subEnt.name;
             if (sub.empty() || sub[0] == '.' || IGNORED_DIRS.count(toLower(sub))) continue;
             std::string subDir = dir + "/" + sub;
-            if (!isDir(subDir)) continue;
             GameEntry nested;
             if (tryInspectFolder(fullId + "/" + sub, name, subDir, nested)) {
                 logMsg("[games] + '%s' [%s] (nested: %s)", nested.title.c_str(),
@@ -2349,11 +2184,13 @@ public:
         cv_.notify_one();
     }
 
-    // Moves the finished icons into `cache` (by path).
-    void collect(std::unordered_map<std::string, Icon>& cache) {
+    // Moves the finished icons into `cache` (by path). Returns true if any new icon arrived.
+    bool collect(std::unordered_map<std::string, Icon>& cache) {
         std::lock_guard<std::mutex> lock(m_);
+        bool any = !done_.empty();
         for (auto& d : done_) cache[d.first] = std::move(d.second);
         done_.clear();
+        return any;
     }
 
     // Forgets queued and requested icons (a rescan: an icon file may have been replaced).
@@ -2395,6 +2232,100 @@ private:
     std::thread worker_;  // last: started after the members it uses
 };
 
+// Persistent disk cache of resized 56x56 + 112x112 game icons (<launcherDir>/icons.cache).
+// Avoids re-reading .exe resources / PNGs / JPEGs on every launcher start; cleared on X rescan.
+static constexpr char kIconCacheMagic[8] = {'S', 'W', '2', 'I', 'C', 'N', '0', '1'};
+static constexpr uint32_t kIconCacheMaxEntries = 256;
+
+bool loadIconDiskCache(const std::string& launcherDir, std::unordered_map<std::string, IconLoader::Icon>& cache) {
+    const std::string path = launcherDir + "/icons.cache";
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char magic[8] = {};
+    uint32_t count = 0;
+    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, kIconCacheMagic, 8) != 0 ||
+        fread(&count, sizeof(count), 1, f) != 1 || count > kIconCacheMaxEntries) {
+        fclose(f);
+        return false;
+    }
+    size_t loaded = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t pathLen = 0;
+        uint16_t dims[4] = {};  // smallW, smallH, largeW, largeH
+        if (fread(&pathLen, sizeof(pathLen), 1, f) != 1 || pathLen == 0 || pathLen > 1024) break;
+        std::string iconPath(pathLen, '\0');
+        if (fread(&iconPath[0], 1, pathLen, f) != pathLen) break;
+        if (fread(dims, sizeof(uint16_t), 4, f) != 4) break;
+        if (dims[0] == 0 || dims[1] == 0 || dims[2] == 0 || dims[3] == 0 ||
+            dims[0] > 256 || dims[1] > 256 || dims[2] > 256 || dims[3] > 256) break;
+        IconLoader::Icon ic;
+        ic.small.w = dims[0];
+        ic.small.h = dims[1];
+        ic.small.pixels.resize(static_cast<size_t>(dims[0]) * dims[1] * 4);
+        ic.large.w = dims[2];
+        ic.large.h = dims[3];
+        ic.large.pixels.resize(static_cast<size_t>(dims[2]) * dims[3] * 4);
+        if (fread(ic.small.pixels.data(), 1, ic.small.pixels.size(), f) != ic.small.pixels.size()) break;
+        if (fread(ic.large.pixels.data(), 1, ic.large.pixels.size(), f) != ic.large.pixels.size()) break;
+        cache[std::move(iconPath)] = std::move(ic);
+        loaded++;
+    }
+    fclose(f);
+    if (loaded > 0) {
+        logMsg("[icons] loaded %zu cached icon(s) from icons.cache", loaded);
+        return true;
+    }
+    return false;
+}
+
+void saveIconDiskCache(const std::string& launcherDir, const std::unordered_map<std::string, IconLoader::Icon>& cache) {
+    uint32_t count = 0;
+    for (const auto& kv : cache) {
+        if (kv.second.small.valid() && kv.second.large.valid() && kv.first.size() <= 1024) {
+            if (++count >= kIconCacheMaxEntries) break;
+        }
+    }
+    if (count == 0) return;
+    const std::string finalPath = launcherDir + "/icons.cache";
+    const std::string tmpPath = finalPath + ".tmp";
+    FILE* f = fopen(tmpPath.c_str(), "wb");
+    if (!f) return;
+    bool ok = (fwrite(kIconCacheMagic, 1, 8, f) == 8 && fwrite(&count, sizeof(count), 1, f) == 1);
+    uint32_t written = 0;
+    for (const auto& kv : cache) {
+        if (!ok || written >= count) break;
+        if (!kv.second.small.valid() || !kv.second.large.valid() || kv.first.size() > 1024) continue;
+        uint32_t pathLen = static_cast<uint32_t>(kv.first.size());
+        uint16_t dims[4] = {
+            static_cast<uint16_t>(kv.second.small.w),
+            static_cast<uint16_t>(kv.second.small.h),
+            static_cast<uint16_t>(kv.second.large.w),
+            static_cast<uint16_t>(kv.second.large.h),
+        };
+        const size_t smallBytes = static_cast<size_t>(dims[0]) * dims[1] * 4;
+        const size_t largeBytes = static_cast<size_t>(dims[2]) * dims[3] * 4;
+        ok = (fwrite(&pathLen, sizeof(pathLen), 1, f) == 1 &&
+              fwrite(kv.first.data(), 1, pathLen, f) == pathLen &&
+              fwrite(dims, sizeof(uint16_t), 4, f) == 4 &&
+              fwrite(kv.second.small.pixels.data(), 1, smallBytes, f) == smallBytes &&
+              fwrite(kv.second.large.pixels.data(), 1, largeBytes, f) == largeBytes);
+        written++;
+    }
+    if (ok) {
+        if (fflush(f) != 0) ok = false;
+        else fsync(fileno(f));
+    }
+    fclose(f);
+    if (ok) {
+        remove(finalPath.c_str());
+        if (rename(tmpPath.c_str(), finalPath.c_str()) == 0) {
+            logMsg("[icons] saved %u cached icon(s) to icons.cache", written);
+            return;
+        }
+    }
+    remove(tmpPath.c_str());
+}
+
 } // namespace
 
 // ============================================================================
@@ -2423,6 +2354,27 @@ public:
                  Done, Failed, Cancelled };
 
     explicit Updater(std::string launcherDir) : dir_(std::move(launcherDir)) {}
+
+    // Put back any "<nro>.old" left behind if power failed in the middle of replacing an engine or the launcher.
+    static void recoverOldFiles(const std::string& launcherDir) {
+        auto checkDir = [](const std::string& d) {
+            for (const std::string& name : listDirNames(d)) {
+                if (name.size() <= 4 || name.compare(name.size() - 4, 4, ".old") != 0) continue;
+                const std::string oldPath = d + "/" + name;
+                const std::string target = d + "/" + name.substr(0, name.size() - 4);
+                if (!isRegularFile(oldPath)) continue;
+                if (!isRegularFile(target)) {
+                    if (rename(oldPath.c_str(), target.c_str()) == 0) {
+                        logMsg("[update] restored %s from .old (interrupted update)", target.c_str());
+                    }
+                } else {
+                    remove(oldPath.c_str());
+                }
+            }
+        };
+        checkDir(launcherDir);
+        checkDir(launcherDir + "/engines");
+    }
 
     void startCheck() { check_ = std::thread([this]() { runCheck(); }); }
 
@@ -2879,7 +2831,9 @@ private:
             while ((n = unzReadCurrentFile(z, buf.data(), static_cast<unsigned>(buf.size()))) > 0) {
                 if (fwrite(buf.data(), 1, static_cast<size_t>(n), of) != static_cast<size_t>(n)) writeOk = false;
             }
-            fclose(of);
+            if (fflush(of) != 0) writeOk = false;
+            if (fileno(of) >= 0 && fsync(fileno(of)) != 0) writeOk = false;
+            if (fclose(of) != 0) writeOk = false;
             const int closeRc = unzCloseCurrentFile(z);  // UNZ_CRCERROR: the file's CRC does not match
             if (n < 0 || !writeOk || closeRc != UNZ_OK) {
                 unzClose(z);
@@ -2895,18 +2849,28 @@ private:
             return;
         }
 
-        // 4. replace: engines first, the launcher last
+        // 4. replace: engines first, the launcher last. Keep each previous file as "<file>.old" until the new
+        //    file is renamed into place, so a power cut mid-swap never leaves a missing launcher or engine.
         state_ = Installing;
         installStarted_ = true;
         std::stable_partition(files.begin(), files.end(), [](const std::string& p) { return p != "SW2RPGMGL.nro"; });
         for (const std::string& p : files) {
             const std::string target = dir_ + "/" + p;
+            const std::string old = target + ".old";
             mkdirs(target.substr(0, target.rfind('/')));
-            remove(target.c_str());
-            if (rename((staging + "/" + p).c_str(), target.c_str()) != 0) {
-                fail("cannot replace " + p + " (errno " + std::to_string(errno) + ")");
+            remove(old.c_str());
+            const bool hadTarget = isRegularFile(target);
+            if (hadTarget && rename(target.c_str(), old.c_str()) != 0) {
+                fail("cannot back up " + p + " (errno " + std::to_string(errno) + ")");
                 return;
             }
+            if (rename((staging + "/" + p).c_str(), target.c_str()) != 0) {
+                const int errNo = errno;
+                if (hadTarget) rename(old.c_str(), target.c_str());
+                fail("cannot replace " + p + " (errno " + std::to_string(errNo) + ")");
+                return;
+            }
+            if (hadTarget) remove(old.c_str());
             logMsg("[update] replaced %s", p.c_str());
         }
         removeTree(upd);
@@ -2940,6 +2904,7 @@ int main(int argc, char* argv[]) {
     logMsg("=== SW2RPGMGL v" SW2RPGMGL_VERSION " (Native libounce UI — launcher.log) ===");
     logMsg("selfNro: %s", selfNro.c_str());
     logMsg("launcherDir: %s", launcherDir.c_str());
+    Updater::recoverOldFiles(launcherDir);
     Updater updater(launcherDir);  // asks GitHub for a newer release on its own thread; never waited for
     updater.startCheck();
 
@@ -2991,6 +2956,8 @@ int main(int argc, char* argv[]) {
     std::vector<GameEntry> scannedGames;
     IconLoader iconLoader;                                        // decodes game icons off the drawing thread
     std::unordered_map<std::string, IconLoader::Icon> iconCache;  // finished icons, by icon file path
+    bool iconCacheDirty = false;
+    loadIconDiskCache(launcherDir, iconCache);
     std::atomic<bool> scanDone{false};
     std::thread scanThread;
     if (fromCache) {
@@ -3143,6 +3110,8 @@ int main(int argc, char* argv[]) {
         scanDone = false;
         iconLoader.clear();  // an icon file may have been replaced
         iconCache.clear();
+        iconCacheDirty = false;
+        remove((launcherDir + "/icons.cache").c_str());
         std::string prevId = selectedId();
         games.clear();
         allGames = discoverGames(launcherDir);
@@ -3765,7 +3734,7 @@ int main(int argc, char* argv[]) {
         }
 
         // Visible game icons are decoded on the icon thread; finished ones are attached here
-        iconLoader.collect(iconCache);
+        if (iconLoader.collect(iconCache)) iconCacheDirty = true;
         int endIdx = std::min(static_cast<int>(games.size()), scrollTop + visibleRows);
         for (int i = scrollTop; i < endIdx; i++) {
             GameEntry& g = games[i];
@@ -4317,6 +4286,8 @@ int main(int argc, char* argv[]) {
     }
     // Stop icon worker BEFORE closing g_logFile (worker can log broken JPEGs via logMsg).
     iconLoader.stop();
+    if (iconLoader.collect(iconCache)) iconCacheDirty = true;
+    if (iconCacheDirty) saveIconDiskCache(launcherDir, iconCache);
     updater.stop();
 
     // Clean Switch 2 teardown before exiting or chain-loading engine NRO

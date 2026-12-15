@@ -1216,7 +1216,77 @@ export function installNodeCompat(
   const cleanSaveDir = saveDir.replace(/\/+$/, '');
 
   const dirCache = new Map<string, Map<string, string>>();
+  // Optional _jp_map.txt support so Node `fs` plugins resolve FTP-safe ASCII-renamed Japanese files
+  // just like AssetReader (`<original UTF-8 relPath>\t<ascii relPath>`).
+  const jpToAsciiByFull = new Map<string, string>();
+  const jpVirtualNamesByDir = new Map<string, Map<string, string>>(); // lowerDir -> Map<lowerAsciiBase, origName>
+
+  function normRelForJp(s: string): string {
+    return s.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '');
+  }
+
+  function addJpPair(baseRoot: string, origRelRaw: string, asciiRelRaw: string): void {
+    const origRel = normRelForJp(origRelRaw);
+    const asciiRel = normRelForJp(asciiRelRaw);
+    if (!origRel || !asciiRel) return;
+    const fullOrigLow = `${baseRoot}/${origRel}`.toLowerCase();
+    const fullAscii = `${baseRoot}/${asciiRel}`;
+    jpToAsciiByFull.set(fullOrigLow, fullAscii);
+
+    const origSlash = origRel.lastIndexOf('/');
+    const asciiSlash = asciiRel.lastIndexOf('/');
+    const origDir = origSlash >= 0 ? `${baseRoot}/${origRel.slice(0, origSlash)}` : baseRoot;
+    const origBase = origSlash >= 0 ? origRel.slice(origSlash + 1) : origRel;
+    const asciiBase = asciiSlash >= 0 ? asciiRel.slice(asciiSlash + 1) : asciiRel;
+    // Listings go by the folder on the SD card; a renamed folder is found under its original name too
+    const asciiDir = asciiSlash >= 0 ? `${baseRoot}/${asciiRel.slice(0, asciiSlash)}` : baseRoot;
+    if (origDir.toLowerCase() !== asciiDir.toLowerCase()) jpToAsciiByFull.set(origDir.toLowerCase(), asciiDir);
+    let dirMap = jpVirtualNamesByDir.get(asciiDir.toLowerCase());
+    if (!dirMap) {
+      dirMap = new Map<string, string>();
+      jpVirtualNamesByDir.set(asciiDir.toLowerCase(), dirMap);
+    }
+    dirMap.set(asciiBase.toLowerCase(), origBase);
+  }
+
+  function loadNodeJpMap(mapPath: string): void {
+    if (!sw) return;
+    try {
+      if (sw.statSync(mapPath) === null) return;
+      const buf = sw.readFileSync(mapPath);
+      if (!buf) return;
+      const text = decodeUtf8Safe(buf instanceof Uint8Array ? buf : new Uint8Array(buf), true);
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const tab = line.indexOf('\t');
+        if (tab <= 0) continue;
+        const orig = line.slice(0, tab).trim().replace(/\\/g, '/');
+        const ascii = line.slice(tab + 1).trim().replace(/\\/g, '/');
+        addJpPair(appRoot, orig, ascii);
+        const strippedOrig = orig.replace(/^(?:[^/]+\/)*?www\/+/i, '');
+        const strippedAscii = ascii.replace(/^(?:[^/]+\/)*?www\/+/i, '');
+        addJpPair(cleanWww, strippedOrig, strippedAscii);
+        if (cleanWww !== appRoot) {
+          addJpPair(appRoot, strippedOrig, strippedAscii);
+        }
+      }
+    } catch { /* ignore if absent */ }
+  }
+
+  loadNodeJpMap(`${cleanWww}/_jp_map.txt`);
+  if (cleanWww !== appRoot) loadNodeJpMap(`${appRoot}/_jp_map.txt`);
+  {
+    const slash = appRoot.lastIndexOf('/');
+    if (slash > 'sdmc:/'.length) loadNodeJpMap(`${appRoot.slice(0, slash)}/_jp_map.txt`);
+  }
+
   function resolveExistingSdPath(candidate: string): string | null {
+    const jpHit = jpToAsciiByFull.get(candidate.toLowerCase());
+    if (jpHit && jpHit.toLowerCase() !== candidate.toLowerCase()) {
+      const resolvedJp = resolveExistingSdPath(jpHit);
+      if (resolvedJp) return resolvedJp;
+    }
     try {
       if (sw && sw.statSync(candidate) !== null) return candidate;
     } catch { /* fall through */ }
@@ -1249,24 +1319,57 @@ export function installNodeCompat(
     return current;
   }
 
-  function resolveReadPath(raw: string): string | null {
-    const mapped = mapWritePath(raw);
-    if (mapped) {
-      const hit = resolveExistingSdPath(mapped);
-      if (hit) return hit;
-    }
-    const safe = resolveSafeSdPath(cleanWww, raw);
+  function tryResolveReadCandidate(rawInput: string): string | null {
+    const safe = resolveSafeSdPath(cleanWww, rawInput);
     if (safe) {
+      // Save paths always route to cleanSaveDir first
+      if (/\/save(\/|$)/i.test(safe)) {
+        const saveMapped = mapWritePath(rawInput);
+        if (saveMapped) {
+          const saveHit = resolveExistingSdPath(saveMapped);
+          if (saveHit) return saveHit;
+        }
+      }
       const hit = resolveExistingSdPath(safe);
       if (hit) return hit;
+      // MV `www/` relative-path fallback when a plugin calls `fs.readFileSync('img/...')` or `data/...`
+      const appPrefix = `${appRoot.toLowerCase()}/`;
+      if (cleanWww !== appRoot && safe.toLowerCase().startsWith(appPrefix)) {
+        const rel = safe.slice(appRoot.length + 1);
+        if (rel && !/^www(\/|$)/i.test(rel)) {
+          const wwwHit = resolveExistingSdPath(`${cleanWww}/${rel}`);
+          if (wwwHit) return wwwHit;
+        }
+      }
       // Flat web-export fallback when a game requests `www/foo` on a flat gameDir without `/www`
-      if (cleanWww === appRoot && safe.toLowerCase().startsWith(`${appRoot.toLowerCase()}/www/`)) {
+      if (cleanWww === appRoot && safe.toLowerCase().startsWith(`${appPrefix}www/`)) {
         const flatAlt = `${appRoot}/${safe.slice(appRoot.length + 5)}`;
         const flatHit = resolveExistingSdPath(flatAlt);
         if (flatHit) return flatHit;
       }
     }
-    return mapped ?? safe;
+    const mapped = mapWritePath(rawInput);
+    if (mapped) {
+      const hit = resolveExistingSdPath(mapped);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function resolveReadPath(raw: string): string | null {
+    const s = String(raw ?? '');
+    const hit = tryResolveReadCandidate(s);
+    if (hit) return hit;
+    if (s.includes('%')) {
+      try {
+        const dec = decodeURIComponent(s);
+        if (dec !== s) {
+          const decHit = tryResolveReadCandidate(dec);
+          if (decHit) return decHit;
+        }
+      } catch { /* malformed URI escape */ }
+    }
+    return resolveSafeSdPath(cleanWww, s) ?? mapWritePath(s);
   }
 
   // Redirect writes targeting `save/` or screenshots safely into the active game's folder.
@@ -1378,6 +1481,11 @@ export function installNodeCompat(
   pathMod.posix = pathMod;
   pathMod.win32 = pathMod;
 
+  // Node's error for a missing file: plugins look at `code` to tell it from other errors
+  function enoent(path: unknown): Error {
+    return Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT', errno: -2, path: String(path) });
+  }
+
   const existsCache = new Map<string, boolean>();
   const invalidateExistsCache = () => { if (existsCache.size > 0) existsCache.clear(); };
 
@@ -1402,18 +1510,18 @@ export function installNodeCompat(
       if (cb) setTimeout(() => cb(ok), 0);
     },
     accessSync(raw: string): void {
-      if (!fsMod.existsSync(raw)) throw new Error(`ENOENT: ${raw}`);
+      if (!fsMod.existsSync(raw)) throw enoent(raw);
     },
     access(raw: string, modeOrCb?: any, maybeCb?: any): void {
       const cb = typeof modeOrCb === 'function' ? modeOrCb : maybeCb;
-      const err = fsMod.existsSync(raw) ? null : new Error(`ENOENT: ${raw}`);
+      const err = fsMod.existsSync(raw) ? null : enoent(raw);
       if (cb) setTimeout(() => cb(err), 0);
     },
     statSync(raw: string) {
-      if (!sw) throw new Error(`ENOENT: ${raw}`);
+      if (!sw) throw enoent(raw);
       const p = resolveReadPath(raw);
       const st = p ? sw.statSync(p) : null;
-      if (!st) throw new Error(`ENOENT: ${raw}`);
+      if (!st) throw enoent(raw);
       const mode = st.mode ?? S_IFREG;
       return {
         mode,
@@ -1438,10 +1546,10 @@ export function installNodeCompat(
       fsMod.stat(raw, cb);
     },
     readFileSync(raw: string, options?: string | { encoding?: string } | null): string | MiniBuffer {
-      if (!sw) throw new Error(`ENOENT: ${raw}`);
+      if (!sw) throw enoent(raw);
       const p = resolveReadPath(raw);
       const bytes = p ? sw.readFileSync(p) : null;
-      if (bytes === null) throw new Error(`ENOENT: ${raw}`);
+      if (bytes === null) throw enoent(raw);
       const enc = typeof options === 'string' ? options : options?.encoding;
       if (enc) return new MiniBuffer(bytes).toString(enc);
       return new MiniBuffer(bytes);
@@ -1455,12 +1563,12 @@ export function installNodeCompat(
       const opts = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
       if (!cb) return;
       if (!sw) {
-        setTimeout(() => cb(new Error(`ENOENT: ${raw}`)), 0);
+        setTimeout(() => cb(enoent(raw)), 0);
         return;
       }
       const p = resolveReadPath(raw);
       if (!p) {
-        setTimeout(() => cb(new Error(`ENOENT: ${raw}`)), 0);
+        setTimeout(() => cb(enoent(raw)), 0);
         return;
       }
       const enc = typeof opts === 'string' ? opts : opts?.encoding;
@@ -1470,8 +1578,8 @@ export function installNodeCompat(
         try {
           const bytes = isAsyncRead ? await sw.readFile(p) : sw.readFileSync(p);
           if (bytes === null) {
-            if (isAsyncRead) cb(new Error(`ENOENT: ${raw}`));
-            else setTimeout(() => cb(new Error(`ENOENT: ${raw}`)), 0);
+            if (isAsyncRead) cb(enoent(raw));
+            else setTimeout(() => cb(enoent(raw)), 0);
             return;
           }
           const buf = new MiniBuffer(bytes);
@@ -1489,7 +1597,11 @@ export function installNodeCompat(
         }
       })();
     },
-    writeFileSync(raw: string, data: string | Uint8Array | ArrayBuffer): void {
+    writeFileSync(
+      raw: string,
+      data: string | Uint8Array | ArrayBuffer,
+      options?: string | { encoding?: string | null } | null,
+    ): void {
       if (!sw) return;
       const p = mapWritePath(raw);
       if (!p) return;
@@ -1498,8 +1610,16 @@ export function installNodeCompat(
       dirCache.delete(parent);
       invalidateExistsCache();
       if (typeof data === 'string') {
-        const encoded = encodeUtf8Safe(data);
-        sw.writeFileSync(p, encoded.buffer as ArrayBuffer);
+        const enc = (typeof options === 'string' ? options : options?.encoding || 'utf8').toLowerCase();
+        let encoded: Uint8Array;
+        if (enc === 'base64') encoded = decodeBase64(data);
+        else if (enc === 'hex') encoded = decodeHex(data);
+        else if (enc === 'latin1' || enc === 'binary' || enc === 'ascii') encoded = encodeLatin1(data);
+        else encoded = encodeUtf8Safe(data);
+        const copy = encoded.byteOffset === 0 && encoded.byteLength === encoded.buffer.byteLength
+          ? (encoded.buffer as ArrayBuffer)
+          : encoded.slice().buffer;
+        sw.writeFileSync(p, copy);
       } else if (isRawArrayBuffer(data)) {
         sw.writeFileSync(p, data);
       } else {
@@ -1515,21 +1635,27 @@ export function installNodeCompat(
       maybeCb?: (err: Error | null) => void,
     ): void {
       const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+      const opts = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
       try {
-        fsMod.writeFileSync(raw, data);
+        fsMod.writeFileSync(raw, data, opts);
         if (cb) setTimeout(() => cb(null), 0);
       } catch (e) {
         if (cb) setTimeout(() => cb(e as Error), 0);
       }
     },
-    appendFileSync(raw: string, data: string | Uint8Array | ArrayBuffer): void {
+    appendFileSync(
+      raw: string,
+      data: string | Uint8Array | ArrayBuffer,
+      options?: string | { encoding?: string | null } | null,
+    ): void {
       if (!sw) return;
       const p = mapWritePath(raw);
       if (!p) return;
       const prev = (() => {
         try { return sw.readFileSync(p); } catch { return null; }
       })();
-      const addBytes = toBytes(data);
+      const enc = typeof options === 'string' ? options : options?.encoding;
+      const addBytes = typeof data === 'string' && enc ? new MiniBuffer(data, enc) : toBytes(data);
       if (!prev) {
         fsMod.writeFileSync(raw, addBytes);
         return;
@@ -1544,7 +1670,7 @@ export function installNodeCompat(
       if (!sw) return;
       const src = resolveReadPath(srcRaw);
       const bytes = src ? sw.readFileSync(src) : null;
-      if (bytes === null) throw new Error(`ENOENT: ${srcRaw}`);
+      if (bytes === null) throw enoent(srcRaw);
       fsMod.writeFileSync(dstRaw, bytes);
     },
     mkdirSync(raw: string): void {
@@ -1587,17 +1713,51 @@ export function installNodeCompat(
     },
     renameSync(oldRaw: string, newRaw: string): void {
       if (!sw) return;
-      const src = mapWritePath(oldRaw);
+      const srcMapped = mapWritePath(oldRaw);
       const dst = mapWritePath(newRaw);
-      if (!src || !dst || src === dst) return;
-      const bytes = sw.readFileSync(src);
-      if (!bytes) return;
+      if (!srcMapped || !dst) throw enoent(oldRaw);
+      const src = resolveExistingSdPath(srcMapped) ?? srcMapped;
+      if (src === dst) return;
+      let srcStat: any = null;
+      try { srcStat = sw.statSync(src); } catch { srcStat = null; }
+      if (!srcStat) {
+        // A save the game came with (www/save/): existsSync finds it, but it is not in our save folder yet.
+        // Copy it and leave the game's own file alone. MZ moves the old save away before it writes the new one,
+        // and an error there stopped the game (black screen).
+        const shipped = fsMod.existsSync(oldRaw) ? resolveReadPath(oldRaw) : null;
+        const bytes = shipped ? sw.readFileSync(shipped) : null;
+        if (bytes === null) throw enoent(oldRaw);
+        fsMod.writeFileSync(newRaw, bytes);
+        return;
+      }
       ensureDir(sw, pathMod.dirname(dst));
-      sw.writeFileSync(dst, bytes);
-      try { sw.removeSync(src); } catch { /* ignore */ }
+      let renamed = false;
+      if (typeof (sw as any).renameSync === 'function') {
+        try {
+          try { if (sw.statSync(dst) !== null) sw.removeSync(dst); } catch { /* ignore */ }
+          (sw as any).renameSync(src, dst);
+          renamed = true;
+        } catch {
+          renamed = false;
+        }
+      }
+      if (!renamed) {
+        const bytes = sw.readFileSync(src);
+        if (bytes === null) throw enoent(oldRaw);
+        sw.writeFileSync(dst, bytes);
+        try { sw.removeSync(src); } catch { /* ignore */ }
+      }
       dirCache.delete(pathMod.dirname(src));
       dirCache.delete(pathMod.dirname(dst));
       invalidateExistsCache();
+    },
+    rename(oldRaw: string, newRaw: string, cb?: (err: Error | null) => void): void {
+      try {
+        fsMod.renameSync(oldRaw, newRaw);
+        if (cb) setTimeout(() => cb(null), 0);
+      } catch (e) {
+        if (cb) setTimeout(() => cb(e as Error), 0);
+      }
     },
     // { withFileTypes: true } gives Node's Dirent objects (isFile / isDirectory): plugins that list folders with
     // it failed with "item.isFile is not a function"
@@ -1606,12 +1766,17 @@ export function installNodeCompat(
       const p = resolveReadPath(raw);
       if (!p) return [];
       const dir = p.replace(/\/+$/, '');
-      let names: string[] = [];
-      try { names = sw.readDirSync(`${dir}/`) ?? []; } catch { return []; }
+      let rawNames: string[] = [];
+      try { rawNames = sw.readDirSync(`${dir}/`) ?? []; } catch { return []; }
+      const jpDirMap = jpVirtualNamesByDir.get(dir.toLowerCase());
+      const names = jpDirMap
+        ? rawNames.map((n) => jpDirMap.get(n.toLowerCase()) ?? n)
+        : rawNames;
       if (!(options && typeof options === 'object' && options.withFileTypes)) return names;
-      return names.map((name) => {
+      return rawNames.map((diskName, idx) => {
+        const name = names[idx];
         let mode = S_IFREG;
-        try { mode = sw.statSync(`${dir}/${name}`)?.mode ?? S_IFREG; } catch { /* keep: a file */ }
+        try { mode = sw.statSync(`${dir}/${diskName}`)?.mode ?? S_IFREG; } catch { /* keep: a file */ }
         const type = mode & 0o170000;
         return {
           name,
@@ -1643,7 +1808,8 @@ export function installNodeCompat(
       stat: async (raw: string) => fsMod.statSync(raw),
       lstat: async (raw: string) => fsMod.lstatSync(raw),
       readFile: async (raw: string, opts?: any) => fsMod.readFileSync(raw, opts),
-      writeFile: async (raw: string, data: any) => fsMod.writeFileSync(raw, data),
+      writeFile: async (raw: string, data: any, opts?: any) => fsMod.writeFileSync(raw, data, opts),
+      rename: async (oldRaw: string, newRaw: string) => fsMod.renameSync(oldRaw, newRaw),
       mkdir: async (raw: string, opts?: any) => fsMod.mkdirSync(raw, opts),
       readdir: async (raw: string, opts?: any) => fsMod.readdirSync(raw, opts),
       unlink: async (raw: string) => fsMod.unlinkSync(raw),
@@ -2230,7 +2396,7 @@ export function installNodeCompat(
           cjsCache.set(resolved, modRecord);
           try {
             const bytes = sw?.readFileSync(resolved);
-            if (!bytes) throw new Error(`ENOENT: ${resolved}`);
+            if (!bytes) throw enoent(resolved);
             const text = decodeUtf8(new Uint8Array(bytes)).replace(/^\uFEFF/, '');
             if (resolved.toLowerCase().endsWith('.json')) {
               modRecord.exports = JSON.parse(text);

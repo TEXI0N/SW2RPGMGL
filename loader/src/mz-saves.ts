@@ -93,12 +93,22 @@ export function installMzNativeSaveZip(runtime: Record<string, any>, log?: LogFn
       ) {
         try {
           const t0 = performance.now();
+          const level = typeof opts?.level === 'number' ? opts.level : 6;
+          if (typeof data === 'string' && opts?.to === 'string' && typeof native?.zlibDeflateUtf8ToLatin1 === 'function') {
+            const out = native.zlibDeflateUtf8ToLatin1(data, level);
+            if (typeof out === 'string') {
+              if (!loggedPako && data.length >= 4096) {
+                loggedPako = true;
+                log?.(`[mz-saves] pako.deflate native single-step (${data.length} -> ${out.length} bytes in ${(performance.now() - t0).toFixed(0)}ms)`);
+              }
+              return out;
+            }
+          }
           const input = typeof data === 'string'
             ? new TextEncoder().encode(data)
             : data instanceof Uint8Array
               ? data
               : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-          const level = typeof opts?.level === 'number' ? opts.level : 6;
           const packed = nativeDeflate(input, level, 'zlib');
           if (packed) {
             const out = opts?.to === 'string' ? bytesToBinaryString(packed) : packed;
@@ -118,6 +128,10 @@ export function installMzNativeSaveZip(runtime: Record<string, any>, log?: LogFn
         (typeof data === 'string' || data instanceof Uint8Array || ArrayBuffer.isView(data))
       ) {
         try {
+          if (typeof data === 'string' && opts?.to === 'string' && typeof native?.zlibInflateLatin1ToUtf8 === 'function') {
+            const out = native.zlibInflateLatin1ToUtf8(data);
+            if (typeof out === 'string') return out;
+          }
           const input = typeof data === 'string'
             ? binaryStringToBytes(data)
             : data instanceof Uint8Array
@@ -145,10 +159,17 @@ export function installMzNativeSaveZip(runtime: Record<string, any>, log?: LogFn
   SM.jsonToZip = async function (this: any, json: string) {
     try {
       const t0 = performance.now();
-      const input = new TextEncoder().encode(json);
-      // level 1 like MZ's pako call; the stream when the runtime has no zlib helper
-      const packed = nativeDeflate(input, 1, 'zlib') ?? await runStream(new CS('deflate'), input);
-      const zip = bytesToBinaryString(packed);
+      let zip: string | null = null;
+      if (typeof native?.zlibDeflateUtf8ToLatin1 === 'function') {
+        const fast = native.zlibDeflateUtf8ToLatin1(json, 1);
+        if (typeof fast === 'string') zip = fast;
+      }
+      if (zip === null) {
+        const input = new TextEncoder().encode(json);
+        // level 1 like MZ's pako call; the stream when the runtime has no zlib helper
+        const packed = nativeDeflate(input, 1, 'zlib') ?? await runStream(new CS('deflate'), input);
+        zip = bytesToBinaryString(packed);
+      }
       if (zip.length >= 50000) console.warn('Save data is too big.');
       if (!logged) {
         logged = true;
@@ -162,6 +183,10 @@ export function installMzNativeSaveZip(runtime: Record<string, any>, log?: LogFn
   SM.zipToJson = async function (this: any, zip: string) {
     if (!zip) return 'null';
     try {
+      if (typeof native?.zlibInflateLatin1ToUtf8 === 'function') {
+        const fast = native.zlibInflateLatin1ToUtf8(zip);
+        if (typeof fast === 'string') return fast;
+      }
       const bytes = binaryStringToBytes(zip);
       return new TextDecoder().decode(nativeInflate(bytes, 'zlib') ?? await runStream(new DS('deflate'), bytes));
     } catch {
@@ -191,7 +216,14 @@ export function recoverMzSaveBackups(saveDir: string, pako: any, log?: LogFn, sw
       try {
         pako.inflate(new TextDecoder().decode(save as ArrayBuffer), { to: 'string' });
       } catch {
-        good = false;
+        // Also accept raw-binary zlib saves written directly as Uint8Array by custom save plugins
+        try {
+          const rawBytes = save instanceof Uint8Array ? save : new Uint8Array(save as ArrayBuffer);
+          const rawOut = nativeInflate(rawBytes, 'auto') ?? pako.inflate(rawBytes);
+          good = Boolean(rawOut && rawOut.length > 0);
+        } catch {
+          good = false;
+        }
       }
     }
     if (good) continue;

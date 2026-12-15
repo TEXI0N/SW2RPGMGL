@@ -44,6 +44,7 @@ export function installCanvasGradientWipe(runtime: any): boolean {
 
   // Per filter: mask and masked image
   const states = new WeakMap<object, any>();
+  let loggedNativeMask = false;
   const maskedTexture = (sprite: any, filter: any): any => {
     const texture = sprite._texture;
     const frame = texture?._frame;
@@ -67,14 +68,29 @@ export function installCanvasGradientWipe(runtime: any): boolean {
     const key = `${time}|${soft}|${reverse}`;
     if (st.key !== key) {
       st.key = key;
-      const alpha = new Uint8Array(256);
-      for (let b = 0; b < 256; b++) {
-        let a = time - (reverse ? 255 - b : b);
-        if (soft > 1) a /= soft;
-        alpha[b] = a >= 1 ? 255 : a > 0 ? Math.round(a * 255) : 0;
-      }
       const d = st.data.data;
-      for (let i = 0, p = 3; i < level.length; i++, p += 4) d[p] = alpha[level[i]];
+      const nativeMask = (globalThis as any).__drNative?.applyGradientWipeMask;
+      let usedNative = false;
+      if (typeof nativeMask === 'function') {
+        try {
+          if (nativeMask(level, d, time, soft, reverse) === true) {
+            usedNative = true;
+            if (!loggedNativeMask) {
+              loggedNativeMask = true;
+              log('[compat] GradientWipe: native mask fill active');
+            }
+          }
+        } catch { /* fall back to JS */ }
+      }
+      if (!usedNative) {
+        const alpha = new Uint8Array(256);
+        for (let b = 0; b < 256; b++) {
+          let a = time - (reverse ? 255 - b : b);
+          if (soft > 1) a /= soft;
+          alpha[b] = a >= 1 ? 255 : a > 0 ? Math.round(a * 255) : 0;
+        }
+        for (let i = 0, p = 3; i < level.length; i++, p += 4) d[p] = alpha[level[i]];
+      }
       st.maskCtx.putImageData(st.data, 0, 0);
     }
     const ctx = st.outCtx;

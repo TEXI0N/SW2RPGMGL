@@ -806,6 +806,107 @@ void binary_string_to_bytes(const FunctionCallbackInfo<Value> &info) {
 	info.GetReturnValue().Set(Uint8Array::New(ab, 0, (size_t)len));
 }
 
+// zlibDeflateUtf8ToLatin1(str, level = 1) -> 1-byte Latin1 string (single-step MZ save pack).
+void zlib_deflate_utf8_to_latin1(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	Local<Context> context = iso->GetCurrentContext();
+	info.GetReturnValue().SetNull();
+	if (info.Length() < 1 || !info[0]->IsString()) return;
+	int level = info.Length() > 1 ? info[1]->Int32Value(context).FromMaybe(1) : 1;
+	if (level < 0 || level > 9) level = 1;
+	String::Utf8Value in(iso, info[0]);
+	if (!*in) return;
+	const size_t len = (size_t)in.length();
+	z_stream zs;
+	memset(&zs, 0, sizeof(zs));
+	if (deflateInit2(&zs, level, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY) != Z_OK) return;
+	std::vector<uint8_t> out(deflateBound(&zs, (uLong)len) + 64);
+	zs.next_in = (Bytef *)*in;
+	zs.avail_in = (uInt)len;
+	zs.next_out = out.data();
+	zs.avail_out = (uInt)out.size();
+	const int rc = deflate(&zs, Z_FINISH);
+	const size_t n = zs.total_out;
+	deflateEnd(&zs);
+	if (rc != Z_STREAM_END || n > (size_t)String::kMaxLength) return;
+	Local<String> res;
+	if (String::NewFromOneByte(iso, out.data(), NewStringType::kNormal, (int)n).ToLocal(&res))
+		info.GetReturnValue().Set(res);
+}
+
+// zlibInflateLatin1ToUtf8(str) -> UTF-8 JS string (single-step MZ save unpack).
+void zlib_inflate_latin1_to_utf8(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	info.GetReturnValue().SetNull();
+	if (info.Length() < 1 || !info[0]->IsString()) return;
+	Local<String> str = info[0].As<String>();
+	const int slen = str->Length();
+	if (slen <= 0) return;
+	std::vector<uint8_t> src((size_t)slen);
+	if (str->IsOneByte()) {
+		str->WriteOneByteV2(iso, 0, (uint32_t)slen, src.data());
+	} else {
+		String::Value units(iso, str);
+		if (!*units) return;
+		for (int i = 0; i < slen; ++i) src[(size_t)i] = (uint8_t)((*units)[i] & 0xff);
+	}
+	z_stream zs;
+	memset(&zs, 0, sizeof(zs));
+	if (inflateInit2(&zs, 47) != Z_OK) return;
+	std::vector<uint8_t> out((size_t)slen * 4 + 4096);
+	zs.next_in = src.data();
+	zs.avail_in = (uInt)slen;
+	int rc = Z_OK;
+	for (;;) {
+		if (zs.total_out == out.size()) {
+			if (out.size() > ((size_t)1 << 30)) break;
+			out.resize(out.size() * 2);
+		}
+		zs.next_out = out.data() + zs.total_out;
+		zs.avail_out = (uInt)(out.size() - zs.total_out);
+		rc = inflate(&zs, Z_NO_FLUSH);
+		if (rc == Z_STREAM_END) break;
+		if (rc == Z_BUF_ERROR && zs.avail_out == 0) continue;
+		if (rc != Z_OK) break;
+	}
+	const size_t n = zs.total_out;
+	inflateEnd(&zs);
+	if (rc != Z_STREAM_END || n > (size_t)String::kMaxLength) return;
+	Local<String> res;
+	if (String::NewFromUtf8(iso, (const char *)out.data(), NewStringType::kNormal, (int)n).ToLocal(&res))
+		info.GetReturnValue().Set(res);
+}
+
+// applyGradientWipeMask(levelU8, outRgbaU8, time, soft, reverse) -> boolean.
+void apply_gradient_wipe_mask(const FunctionCallbackInfo<Value> &info) {
+	Local<Context> context = info.GetIsolate()->GetCurrentContext();
+	info.GetReturnValue().Set(false);
+	if (info.Length() < 5) return;
+	size_t level_len = 0, out_len = 0;
+	const uint8_t *level = view_data(info[0], &level_len);
+	uint8_t *out = view_data(info[1], &out_len);
+	double time = 0.0, soft = 0.0;
+	if (!level || !out || level_len == 0 || out_len < level_len * 4) return;
+	if (!info[2]->NumberValue(context).To(&time) || !info[3]->NumberValue(context).To(&soft)) return;
+	const bool reverse = info[4]->BooleanValue(info.GetIsolate());
+	uint8_t alpha[256];
+	const double inv_soft = soft > 1.0 ? (1.0 / soft) : 1.0;
+	for (int b = 0; b < 256; ++b) {
+		double a = time - (double)(reverse ? (255 - b) : b);
+		if (soft > 1.0) a *= inv_soft;
+		if (a >= 1.0) alpha[b] = 255;
+		else if (a > 0.0) {
+			int v = (int)(a * 255.0 + 0.5);
+			alpha[b] = v > 255 ? 255 : (uint8_t)v;
+		} else alpha[b] = 0;
+	}
+	uint8_t *dp = out + 3;
+	for (size_t i = 0; i < level_len; ++i, dp += 4) {
+		*dp = alpha[level[i]];
+	}
+	info.GetReturnValue().Set(true);
+}
+
 } // namespace
 
 // `globalThis.__drNative`: the runtime deletes `$` before user code runs, so the loader cannot use that.
@@ -840,5 +941,8 @@ void nx_init_pixels(Isolate *iso, Local<Context> context, Local<Object> global) 
 	NX_SET_FUNC(helpers, "encodeUtf8", encode_utf8);
 	NX_SET_FUNC(helpers, "encodeBase64", encode_base64);
 	NX_SET_FUNC(helpers, "decodeBase64", decode_base64);
+	NX_SET_FUNC(helpers, "zlibDeflateUtf8ToLatin1", zlib_deflate_utf8_to_latin1);
+	NX_SET_FUNC(helpers, "zlibInflateLatin1ToUtf8", zlib_inflate_latin1_to_utf8);
+	NX_SET_FUNC(helpers, "applyGradientWipeMask", apply_gradient_wipe_mask);
 	global->Set(context, nx_str(iso, "__drNative"), helpers).Check();
 }

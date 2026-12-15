@@ -447,13 +447,6 @@ end
 #     inside the game's own Graphics.update, so this pinpoints the loop a "stuck" game is spinning in.
 #     Module#name is called unbound: games define their own `self.name` on modules (BMSP MapFog::Interface
 #     reads $game_map, still nil while scripts load).
-SW2_QUICKMENU_TRACE = TracePoint.new(:end) do |tp|
-	m = tp.self
-	next unless m.is_a?(Module) && SW2_MODULE_NAME.bind_call(m) == "SwitchControls" && m.respond_to?(:run_quick_menu)
-	next if m.singleton_class.include?(SW2QuickMenuTrace)
-	m.singleton_class.prepend(SW2QuickMenuTrace)
-	tp.disable
-end
 module SW2QuickMenuTrace
 	def run_quick_menu(*args, &blk)
 		begin
@@ -464,7 +457,6 @@ module SW2QuickMenuTrace
 		super
 	end
 end
-SW2_QUICKMENU_TRACE.enable
 
 # --- MGC H-Mode7 (Pokemon Insurgence): Mode 7 maps are drawn by a native library (libhmode7 / hmode7.dll)
 #     that can't be loaded on Switch, so HM7::Tilemap.new raises "H-Mode7 library ... is not available" when
@@ -483,46 +475,47 @@ module SW2Hm7Fallback
 		false
 	end
 end
-SW2_HM7_TRACE = TracePoint.new(:end) do |tp|
-	m = tp.self
-	next unless m.is_a?(Class) && SW2_MODULE_NAME.bind_call(m) == "Game_System"
-	next unless m.method_defined?(:hm7)
-	next if m.ancestors.include?(SW2Hm7Fallback)
-	m.prepend(SW2Hm7Fallback)
-	tp.disable
-end
-SW2_HM7_TRACE.enable
 
-# --- Games with their own SDL controller layer (Pokemon Insurgence's Input::Pad reads
-#     Input::Controller.raw_button_states with an Xbox layout): SwitchControls already maps the Switch
-#     controller to keyboard keys, and SDL's positional Switch mapping reports the physical A button as
-#     SDL "B". One press of A then counted as confirm (Enter) AND cancel (Pad B), so every Yes/No prompt
-#     answered "No" (endless "Traditional or Dark Story?" loop). Mute the game's raw pad reader.
-SW2_PAD_TRACE = TracePoint.new(:end) do |tp|
+# --- Consolidated single :end TracePoint for boot-time class/module hooks (replaces 4 separate TracePoints:
+#     SwitchControls quickmenu stack trace, Game_System#hm7 fallback, Input::Pad mute, PokeBattle_Trainer#pokegear).
+sw2_boot_pending = { "SwitchControls" => true, "Game_System" => true, "Input::Pad" => true, "PokeBattle_Trainer" => true }
+SW2_BOOT_TRACE = TracePoint.new(:end) do |tp|
 	m = tp.self
-	next unless m.is_a?(Module) && SW2_MODULE_NAME.bind_call(m) == "Input::Pad"
-	next unless m.respond_to?(:read_controller)
-	next if m.instance_variable_get(:@sw2_pad_muted)
-	m.instance_variable_set(:@sw2_pad_muted, true)
-	count = m.const_defined?(:COUNT, false) ? m.const_get(:COUNT, false) : 32
-	m.define_singleton_method(:read_controller) { Array.new(count, false) }
-	System.puts("[input] Muted game's own Input::Pad controller reader (Switch controller handled via SwitchControls)") rescue nil
-	tp.disable
+	next unless m.is_a?(Module)
+	nm = SW2_MODULE_NAME.bind_call(m)
+	next unless sw2_boot_pending[nm]
+	case nm
+	when "SwitchControls"
+		next unless m.respond_to?(:run_quick_menu)
+		m.singleton_class.prepend(SW2QuickMenuTrace) unless m.singleton_class.include?(SW2QuickMenuTrace)
+		sw2_boot_pending.delete(nm)
+	when "Game_System"
+		next unless m.is_a?(Class) && m.method_defined?(:hm7)
+		m.prepend(SW2Hm7Fallback) unless m.ancestors.include?(SW2Hm7Fallback)
+		sw2_boot_pending.delete(nm)
+	when "Input::Pad"
+		# Games with their own SDL controller layer (Pokemon Insurgence's Input::Pad reads
+		# Input::Controller.raw_button_states with an Xbox layout): mute the game's raw pad reader.
+		next unless m.respond_to?(:read_controller)
+		unless m.instance_variable_get(:@sw2_pad_muted)
+			m.instance_variable_set(:@sw2_pad_muted, true)
+			count = m.const_defined?(:COUNT, false) ? m.const_get(:COUNT, false) : 32
+			m.define_singleton_method(:read_controller) { Array.new(count, false) }
+			System.puts("[input] Muted game's own Input::Pad controller reader (Switch controller handled via SwitchControls)") rescue nil
+		end
+		sw2_boot_pending.delete(nm)
+	when "PokeBattle_Trainer"
+		# Pokemon Insurgence: DexNav key (R) asks $Trainer.pokegear when $Trainer is nil during intro.
+		next unless m.is_a?(Class) && m.method_defined?(:pokegear)
+		unless nil.respond_to?(:pokegear)
+			NilClass.class_eval { def pokegear; false; end }
+			System.puts("[input] DexNav key is ignored until the player exists") rescue nil
+		end
+		sw2_boot_pending.delete(nm)
+	end
+	tp.disable if sw2_boot_pending.empty?
 end
-SW2_PAD_TRACE.enable
-
-# --- Pokemon Insurgence: its DexNav key (D = the R button) asks $Trainer.pokegear, but $Trainer is nil until
-#     the player has a name: pressing R during the intro closed the game (the same on PC). No trainer, no DexNav.
-SW2_TRAINER_TRACE = TracePoint.new(:end) do |tp|
-	m = tp.self
-	next unless m.is_a?(Class) && SW2_MODULE_NAME.bind_call(m) == "PokeBattle_Trainer"
-	next unless m.method_defined?(:pokegear)
-	next if nil.respond_to?(:pokegear)
-	NilClass.class_eval { def pokegear; false; end }
-	System.puts("[input] DexNav key is ignored until the player exists") rescue nil
-	tp.disable
-end
-SW2_TRAINER_TRACE.enable
+SW2_BOOT_TRACE.enable
 
 # --- Audio API from newer mkxp-z forks (Pokemon Reborn): positional SE falls back to plain se_play,
 #     bgm_position is the older name of bgm_pos.
@@ -687,14 +680,29 @@ end
 module SW2MissingPicture
 	EXTS = ["", ".png", ".jpg", ".jpeg", ".bmp", ".gif"].freeze
 	CACHE = {}
+	FOUND = {}
+	UNDEF = Object.new.freeze
 
 	# Names without an extension (the usual Bitmap.new("Graphics/Pictures/x")) try ".png" first: listed files are
 	# answered from the folder scan, a miss asks the SD card
 	EXTS_NO_EXT = [".png", "", ".jpg", ".jpeg", ".bmp", ".gif"].freeze
 
 	def self.exists?(name)
+		return true if FOUND[name]
 		return true unless System.respond_to?(:file_exist?)
-		(File.extname(name).empty? ? EXTS_NO_EXT : EXTS).any? { |e| System.file_exist?(name + e) }
+		exts = File.extname(name).empty? ? EXTS_NO_EXT : EXTS
+		i = 0
+		n = exts.length
+		while i < n
+			e = exts[i]
+			if System.file_exist?(e.empty? ? name : (name + e))
+				FOUND.clear if FOUND.size >= 4096
+				FOUND[name.dup.freeze] = true
+				return true
+			end
+			i += 1
+		end
+		false
 	rescue StandardError
 		true
 	end
@@ -741,12 +749,19 @@ end
 
 class Bitmap
 	alias_method :sw2_missing_initialize, :initialize
-	def initialize(*a)
-		if a.length == 1 && a[0].is_a?(String) && !SW2MissingPicture.exists?(a[0]) &&
-				SW2MissingPicture.rescued?(caller_locations(1, 10))
-			raise Errno::ENOENT, a[0]
+	def initialize(a = SW2MissingPicture::UNDEF, b = SW2MissingPicture::UNDEF, *rest)
+		if b.equal?(SW2MissingPicture::UNDEF) && rest.empty?
+			if a.equal?(SW2MissingPicture::UNDEF)
+				return sw2_missing_initialize
+			end
+			if a.is_a?(String) && !SW2MissingPicture.exists?(a) &&
+					SW2MissingPicture.rescued?(caller_locations(1, 10))
+				raise Errno::ENOENT, a
+			end
+			return sw2_missing_initialize(a)
 		end
-		sw2_missing_initialize(*a)
+		return sw2_missing_initialize(a, b) if rest.empty?
+		sw2_missing_initialize(a, b, *rest)
 	end
 end
 

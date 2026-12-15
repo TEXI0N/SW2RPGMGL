@@ -5,7 +5,7 @@
 # --- Structured MKXP-Z diagnostic summary written to sdmc:/switch/SW2RPGMGL/log/mkxpz.log at boot
 begin
 	module SW2Diag
-		VERSION = "0.3.12"
+		VERSION = "0.3.13"
 		RGSS_NAMES = {
 			1 => "RPG Maker XP (RGSS1)",
 			2 => "RPG Maker VX (RGSS2)",
@@ -280,6 +280,299 @@ module Kernel
 end
 SW2PathFix.wrap(IO, [:read, :readlines, :foreach, :binread, :sysopen, :write, :binwrite])
 
+# --- Atomic SD-card save writes (.rvdata2 / .rvdata / .rxdata / .sav / Save/ / userdata/):
+#     Writes go to "<file>.sw2tmp" + flush + fsync first, then swap via "<file>.sw2bak" -> rename, so a
+#     crash, exception in Marshal.dump, or sudden power-off never truncates or corrupts an existing save.
+unless defined?(::SW2SafeSave)
+	module SW2SafeSave
+		SAVE_EXT_RE = /\.(?:rvdata2|rvdata|rxdata|sav|save)\z/i
+		SAVE_DIR_RE = %r{(?:\A|/)(?:save|saves|userdata)/}i
+
+		def self.target_path?(path)
+			return false unless path.is_a?(String) && !path.empty?
+			return false if path.end_with?(".sw2tmp", ".sw2bak", ".sw2old") || path.start_with?("romfs:")
+			norm = SW2PathFix.fix(path)
+			return false if norm =~ %r{(?:\A|/)Data/Scripts\.}i
+			SAVE_EXT_RE.match?(norm) || SAVE_DIR_RE.match?(norm)
+		end
+
+		def self.trunc_write_mode?(mode)
+			return false if mode.nil?
+			if mode.is_a?(Integer)
+				return (mode & File::TRUNC) != 0 && (mode & (File::WRONLY | File::RDWR)) != 0
+			end
+			m = mode.to_s.split(":").first.to_s
+			m.start_with?("w")
+		end
+
+		def self.commit_tmp(tmp, dst)
+			bak = "#{dst}.sw2bak"
+			had_prev = File.file?(dst)
+			if had_prev
+				begin
+					File.delete(bak) if File.exist?(bak)
+				rescue StandardError
+				end
+				File.rename(dst, bak)
+			end
+			begin
+				File.rename(tmp, dst)
+			rescue StandardError => e
+				if had_prev && !File.exist?(dst) && File.exist?(bak)
+					File.rename(bak, dst) rescue nil
+				end
+				raise e
+			end
+			if had_prev
+				File.delete(bak) if File.exist?(bak) rescue nil
+			end
+		end
+
+		def self.sync(f)
+			f.flush
+			f.fsync
+		rescue StandardError, NotImplementedError
+		end
+
+		# The new file is dropped only when the block raised an error. Leaving it with return, break, throw or exit
+		# is a finished save, as with the plain File.open.
+		def self.atomic_open(path, args, kwargs, &blk)
+			dst = SW2PathFix.fix(path)
+			tmp = "#{dst}.sw2tmp"
+			opened = false
+			failed = false
+			body = proc do |f|
+				opened = true
+				begin
+					blk.call(f)
+				rescue SystemExit
+					raise
+				rescue Exception
+					failed = true
+					raise
+				ensure
+					sync(f) unless failed
+				end
+			end
+			begin
+				kwargs.empty? ? File.open(tmp, *args, &body) : File.open(tmp, *args, **kwargs, &body)
+			ensure
+				if opened && !failed
+					commit_tmp(tmp, dst)
+				elsif File.exist?(tmp)
+					File.delete(tmp) rescue nil
+				end
+			end
+		end
+
+		# f = File.open(path, "wb"); ...; f.close (RPG Maker XP's own save scene): the previous save waits as
+		# "<file>.sw2old" until the new one is closed. Still there at the next start: the new one was never finished.
+		def self.guarded_open(path)
+			dst = SW2PathFix.fix(path)
+			old = "#{dst}.sw2old"
+			moved = begin
+				File.file?(dst) && File.size(dst) > 0 && !File.exist?(old) && File.rename(dst, old)
+			rescue StandardError
+				false
+			end
+			return yield unless moved
+			begin
+				f = yield
+			rescue StandardError
+				(File.delete(dst) if File.exist?(dst); File.rename(old, dst)) rescue nil
+				raise
+			end
+			f.instance_variable_set(:@sw2_old, old)
+			ObjectSpace.define_finalizer(f, drop_old(old)) # a game that never closes it
+			f
+		end
+
+		def self.drop_old(old)
+			proc { File.delete(old) rescue nil }
+		end
+
+		def self.closed(f)
+			old = f.instance_variable_get(:@sw2_old)
+			return unless old
+			f.remove_instance_variable(:@sw2_old)
+			ObjectSpace.undefine_finalizer(f)
+			File.delete(old) rescue nil
+		end
+
+		def self.recover_old(full)
+			orig = full[0...-7]
+			if File.exist?(orig)
+				part = "#{orig}.sw2part"
+				File.delete(part) if File.exist?(part)
+				File.rename(orig, part)
+			end
+			File.rename(full, orig)
+			puts "[saves] restored #{orig} (saving was interrupted)"
+		rescue StandardError
+		end
+
+		def self.atomic_write_bytes(path, data, binary, kwargs)
+			dst = SW2PathFix.fix(path)
+			tmp = "#{dst}.sw2tmp"
+			mode = kwargs[:mode] || (binary ? "wb" : "w")
+			open_kw = kwargs.dup
+			open_kw.delete(:mode)
+			written = 0
+			ok = false
+			begin
+				cb = proc do |f|
+					f.binmode if binary
+					written = f.write(data)
+					sync(f)
+					ok = true
+				end
+				if open_kw.empty?
+					File.open(tmp, mode, &cb)
+				else
+					File.open(tmp, mode, **open_kw, &cb)
+				end
+				commit_tmp(tmp, dst) if ok
+				written
+			ensure
+				if !ok && File.exist?(tmp)
+					File.delete(tmp) rescue nil
+				end
+			end
+		end
+
+		def self.recover_tree(dir, depth = 0)
+			return unless depth <= 3 && File.directory?(dir)
+			entries = (Dir.entries(dir) rescue [])
+			entries.each do |e|
+				next if e == "." || e == ".."
+				full = File.join(dir, e)
+				if e.end_with?(".sw2bak")
+					orig = full[0...-7]
+					if !File.file?(orig) || (File.size(orig) rescue 0) <= 0
+						if (File.size(full) rescue 0) > 0
+							File.delete(orig) if File.exist?(orig) rescue nil
+							if (File.rename(full, orig) rescue false)
+								puts "[saves] restored #{orig} from interrupted save backup" rescue nil
+							end
+						else
+							File.delete(full) rescue nil
+						end
+					else
+						File.delete(full) rescue nil
+					end
+				elsif e.end_with?(".sw2old")
+					recover_old(full)
+				elsif ((depth == 0 && e =~ /\A(?:save|saves|userdata)\z/i) || (depth > 0 && depth < 3 && !e.include?("."))) && File.directory?(full)
+					recover_tree(full, depth + 1)
+				end
+			end
+			(Dir.entries(dir) rescue []).each do |e|
+				next unless e.end_with?(".sw2tmp")
+				File.delete(File.join(dir, e)) rescue nil
+			end
+		rescue StandardError
+		end
+
+		def self.recover_boot
+			return if @recovered
+			@recovered = true
+			recover_tree(Dir.pwd, 0)
+		end
+	end
+
+	SW2SafeSave.recover_boot
+
+	File.singleton_class.prepend(Module.new do
+		def open(*a, **k, &b)
+			if !a.empty? && SW2SafeSave.trunc_write_mode?(a[1] || k[:mode]) && SW2SafeSave.target_path?(a[0])
+				return SW2SafeSave.atomic_open(a[0], a[1..-1] || [], k, &b) if b
+				return SW2SafeSave.guarded_open(a[0]) { super(*a, **k) }
+			end
+			k.empty? ? super(*a, &b) : super(*a, **k, &b)
+		end
+
+		def new(*a, **k, &b)
+			if equal?(File) && !a.empty? && SW2SafeSave.trunc_write_mode?(a[1] || k[:mode]) && SW2SafeSave.target_path?(a[0])
+				return SW2SafeSave.guarded_open(a[0]) { super(*a, **k) }
+			end
+			k.empty? ? super(*a, &b) : super(*a, **k, &b)
+		end
+	end)
+
+	module Kernel
+		alias_method :__sw2_safesave_open, :open
+		private :__sw2_safesave_open
+		def open(*a, **k, &b)
+			if !a.empty? && SW2SafeSave.trunc_write_mode?(a[1] || k[:mode]) && SW2SafeSave.target_path?(a[0])
+				return File.open(*a, **k, &b)
+			end
+			k.empty? ? __sw2_safesave_open(*a, &b) : __sw2_safesave_open(*a, **k, &b)
+		end
+		private :open
+		module_function :open
+
+		# The engine's own save_data (Pokemon Essentials and others)
+		if private_method_defined?(:save_data) || method_defined?(:save_data)
+			alias_method :__sw2_safesave_save_data, :save_data
+			private :__sw2_safesave_save_data
+			def save_data(obj, filename)
+				return __sw2_safesave_save_data(obj, filename) unless SW2SafeSave.target_path?(filename)
+				dst = SW2PathFix.fix(filename)
+				tmp = "#{dst}.sw2tmp"
+				done = false
+				begin
+					__sw2_safesave_save_data(obj, tmp)
+					done = true
+				ensure
+					(File.delete(tmp) rescue nil) unless done
+				end
+				File.open(tmp, "rb+") { |f| SW2SafeSave.sync(f) } rescue nil
+				SW2SafeSave.commit_tmp(tmp, dst)
+				nil
+			end
+			private :save_data
+			module_function :save_data
+		end
+	end
+
+	[File, IO].each do |klass|
+		klass.singleton_class.prepend(Module.new do
+			def binwrite(name, string, *rest, **k)
+				if rest.empty? && !k.key?(:offset) && SW2SafeSave.target_path?(name) &&
+						SW2SafeSave.trunc_write_mode?(k[:mode] || "wb")
+					return SW2SafeSave.atomic_write_bytes(name, string, true, k)
+				end
+				k.empty? ? super(name, string, *rest) : super(name, string, *rest, **k)
+			end
+
+			def write(name, string, *rest, **k)
+				if rest.empty? && !k.key?(:offset) && SW2SafeSave.target_path?(name) &&
+						SW2SafeSave.trunc_write_mode?(k[:mode] || "w")
+					return SW2SafeSave.atomic_write_bytes(name, string, false, k)
+				end
+				k.empty? ? super(name, string, *rest) : super(name, string, *rest, **k)
+			end
+		end)
+	end
+
+	class File
+		prepend(Module.new do
+			def close
+				if !closed? && respond_to?(:path) && SW2SafeSave.target_path?(path)
+					begin
+						flush
+						fsync
+					rescue StandardError, IOError, NotImplementedError
+					end
+				end
+				res = super
+				SW2SafeSave.closed(self) if instance_variable_defined?(:@sw2_old)
+				res
+			end
+		end)
+	end
+end
+
 # --- Ruby 1.8 semantics XP (RGSS1) scripts rely on (same as the official mkxp ruby18_comp.rb).
 if defined?(RPG::Cache)
 	class Array
@@ -505,9 +798,18 @@ module SW2ExistCache
 	PATH = /\A(?:\.\/)?(?:graphics|audio)[\/\\]/i
 	@cache = { exist: {}, file: {}, dir: {} }
 	@written = {}
+	@pwd = nil
+
+	def self.pwd
+		@pwd ||= Dir.pwd
+	end
+
+	def self.reset_pwd
+		@pwd = nil
+	end
 
 	def self.norm(path)
-		s = path.tr("\\", "/")
+		s = path.include?("\\") ? path.tr("\\", "/") : path
 		s = s.byteslice(2, s.bytesize - 2) if s.start_with?("./")
 		s.downcase
 	end
@@ -515,24 +817,25 @@ module SW2ExistCache
 	def self.get(kind, path)
 		return yield unless path.is_a?(String) && PATH.match?(path)
 		rel = norm(path)
-		key = "#{Dir.pwd}\0#{rel}"
-		h = @cache[kind]
-		v = h[key]
+		cur_pwd = pwd
+		h = (@cache[kind][cur_pwd] ||= {})
+		v = h[rel]
 		return v unless v.nil?
 		# Fast path: consult C++ pathCache (O(1) positive + negative) for unmodified Graphics/Audio paths
 		# instead of hitting the SD card with POSIX stat() on every battle/cry/overworld check.
-		if (kind == :exist || kind == :file) && !@written[key] && defined?(System) && System.respond_to?(:file_exist?)
+		wmap = @written[cur_pwd]
+		if (kind == :exist || kind == :file) && !(wmap && wmap[rel]) && defined?(System) && System.respond_to?(:file_exist?)
 			ce = System.file_exist?(rel)
 			if ce == false
-				h[key] = false
+				h[rel] = false
 				return false
 			elsif kind == :exist && ce == true
-				h[key] = true
+				h[rel] = true
 				return true
 			end
 		end
 		v = yield
-		h[key] = v if v == true || v == false
+		h[rel] = v if v == true || v == false
 		v
 	end
 
@@ -543,9 +846,10 @@ module SW2ExistCache
 	def self.invalidate(path)
 		if path.is_a?(String)
 			return unless PATH.match?(path)
-			key = "#{Dir.pwd}\0#{norm(path)}"
-			@written[key] = true
-			@cache.each_value { |h| h.delete(key) }
+			cur_pwd = pwd
+			rel = norm(path)
+			(@written[cur_pwd] ||= {})[rel] = true
+			@cache.each_value { |by_pwd| sub = by_pwd[cur_pwd]; sub.delete(rel) if sub }
 		else
 			clear
 		end
@@ -563,8 +867,8 @@ module SW2ExistCache
 		mod = Module.new do
 			map.each do |m, kind|
 				next unless target.respond_to?(m)
-				define_method(m) do |*a, **k, &b|
-					SW2ExistCache.get(kind, a[0]) { k.empty? ? super(*a, &b) : super(*a, **k, &b) }
+				define_method(m) do |path|
+					SW2ExistCache.get(kind, path) { super(path) }
 				end
 			end
 		end
@@ -616,6 +920,21 @@ SW2ExistCache.writers(IO, [:write, :binwrite, :copy_stream])
 SW2ExistCache.writers(Dir, [:mkdir, :rmdir, :delete, :unlink])
 SW2ExistCache.openers(File, [:open, :new])
 SW2ExistCache.openers(IO, [:sysopen])
+Dir.singleton_class.prepend(Module.new do
+	def chdir(*a, &b)
+		SW2ExistCache.reset_pwd
+		if b
+			super(*a) do |*ba|
+				SW2ExistCache.reset_pwd
+				b.call(*ba)
+			end
+		else
+			super(*a)
+		end
+	ensure
+		SW2ExistCache.reset_pwd
+	end
+end)
 module Kernel
 	alias_method :__sw2_cache_open, :open
 	def open(*a, **k, &b)
@@ -799,6 +1118,90 @@ module SW2WindowBatch
 	end
 end
 
+# --- Pokemon Essentials-style caches with reference counts (BitmapWrapper#addRef, RPG::Cache.fromCache) free a
+#     picture as soon as its last sprite lets go of it. A map change disposes every sprite and clears the cache,
+#     so the next map decoded the same character pictures again (~0.16 s per map change), and a panorama that a
+#     map sets again and again was decoded every time. A picture about to be freed stays alive here while the
+#     cache still lists it (newest 192, up to 24 megapixels); when the cache hands it out again it leaves the pool.
+module SW2BitmapPool
+	MAX_COUNT = 192
+	MAX_PIXELS = 24_000_000
+	@pool = {}.compare_by_identity # bitmap => cache key
+	@pixels = 0
+	@installed = false
+
+	class << self
+		def cache
+			RPG::Cache.instance_variable_get(:@cache)
+		end
+
+		def hold(bmp)
+			c = cache
+			return false unless c.is_a?(Hash)
+			key = @pool[bmp] || c.key(bmp)
+			path = key.is_a?(Array) ? key[0] : key
+			return false unless path.is_a?(String)
+			unless @pool.key?(bmp)
+				px = bmp.width * bmp.height
+				return false if px > MAX_PIXELS / 4
+				@pool[bmp] = key
+				@pixels += px
+			end
+			evict while @pool.size > MAX_COUNT || @pixels > MAX_PIXELS
+			true
+		rescue StandardError
+			false
+		end
+
+		def take(bmp)
+			return unless @pool.key?(bmp)
+			@pool.delete(bmp)
+			@pixels -= bmp.width * bmp.height
+		end
+
+		def evict
+			bmp, key = @pool.first
+			take(bmp)
+			c = cache
+			c.delete(key) if c.is_a?(Hash) && c[key].equal?(bmp)
+			Bitmap.instance_method(:dispose).bind(bmp).call unless bmp.disposed?
+		end
+
+		def restore(c)
+			return unless c.is_a?(Hash)
+			@pool.each { |bmp, key| c[key] = bmp unless bmp.disposed? || c.key?(key) }
+		end
+
+		def install(klass)
+			return if @installed || !defined?(RPG::Cache) || !RPG::Cache.respond_to?(:fromCache)
+			@installed = true
+			klass.prepend(Module.new do
+				def dispose
+					if !disposed? && @refcount.to_i <= 1 && !(respond_to?(:never_dispose) && never_dispose) &&
+					   SW2BitmapPool.hold(self)
+						@refcount = 0
+						return
+					end
+					super
+				end
+
+				def addRef
+					SW2BitmapPool.take(self)
+					super
+				end
+			end)
+			RPG::Cache.singleton_class.prepend(Module.new do
+				def clear(*a)
+					res = super
+					SW2BitmapPool.restore(@cache)
+					res
+				end
+			end)
+			System.puts("[compat] pictures stay cached for the next map") rescue nil
+		end
+	end
+end
+
 Object.singleton_class.prepend(Module.new do
 	def method_added(name)
 		super
@@ -806,6 +1209,8 @@ Object.singleton_class.prepend(Module.new do
 			SW2GameFast.install(name) if SW2GameFast::HOOKS.key?(name)
 		elsif name == :privRefresh && Module.instance_method(:name).bind(self).call == "SpriteWindow"
 			SW2WindowBatch.install(self)
+		elsif name == :addRef && Module.instance_method(:name).bind(self).call == "BitmapWrapper"
+			SW2BitmapPool.install(self)
 		end
 	end
 end)

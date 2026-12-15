@@ -947,6 +947,27 @@ void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info) {
         s = s.replace(anchor, tint_helper + anchor)
         changed = True
 
+    if "[switch2-tint-lut-v0313]" not in s and "const float invA = 255.0f / (float)a;" in s:
+        s = s.replace(
+            "\tconst float invCA = 1.0f - cA;\n",
+            "\tconst float invCA = 1.0f - cA;\n"
+            "\t// [switch2-tint-lut-v0313] Precomputed 255.0f/a table eliminates per-pixel float division\n"
+            "\tstatic float kInvAlpha[256];\n"
+            "\tstatic bool kInvAlphaInit = false;\n"
+            "\tif (!kInvAlphaInit) {\n"
+            "\t\tkInvAlpha[0] = 0.0f;\n"
+            "\t\tfor (int k = 1; k < 256; ++k) kInvAlpha[k] = 255.0f / (float)k;\n"
+            "\t\tkInvAlphaInit = true;\n"
+            "\t}\n",
+            1,
+        )
+        s = s.replace(
+            "\t\t\t\tconst float invA = 255.0f / (float)a;\n",
+            "\t\t\t\tconst float invA = kInvAlpha[a];\n",
+            1,
+        )
+        changed = True
+
     if "void nx_canvas_measure_text_width(" not in s:
         anchor = "size_t nx_text_stats(double *out, size_t n) {"
         assert s.count(anchor) == 1, ("canvas.cc measure_text_width export", s.count(anchor))
