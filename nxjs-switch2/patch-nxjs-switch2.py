@@ -5,7 +5,7 @@ patches to upstream/nx.js:
   1. skia_gpu.cc: On __SWITCH2__, if ES2 EGL config/context fails under OunceVK
      (Zink), automatically retry with EGL_OPENGL_ES3_BIT + ES3 context.
   2. main.cc: Allow an external override nxjs.ini next to the running NRO
-     (`argv[0]` directory, e.g. `sdmc:/switch/switch2-MV-loader/nxjs.ini`) so
+     (`argv[0]` directory, e.g. `sdmc:/switch/SW2RPGMGL/engines/nxjs.ini`) so
      users can toggle jit=off or renderer=cpu on SD card without rebuilding the NRO.
 """
 from pathlib import Path
@@ -108,8 +108,7 @@ def patch_main_cc():
 \t\t\tnx_config_load(&nx_ctx->config, nro_ini);
 \t\t\tfree(nro_ini);
 \t\t}
-\t}
-\tnx_config_load(&nx_ctx->config, "sdmc:/switch/switch2-MV-loader/nxjs.ini");"""
+\t}"""
 
     norm = text.replace("\r\n", "\n")
     if old not in norm:

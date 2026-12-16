@@ -48,7 +48,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.14"
+#define SW2RPGMGL_VERSION "0.4.0"
 #endif
 
 namespace {
@@ -1009,7 +1009,7 @@ ImageRGBA loadGameIconRaw(const std::string& path) {
 // ============================================================================
 // Game Discovery & Metadata (Exact Parity with loader/src/games.ts)
 // ============================================================================
-enum class GameEngine { MV, MZ, VXAce, VX, XP, Wolf };
+enum class GameEngine { MV, MZ, VXAce, VX, XP, Wolf, EasyRPG };  // new ones at the end: launcher.json keeps the numbers
 
 struct GameEntry {
     std::string id;
@@ -1047,6 +1047,7 @@ const char* engineBadgeLabel(GameEngine e) {
         case GameEngine::VX: return "VX";
         case GameEngine::XP: return "XP";
         case GameEngine::Wolf: return "WOLF";
+        case GameEngine::EasyRPG: return "2000/03";
     }
     return "MV";
 }
@@ -1059,6 +1060,7 @@ const char* engineFullLabel(GameEngine e) {
         case GameEngine::VX: return "RPG Maker VX (mkxp-z)";
         case GameEngine::XP: return "RPG Maker XP (mkxp-z)";
         case GameEngine::Wolf: return "WOLF RPG Editor (Woditor ARM64)";
+        case GameEngine::EasyRPG: return "RPG Maker 2000 / 2003 (EasyRPG)";
     }
     return "RPG Maker MV";
 }
@@ -1071,6 +1073,7 @@ std::pair<Color, Color> engineBadgeColor(GameEngine e) {
         case GameEngine::VX:    return {hexColor(0x244c59), hexColor(0x9eeaff)};
         case GameEngine::XP:    return {hexColor(0x28543a), hexColor(0x9ef5be)};
         case GameEngine::Wolf:  return {hexColor(0x4a3319), hexColor(0xffcf87)};
+        case GameEngine::EasyRPG: return {hexColor(0x5a2430), hexColor(0xffb3c1)};
     }
     return {hexColor(0x23386b), hexColor(0x9ec5ff)};
 }
@@ -1196,6 +1199,16 @@ int countRgssSaves(const std::string& gameDir) {
     scan(gameDir + "/Save", "save/");
     scan(gameDir + "/save", "save/");
     return static_cast<int>(seen.size());
+}
+
+// RPG Maker 2000 / 2003 saves: Save01.lsd ... in the game folder (EasyRPG uses the game folder as save path)
+int countRm2kSaves(const std::string& gameDir) {
+    int n = 0;
+    for (const auto& name : listDirNames(gameDir)) {
+        const std::string l = toLower(name);
+        if (l.rfind("save", 0) == 0 && endsWithIgnoreCase(l, ".lsd")) n++;
+    }
+    return n;
 }
 
 int countWolfSaves(const std::string& gameDir) {
@@ -1383,7 +1396,34 @@ bool tryInspectFolder(const std::string& id, const std::string& folderName,
         return true;
     }
 
-    // 4. WOLF RPG Editor: Data.wolf, Data/*.wolf, or Data/BasicData/Game.dat
+    // 4. RPG Maker 2000 / 2003 (EasyRPG Player): RPG_RT.ldb and RPG_RT.lmt in the game folder
+    {
+        bool hasLdb = false, hasLmt = false;
+        for (const auto& name : entries) {
+            const std::string l = toLower(name);
+            if (l == "rpg_rt.ldb") hasLdb = true;
+            else if (l == "rpg_rt.lmt") hasLmt = true;
+        }
+        if (hasLdb && hasLmt) {
+            GameEntry g;
+            g.id = id;
+            g.folderName = folderName;
+            g.engine = GameEngine::EasyRPG;
+            g.gameDir = gameDir;
+            g.wwwRoot = gameDir;
+            g.saveDir = gameDir;
+            std::string cfgText = readGameConfigText(gameDir);
+            std::string cfgTitle = cfgText.empty() ? "" : extractJsonStringField(cfgText, "title");
+            g.baseTitle = folderName;
+            g.title = !cfgTitle.empty() ? cfgTitle : g.baseTitle;
+            g.saveCount = countRm2kSaves(gameDir);
+            g.iconPath = findGameExePath(gameDir);
+            out = std::move(g);
+            return true;
+        }
+    }
+
+    // 5. WOLF RPG Editor: Data.wolf, Data/*.wolf, or Data/BasicData/Game.dat
     bool hasWolfArchive = false;
     bool hasWolfExe = false;
     for (const auto& name : entries) {
@@ -1586,6 +1626,17 @@ std::string findMkxpzEngineNro(const std::string& launcherDir) {
         launcherDir + "/mkxp-z.nro",
         "sdmc:/switch/mkxp-z/mkxp-z-switch2.nro",
         "sdmc:/switch/mkxp-z/mkxp-z.nro",
+    };
+    for (const auto& c : cands) {
+        if (isRegularFile(c)) return c;
+    }
+    return {};
+}
+
+std::string findEasyRpgEngineNro(const std::string& launcherDir) {
+    std::vector<std::string> cands = {
+        launcherDir + "/engines/easyrpg-switch2.nro",
+        launcherDir + "/easyrpg-switch2.nro",
     };
     for (const auto& c : cands) {
         if (isRegularFile(c)) return c;
@@ -1806,7 +1857,7 @@ void loadLauncherStore(const std::string& launcherDir) {
                     g.baseTitle = jGetStr(*d, "baseTitle");
                     g.folderName = jGetStr(*d, "folder");
                     int engVal = static_cast<int>(jGetNum(*d, "engine"));
-                    if (engVal < 0 || engVal > static_cast<int>(GameEngine::Wolf)) continue;
+                    if (engVal < 0 || engVal > static_cast<int>(GameEngine::EasyRPG)) continue;
                     g.engine = static_cast<GameEngine>(engVal);
                     g.gameDir = jGetStr(*d, "dir");
                     g.wwwRoot = jGetStr(*d, "www");
@@ -1904,6 +1955,20 @@ void applyGameHistory(const std::string& launcherDir, std::map<std::string, Game
     if (changed) saveGameHistory(launcherDir, hist);
 }
 
+// Sort by engine: RPG Maker in release order (2000 / 2003, XP, VX, VX Ace, MV, MZ), then WOLF RPG Editor
+int engineSortRank(GameEngine e) {
+    switch (e) {
+        case GameEngine::EasyRPG: return 0;
+        case GameEngine::XP: return 1;
+        case GameEngine::VX: return 2;
+        case GameEngine::VXAce: return 3;
+        case GameEngine::MV: return 4;
+        case GameEngine::MZ: return 5;
+        case GameEngine::Wolf: return 6;
+    }
+    return 7;
+}
+
 void sortGames(std::vector<GameEntry>& games, SortMode mode) {
     auto byName = [](const GameEntry& a, const GameEntry& b) { return toLower(a.title) < toLower(b.title); };
     std::stable_sort(games.begin(), games.end(), [&](const GameEntry& a, const GameEntry& b) {
@@ -1916,7 +1981,7 @@ void sortGames(std::vector<GameEntry>& games, SortMode mode) {
                 if (a.firstSeen != b.firstSeen) return a.firstSeen > b.firstSeen;
                 break;
             case SortMode::Engine:
-                if (a.engine != b.engine) return static_cast<int>(a.engine) < static_cast<int>(b.engine);
+                if (a.engine != b.engine) return engineSortRank(a.engine) < engineSortRank(b.engine);
                 break;
             default:
                 break;
@@ -2039,7 +2104,8 @@ std::vector<SettingDef> controlDefs() {
 std::vector<SettingDef> settingDefsFor(GameEngine e) {
     std::vector<SettingDef> d;
     d.push_back({SettingDef::Text, "Name", "title", {}});
-    d.push_back({SettingDef::Controls, "Controls", "", {}});
+    // EasyRPG (2000 / 2003) does not read sw2rpgmgl.json's controls and log setting yet: only the name
+    if (e != GameEngine::EasyRPG) d.push_back({SettingDef::Controls, "Controls", "", {}});
     if (e == GameEngine::MV || e == GameEngine::MZ) {
         d.push_back({SettingDef::Choice, "Output", "output",
                      {{nullptr, "Default (1080p)", false}, {"1080p", "1080p", false}, {"720p", "720p", false}}});
@@ -2087,8 +2153,10 @@ std::vector<SettingDef> settingDefsFor(GameEngine e) {
                      {{nullptr, "Default (Shown)", false}, {"shown", "Shown", false}, {"hidden", "Hidden", false}}});
     }
     // Log detail for this game's engine log (from the next start): Basic or Advanced
-    d.push_back({SettingDef::Choice, "Log", "log",
-                 {{nullptr, "Basic", false}, {"advanced", "Advanced", false}}});
+    if (e != GameEngine::EasyRPG) {
+        d.push_back({SettingDef::Choice, "Log", "log",
+                     {{nullptr, "Basic", false}, {"advanced", "Advanced", false}}});
+    }
     d.push_back({SettingDef::ResetAll, "Reset All to Default", "", {}});
     return d;
 }
@@ -2152,6 +2220,7 @@ std::string makeInitials(const std::string& title, GameEngine engine) {
         case GameEngine::VX: return "VX";
         case GameEngine::XP: return "XP";
         case GameEngine::Wolf: return "WF";
+        case GameEngine::EasyRPG: return "2K";
     }
     return "RM";
 }
@@ -2986,10 +3055,12 @@ int main(int argc, char* argv[]) {
     std::string mzEnginePath = findMzEngineNro(launcherDir);
     std::string mkxpzEnginePath = findMkxpzEngineNro(launcherDir);
     std::string wolfEnginePath = findWolfEngineNro(launcherDir);
+    std::string easyrpgEnginePath = findEasyRpgEngineNro(launcherDir);
     logMsg("[engines] mv=%s", mvEnginePath.empty() ? "(missing)" : mvEnginePath.c_str());
     logMsg("[engines] mz=%s", mzEnginePath.empty() ? "(missing)" : mzEnginePath.c_str());
     logMsg("[engines] mkxpz=%s", mkxpzEnginePath.empty() ? "(missing)" : mkxpzEnginePath.c_str());
     logMsg("[engines] wolf=%s", wolfEnginePath.empty() ? "(missing)" : wolfEnginePath.c_str());
+    logMsg("[engines] easyrpg=%s", easyrpgEnginePath.empty() ? "(missing)" : easyrpgEnginePath.c_str());
 
     int selected = 0;
     int scrollTop = 0;
@@ -3088,6 +3159,17 @@ int main(int argc, char* argv[]) {
                            g.gameDir + "\" \"" + selfNro + "\"";
             shouldLaunch = true;
             logMsg("[launch] MZ '%s' -> %s", g.title.c_str(), nextLoadArgs.c_str());
+        } else if (g.engine == GameEngine::EasyRPG) {
+            easyrpgEnginePath = findEasyRpgEngineNro(launcherDir);
+            if (easyrpgEnginePath.empty()) {
+                showToast("Missing engines/easyrpg-switch2.nro!", 4000.0);
+                logMsg("[launch] ERROR: easyrpg-switch2.nro not found");
+                return;
+            }
+            nextLoadPath = easyrpgEnginePath;
+            nextLoadArgs = "\"" + easyrpgEnginePath + "\" \"" + g.gameDir + "\" \"" + selfNro + "\"";
+            shouldLaunch = true;
+            logMsg("[launch] 2000/2003 '%s' -> %s", g.title.c_str(), nextLoadArgs.c_str());
         } else if (g.engine == GameEngine::Wolf) {
             wolfEnginePath = findWolfEngineNro(launcherDir);
             if (wolfEnginePath.empty()) {
@@ -3134,6 +3216,7 @@ int main(int argc, char* argv[]) {
         mzEnginePath = findMzEngineNro(launcherDir);
         mkxpzEnginePath = findMkxpzEngineNro(launcherDir);
         wolfEnginePath = findWolfEngineNro(launcherDir);
+        easyrpgEnginePath = findEasyRpgEngineNro(launcherDir);
         rebuildView(prevId);
         char buf[96];
         snprintf(buf, sizeof(buf), "Rescanned SD card: %zu game%s found",
@@ -4071,6 +4154,14 @@ int main(int argc, char* argv[]) {
                         snprintf(metaBuf, sizeof(metaBuf), "%s/   \xE2\x80\xA2   no saves yet   \xE2\x80\xA2   woditor arm64",
                                  g.folderName.c_str());
                     }
+                } else if (g.engine == GameEngine::EasyRPG) {
+                    if (g.saveCount > 0) {
+                        snprintf(metaBuf, sizeof(metaBuf), "%s/   \xE2\x80\xA2   %d save%s   \xE2\x80\xA2   EasyRPG",
+                                 g.folderName.c_str(), g.saveCount, g.saveCount == 1 ? "" : "s");
+                    } else {
+                        snprintf(metaBuf, sizeof(metaBuf), "%s/   \xE2\x80\xA2   no saves yet   \xE2\x80\xA2   EasyRPG",
+                                 g.folderName.c_str());
+                    }
                 } else {
                     if (g.saveCount > 0) {
                         snprintf(metaBuf, sizeof(metaBuf), "%s/   \xE2\x80\xA2   %d save%s   \xE2\x80\xA2   mkxp-z runtime",
@@ -4129,7 +4220,9 @@ int main(int argc, char* argv[]) {
                         ? !mzEnginePath.empty()
                         : (sel.engine == GameEngine::Wolf)
                             ? !wolfEnginePath.empty()
-                            : !mkxpzEnginePath.empty();
+                            : (sel.engine == GameEngine::EasyRPG)
+                                ? !easyrpgEnginePath.empty()
+                                : !mkxpzEnginePath.empty();
 
                 char savesStr[48], pluginsStr[48];
                 snprintf(savesStr, sizeof(savesStr), "%d save file%s", sel.saveCount, sel.saveCount == 1 ? "" : "s");
@@ -4151,6 +4244,13 @@ int main(int argc, char* argv[]) {
                         {"Saves", savesStr},
                         {"Plugins", pluginsStr},
                         {"Assets", sel.encrypted ? "Encrypted (.png_/.ogg_)" : "Unencrypted"},
+                    };
+                } else if (sel.engine == GameEngine::EasyRPG) {
+                    rows = {
+                        {"Engine", engineFullLabel(sel.engine)},
+                        {"Runtime", engineReady ? "easyrpg-switch2.nro ready" : "Missing easyrpg-switch2.nro!"},
+                        {"Saves", savesStr},
+                        {"Save Path", sel.folderName + "/"},
                     };
                 } else if (sel.engine == GameEngine::Wolf) {
                     rows = {

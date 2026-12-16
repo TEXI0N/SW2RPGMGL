@@ -5,7 +5,8 @@
  * pixels, and the game picture is then scaled up to the screen (e.g. 816x624 -> 1412x1080), which blurs the
  * text. Here those bitmaps get a 2x canvas with a 2x drawing transform and a PIXI base texture of resolution 2:
  * the game still sees the same sizes and coordinates, but text, icons and shapes are drawn with twice the
- * detail and the screen shows them sharper. Only window contents change; other bitmaps stay as they are.
+ * detail and the screen shows them sharper. Only window contents change, plus the text pictures of the
+ * DTextPicture plugin (`D_TEXT`, drawn like window text); other bitmaps stay as they are.
  *
  * Set per game in the launcher ("sharpText": false in sw2rpgmgl.json turns it off).
  */
@@ -182,6 +183,24 @@ export function installHiResText(runtime: Record<string, any>, log?: LogFn): boo
   if (!BitmapProto.__drHiResBlt) {
     BitmapProto.__drHiResBlt = true;
     wrapBlt('blt');
+  }
+
+  // DTextPicture: makeDynamicBitmap() creates the picture's bitmap, calls applyTextDecoration() on it and only
+  // then draws the text, so that is where the new bitmap gets its 2x canvas.
+  const SP = runtime.Sprite_Picture?.prototype;
+  if (SP && typeof SP.makeDynamicBitmap === 'function' && typeof SP.applyTextDecoration === 'function'
+    && !SP.__drHiResDText) {
+    SP.__drHiResDText = true;
+    let dLogged = false;
+    const origDeco = SP.applyTextDecoration;
+    SP.applyTextDecoration = function (this: any, ...args: any[]) {
+      const s = scaleNow();
+      if (s > 1 && makeBitmapHiRes(this.bitmap, s) && !dLogged) {
+        dLogged = true;
+        log?.(`[compat] sharp picture text (DTextPicture): ${s}x`);
+      }
+      return origDeco.apply(this, args);
+    };
   }
   return true;
 }

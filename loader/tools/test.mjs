@@ -4378,7 +4378,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.14', 'SW2RPGMGL_VERSION must be bumped to 0.3.14');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.4.0', 'SW2RPGMGL_VERSION must be bumped to 0.4.0');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4468,7 +4468,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.14 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.4.0 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4507,7 +4507,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.14 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.4.0 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4516,7 +4516,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.14 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.4.0 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -6050,6 +6050,22 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const w1 = new rt1.Window_Base();
   w1.createContents();
   assert.equal(w1.contents.__drHiRes, undefined, 'no change when the game is not scaled up');
+
+  // DTextPicture: the picture bitmap is made sharp before its text is drawn
+  class Sprite_Picture {
+    makeDynamicBitmap() { this.bitmap = new Bitmap(120, 28); this.applyTextDecoration(); this.drawnAt = this.bitmap._canvas.width; }
+    applyTextDecoration() { this.deco = true; }
+  }
+  const rt2 = { Window_Base: class { createContents() {} }, Bitmap, Sprite_Picture, Graphics: { height: 400 }, screen: { height: 1080 } };
+  const logs2 = [];
+  assert.ok(mod.installHiResText(rt2, (m) => logs2.push(m)));
+  const pic = new Sprite_Picture();
+  pic.makeDynamicBitmap();
+  assert.equal(pic.bitmap.__drHiRes, 2, 'D_TEXT pictures are sharp');
+  assert.equal(pic.drawnAt, 240, 'the text is drawn into the 2x canvas');
+  assert.equal(pic.bitmap.width, 120, 'the picture keeps its size');
+  assert.ok(pic.deco, 'the plugin decoration still runs');
+  assert.ok(logs2.some((m) => /sharp picture text \(DTextPicture\): 2x/.test(m)));
   console.log('[PASS] Sharp window text');
 }
 

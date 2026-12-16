@@ -5,6 +5,8 @@ Sleep/wake and exit stability for nx.js on Switch 2 (idempotent):
   - orderly shutdown: stop video/audio threads, then finish the thread pool without running JS, while
     the GPU and V8 are still alive
   - native crash log (source/crash-switch.cc)
+  - changes once made by hand in upstream/nx.js (V8 memory reporting for canvases and images, NEON premultiply,
+    getImageData table, WebGL upload fast paths): the patch_once steps at the end
 """
 from pathlib import Path
 import shutil
@@ -1332,3 +1334,1002 @@ def patch_early_v8_arena() -> None:
 
 
 patch_early_v8_arena()
+
+
+# --- Changes once made by hand in upstream/nx.js (moved here from upstream-hand-edits.patch) ---------------------
+
+def patch_once(name: str, marker: str, reps, label: str) -> None:
+    """Replaces each `old` (exactly once) in source/<name>; skipped when `marker` is already in the file."""
+    p = SRC / name
+    s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    if marker in s:
+        print(f"[ok] {name} ({label}) already patched")
+        return
+    for old, new in reps:
+        assert s.count(old) == 1, (name, label, s.count(old), old[:90])
+        s = s.replace(old, new)
+    assert marker in s, (name, label, "marker missing after patching")
+    p.write_text(s, encoding="utf-8", newline="\n")
+    print(f"[patched] {name} ({label})")
+
+
+def patch_v8_external_memory() -> None:
+    """Canvas and image pixel memory is reported to V8 (1/8th for canvases), so the GC frees dead bitmaps in time."""
+    patch_once('canvas.h', 'ext_bytes', [
+        (
+r'''	// read it back via SkSurface::readPixels; ensure_surface must not recreate
+	// it as raster. `data` may be null in this mode.
+	bool gpu;
+} nx_canvas_t;
+
+nx_canvas_t *nx_get_canvas(v8::Isolate *iso, v8::Local<v8::Value> obj);
+''',
+r'''	// read it back via SkSurface::readPixels; ensure_surface must not recreate
+	// it as raster. `data` may be null in this mode.
+	bool gpu;
+	// Bytes currently reported to V8 AdjustAmountOfExternalAllocatedMemory.
+	size_t ext_bytes;
+} nx_canvas_t;
+
+nx_canvas_t *nx_get_canvas(v8::Isolate *iso, v8::Local<v8::Value> obj);
+''',
+        ),
+    ], 'v8 external memory')
+    patch_once('image.h', 'ext_bytes', [
+        (
+r'''	bool data_needs_js_free; // (legacy flag; now always malloc/free or tjFree)
+	enum ImageFormat format;
+	void *cached_sk_image; // sk_sp<SkImage>* — lazily built in canvas.cc
+} nx_image_t;
+
+// Release an image's cached SkImage (if any). Defined in canvas.cc where the
+''',
+r'''	bool data_needs_js_free; // (legacy flag; now always malloc/free or tjFree)
+	enum ImageFormat format;
+	void *cached_sk_image; // sk_sp<SkImage>* — lazily built in canvas.cc
+	size_t ext_bytes;       // `data` bytes reported to V8 external memory
+	size_t cache_ext_bytes; // `cached_sk_image` bytes reported to V8 external memory
+} nx_image_t;
+
+// Release an image's cached SkImage (if any). Defined in canvas.cc where the
+''',
+        ),
+    ], 'v8 external memory')
+    patch_once('canvas.cc', 'ext_bytes', [
+        (
+r'''
+	context->ctx = nullptr;
+	canvas->surface.reset();
+	if (canvas->data) {
+		free(canvas->data);
+		canvas->data = nullptr;
+''',
+r'''
+	context->ctx = nullptr;
+	canvas->surface.reset();
+	if (canvas->ext_bytes > 0) {
+		iso->AdjustAmountOfExternalAllocatedMemory(-(int64_t)canvas->ext_bytes);
+		canvas->ext_bytes = 0;
+	}
+	if (canvas->data) {
+		free(canvas->data);
+		canvas->data = nullptr;
+''',
+        ),
+        (
+r'''			canvas->data = nullptr;
+			return;
+		}
+		context->ctx = canvas->surface->getCanvas();
+		canvas->surface_dirty = false;
+	}
+''',
+r'''			canvas->data = nullptr;
+			return;
+		}
+		// Report 1/8th of raster canvas bytes so V8 reclaims dead canvases smoothly
+		// without thrashing on 9 GB Switch 2 when games keep hundreds of MiB of bitmaps alive.
+		size_t reported = buf_size >> 3;
+		canvas->ext_bytes = reported;
+		if (reported > 0)
+			iso->AdjustAmountOfExternalAllocatedMemory((int64_t)reported);
+		context->ctx = canvas->surface->getCanvas();
+		canvas->surface_dirty = false;
+	}
+''',
+        ),
+        (
+r'''void free_canvas(nx_canvas_t *c) {
+	g_gpu_canvases.erase(c);
+	c->surface.reset();
+	if (c->data)
+		free(c->data);
+	delete c;
+''',
+r'''void free_canvas(nx_canvas_t *c) {
+	g_gpu_canvases.erase(c);
+	c->surface.reset();
+	if (c->ext_bytes > 0) {
+		if (Isolate *iso = Isolate::GetCurrent())
+			iso->AdjustAmountOfExternalAllocatedMemory(-(int64_t)c->ext_bytes);
+		c->ext_bytes = 0;
+	}
+	if (c->data)
+		free(c->data);
+	delete c;
+''',
+        ),
+        (
+r'''	canvas->height = height;
+	canvas->data = buffer;
+	canvas->surface_dirty = false;
+	canvas->surface = make_raster_surface(buffer, width, height);
+	Local<Object> obj = nx::NewWrapped(iso);
+	nx::Wrap<nx_canvas_t>(iso, obj, canvas, free_canvas);
+''',
+r'''	canvas->height = height;
+	canvas->data = buffer;
+	canvas->surface_dirty = false;
+	size_t reported = buf_size >> 3;
+	canvas->ext_bytes = reported;
+	if (reported > 0)
+		iso->AdjustAmountOfExternalAllocatedMemory((int64_t)reported);
+	canvas->surface = make_raster_surface(buffer, width, height);
+	Local<Object> obj = nx::NewWrapped(iso);
+	nx::Wrap<nx_canvas_t>(iso, obj, canvas, free_canvas);
+''',
+        ),
+        (
+r'''	if (image && image->cached_sk_image) {
+		delete static_cast<sk_sp<SkImage> *>(image->cached_sk_image);
+		image->cached_sk_image = nullptr;
+	}
+}
+
+''',
+r'''	if (image && image->cached_sk_image) {
+		delete static_cast<sk_sp<SkImage> *>(image->cached_sk_image);
+		image->cached_sk_image = nullptr;
+		image->cache_ext_bytes = 0;
+	}
+}
+
+''',
+        ),
+        (
+r'''		return;
+	// Release the raster backing; adopt the GPU surface.
+	c->surface.reset();
+	if (c->data) {
+		free(c->data);
+		c->data = nullptr;
+''',
+r'''		return;
+	// Release the raster backing; adopt the GPU surface.
+	c->surface.reset();
+	if (c->ext_bytes > 0) {
+		if (Isolate *iso = Isolate::GetCurrent())
+			iso->AdjustAmountOfExternalAllocatedMemory(-(int64_t)c->ext_bytes);
+		c->ext_bytes = 0;
+	}
+	if (c->data) {
+		free(c->data);
+		c->data = nullptr;
+''',
+        ),
+    ], 'v8 external memory')
+    patch_once('image.cc', 'ext_bytes', [
+        (
+r'''	// vs. freeing `data` below doesn't strictly matter since the cache owns its
+	// own copy, but release it up front to keep teardown tidy.
+	nx_image_release_cache(image);
+	if (image->data) {
+		if (image->format == FORMAT_JPEG) {
+			tjFree(image->data);
+''',
+r'''	// vs. freeing `data` below doesn't strictly matter since the cache owns its
+	// own copy, but release it up front to keep teardown tidy.
+	nx_image_release_cache(image);
+	image->ext_bytes = 0;
+	if (image->data) {
+		if (image->format == FORMAT_JPEG) {
+			tjFree(image->data);
+''',
+        ),
+    ], 'v8 external memory')
+
+
+patch_v8_external_memory()
+
+
+def patch_image_premultiply_neon() -> None:
+    """Loaded images are premultiplied with NEON, 16 pixels at a time (opaque runs are skipped)."""
+    patch_once('image.cc', 'arm_neon.h', [
+        (
+r'''#include <string.h>
+#include <turbojpeg.h>
+#include <webp/decode.h>
+
+using namespace v8;
+
+''',
+r'''#include <string.h>
+#include <turbojpeg.h>
+#include <webp/decode.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+using namespace v8;
+
+''',
+        ),
+        (
+r'''}
+
+void premultiply_alpha(uint8_t *image_data, int width, int height) {
+	for (int i = 0; i < width * height; ++i) {
+		uint8_t *pixel = &image_data[i * 4];
+		uint8_t alpha = pixel[3];
+		pixel[0] = (pixel[0] * alpha) / 255;
+		pixel[1] = (pixel[1] * alpha) / 255;
+		pixel[2] = (pixel[2] * alpha) / 255;
+	}
+}
+
+''',
+r'''}
+
+void premultiply_alpha(uint8_t *image_data, int width, int height) {
+	size_t count = (size_t)width * (size_t)height;
+	size_t i = 0;
+#if defined(__aarch64__)
+	uint16x8_t bias = vdupq_n_u16(128);
+	for (; i + 16 <= count; i += 16) {
+		uint8_t *ptr = image_data + i * 4;
+		uint8x16x4_t px = vld4q_u8(ptr);
+		uint8_t min_a = vminvq_u8(px.val[3]);
+		if (min_a == 255)
+			continue;
+		if (vmaxvq_u8(px.val[3]) == 0) {
+			memset(ptr, 0, 64);
+			continue;
+		}
+		uint8x8_t a_lo = vget_low_u8(px.val[3]);
+		uint8x8_t a_hi = vget_high_u8(px.val[3]);
+		for (int c = 0; c < 3; c++) {
+			uint16x8_t lo = vmull_u8(vget_low_u8(px.val[c]), a_lo);
+			uint16x8_t hi = vmull_u8(vget_high_u8(px.val[c]), a_hi);
+			lo = vaddq_u16(lo, bias);
+			hi = vaddq_u16(hi, bias);
+			lo = vaddq_u16(lo, vshrq_n_u16(lo, 8));
+			hi = vaddq_u16(hi, vshrq_n_u16(hi, 8));
+			px.val[c] = vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
+		}
+		vst4q_u8(ptr, px);
+	}
+#endif
+	for (; i < count; ++i) {
+		uint8_t *pixel = &image_data[i * 4];
+		uint32_t alpha = pixel[3];
+		pixel[0] = (uint8_t)((pixel[0] * alpha + 127) / 255);
+		pixel[1] = (uint8_t)((pixel[1] * alpha + 127) / 255);
+		pixel[2] = (uint8_t)((pixel[2] * alpha + 127) / 255);
+	}
+}
+
+''',
+        ),
+    ], 'image premultiply neon')
+
+
+patch_image_premultiply_neon()
+
+
+def patch_get_image_data_unpremultiply() -> None:
+    """getImageData un-premultiplies with a reciprocal table instead of a division per channel."""
+    patch_once('canvas.cc', 's_unpremul_recip', [
+        (
+r'''	std::unique_ptr<BackingStore> ab_bs = ArrayBuffer::NewBackingStore(
+	    dst, size, [](void *p, size_t, void *) { free(p); }, nullptr);
+	Local<ArrayBuffer> ab = ArrayBuffer::New(iso, std::move(ab_bs));
+	for (int y = 0; y < sh; ++y) {
+		uint32_t *row = (uint32_t *)(src + srcStride * (y + sy));
+		for (int x = 0; x < sw; ++x) {
+			int bx = x * 4;
+			uint32_t *pixel = row + x + sx;
+			uint8_t a = *pixel >> 24, r = *pixel >> 16, g = *pixel >> 8,
+			        b = *pixel;
+			dst[bx + 3] = a;
+			if (a == 0 || a == 255) {
+				dst[bx + 0] = r; dst[bx + 1] = g; dst[bx + 2] = b;
+			} else {
+				float alphaR = (float)255 / a;
+				dst[bx + 0] = (int)((float)r * alphaR);
+				dst[bx + 1] = (int)((float)g * alphaR);
+				dst[bx + 2] = (int)((float)b * alphaR);
+			}
+		}
+		dst += dstStride;
+''',
+r'''	std::unique_ptr<BackingStore> ab_bs = ArrayBuffer::NewBackingStore(
+	    dst, size, [](void *p, size_t, void *) { free(p); }, nullptr);
+	Local<ArrayBuffer> ab = ArrayBuffer::New(iso, std::move(ab_bs));
+	static uint32_t s_unpremul_recip[256];
+	static bool s_unpremul_inited = false;
+	if (!s_unpremul_inited) {
+		s_unpremul_recip[0] = 0;
+		for (int a = 1; a < 256; ++a)
+			s_unpremul_recip[a] = ((255u << 16) + (uint32_t)(a >> 1)) / (uint32_t)a;
+		s_unpremul_inited = true;
+	}
+	for (int y = 0; y < sh; ++y) {
+		uint32_t *row = (uint32_t *)(src + srcStride * (y + sy));
+		for (int x = 0; x < sw; ++x) {
+			int bx = x * 4;
+			uint32_t px = row[x + sx];
+			uint8_t a = px >> 24, r = px >> 16, g = px >> 8, b = px;
+			dst[bx + 3] = a;
+			if (a == 0 || a == 255) {
+				dst[bx + 0] = r; dst[bx + 1] = g; dst[bx + 2] = b;
+			} else {
+				uint32_t m = s_unpremul_recip[a];
+				uint32_t ur = (r * m + 32768u) >> 16;
+				uint32_t ug = (g * m + 32768u) >> 16;
+				uint32_t ub = (b * m + 32768u) >> 16;
+				dst[bx + 0] = ur > 255u ? 255u : (uint8_t)ur;
+				dst[bx + 1] = ug > 255u ? 255u : (uint8_t)ug;
+				dst[bx + 2] = ub > 255u ? 255u : (uint8_t)ub;
+			}
+		}
+		dst += dstStride;
+''',
+        ),
+    ], 'get image data unpremultiply')
+
+
+patch_get_image_data_unpremultiply()
+
+
+def patch_canvas_details() -> None:
+    """drawImage of a canvas resized but not drawn to yet draws nothing; comments and blank lines."""
+    patch_once('canvas.cc', 'surface_dirty) || !canvas->surface', [
+        (
+r'''	info.GetReturnValue().Set(metrics);
+}
+
+void nx_canvas_context_2d_measure_text_width(
+    const FunctionCallbackInfo<Value> &info) {
+	ENTER_ARGV0;
+''',
+r'''	info.GetReturnValue().Set(metrics);
+}
+
+// Fast scalar text width measurement (`$.canvasContext2dMeasureTextWidth(ctx, str)`):
+// computes HarfBuzz x_advance sum in a single pass with zero SkFont::getBounds,
+// zero SkFontMetrics, and zero V8 TextMetrics object/property allocations.
+void nx_canvas_context_2d_measure_text_width(
+    const FunctionCallbackInfo<Value> &info) {
+	ENTER_ARGV0;
+''',
+        ),
+        (
+r'''			nx_throw(iso, "Image or Canvas expected");
+			return;
+		}
+		// A canvas that has never been drawn to has no surface yet — it is
+		// fully transparent, so drawing it is a no-op.
+		if (!canvas->surface)
+			return;
+		// makeImageSnapshot() returns the SAME SkImage (stable uniqueID)
+		// while the surface is unchanged, so Ganesh's texture cache stays
+''',
+r'''			nx_throw(iso, "Image or Canvas expected");
+			return;
+		}
+		// A canvas that has never been drawn to (or was resized via .width/.height
+		// and not yet drawn to) has no valid surface — it is fully transparent.
+		if ((!canvas->gpu && canvas->surface_dirty) || !canvas->surface)
+			return;
+		// makeImageSnapshot() returns the SAME SkImage (stable uniqueID)
+		// while the surface is unchanged, so Ganesh's texture cache stays
+''',
+        ),
+        (
+r'''void nx_text_font_gone(hb_font_t *hb, uint32_t typeface_id) {
+	nx_text::font_gone(hb, typeface_id);
+}
+// Fast single-call fillRect with explicit RGBA (0..255 r,g,b, 0..1 a),
+// bypassing save()/restore() and CSS fillStyle mutation.
+void nx_canvas_fill_rect_rgba(const FunctionCallbackInfo<Value> &info) {
+''',
+r'''void nx_text_font_gone(hb_font_t *hb, uint32_t typeface_id) {
+	nx_text::font_gone(hb, typeface_id);
+}
+
+// Fast single-call fillRect with explicit RGBA (0..255 r,g,b, 0..1 a),
+// bypassing save()/restore() and CSS fillStyle mutation.
+void nx_canvas_fill_rect_rgba(const FunctionCallbackInfo<Value> &info) {
+''',
+        ),
+        (
+r'''	}
+	info.GetReturnValue().Set(true);
+}
+
+void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info) {
+	nx_canvas_context_2d_measure_text_width(info);
+}
+size_t nx_text_stats(double *out, size_t n) {
+	const nx_text::Stats &t = nx_text::stats;
+	const auto ms = [](uint64_t ticks) { return (double)armTicksToNs(ticks) / 1e6; };
+''',
+r'''	}
+	info.GetReturnValue().Set(true);
+}
+void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info) {
+	nx_canvas_context_2d_measure_text_width(info);
+}
+
+size_t nx_text_stats(double *out, size_t n) {
+	const nx_text::Stats &t = nx_text::stats;
+	const auto ms = [](uint64_t ticks) { return (double)armTicksToNs(ticks) / 1e6; };
+''',
+        ),
+    ], 'canvas details')
+
+
+patch_canvas_details()
+
+
+
+
+def patch_webgl_fast_uploads() -> None:
+    """WebGL texture uploads: a reusable conversion buffer and a direct path for Image / canvas sources (texImage2DSource)."""
+    patch_once('webgl.cc', 'scratch_buf', [
+        (
+r''' *     view so a short buffer can't make the driver read/write out of bounds.
+ */
+#include "webgl.h"
+#include "error.h"
+#include "wrap.h"
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+''',
+r''' *     view so a short buffer can't make the driver read/write out of bounds.
+ */
+#include "webgl.h"
+#include "canvas.h"
+#include "error.h"
+#include "image.h"
+#include "wrap.h"
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+''',
+        ),
+        (
+r'''	int pack_alignment = 4;
+	// Currently bound DRAW_FRAMEBUFFER GL name (0 = default/back buffer).
+	uint32_t draw_fbo = 0;
+	// Prototypes for the WebGL object classes (set by $.webglInitClass).
+	Global<Object> protos[K_COUNT];
+};
+
+WebGLState *st = nullptr;
+''',
+r'''	int pack_alignment = 4;
+	// Currently bound DRAW_FRAMEBUFFER GL name (0 = default/back buffer).
+	uint32_t draw_fbo = 0;
+	// Reusable pixel conversion buffer so texture uploads avoid per-call malloc/free
+	// and std::vector::resize zero-fill (which zeroed 110+ MB on large textures).
+	uint8_t *scratch_buf = nullptr;
+	size_t scratch_cap = 0;
+	uint32_t scratch_small_uploads = 0;
+	// Prototypes for the WebGL object classes (set by $.webglInitClass).
+	Global<Object> protos[K_COUNT];
+
+	~WebGLState() {
+		if (scratch_buf) {
+			free(scratch_buf);
+			scratch_buf = nullptr;
+			scratch_cap = 0;
+		}
+	}
+
+	uint8_t *ensure_scratch(size_t needed) {
+		if (needed == 0)
+			return scratch_buf;
+		if (scratch_cap > 32 * 1024 * 1024 && needed <= 4 * 1024 * 1024) {
+			if (++scratch_small_uploads >= 64) {
+				free(scratch_buf);
+				scratch_buf = nullptr;
+				scratch_cap = 0;
+				scratch_small_uploads = 0;
+			}
+		} else if (needed > 4 * 1024 * 1024) {
+			scratch_small_uploads = 0;
+		}
+		if (needed > scratch_cap) {
+			uint8_t *next = (uint8_t *)realloc(scratch_buf, needed);
+			if (!next)
+				return nullptr;
+			scratch_buf = next;
+			scratch_cap = needed;
+		}
+		return scratch_buf;
+	}
+};
+
+WebGLState *st = nullptr;
+''',
+        ),
+        (
+r'''
+// Apply UNPACK_FLIP_Y_WEBGL / UNPACK_PREMULTIPLY_ALPHA_WEBGL emulation to a
+// pixel upload. Returns the pointer to upload from (either `src` unchanged or
+// `tmp.data()` holding the converted copy).
+const uint8_t *apply_unpack_emulation(const uint8_t *src, size_t avail,
+                                      size_t width, size_t height, size_t bpp,
+                                      GLenum format, GLenum type,
+                                      std::vector<uint8_t> &tmp) {
+	if (!st || (!st->unpack_flip_y && !st->unpack_premultiply))
+		return src;
+	size_t stride =
+''',
+r'''
+// Apply UNPACK_FLIP_Y_WEBGL / UNPACK_PREMULTIPLY_ALPHA_WEBGL emulation to a
+// pixel upload. Returns the pointer to upload from (either `src` unchanged or
+// `st->scratch_buf` holding the converted copy).
+const uint8_t *apply_unpack_emulation(const uint8_t *src, size_t avail,
+                                      size_t width, size_t height, size_t bpp,
+                                      GLenum format, GLenum type) {
+	if (!st || (!st->unpack_flip_y && !st->unpack_premultiply))
+		return src;
+	size_t stride =
+''',
+        ),
+        (
+r'''	                                      st->unpack_row_length);
+	if (needed == 0 || avail < needed)
+		return src; // caller validates; don't crash here
+	tmp.resize(stride * height);
+	for (size_t y = 0; y < height; y++) {
+		const uint8_t *in = src + y * stride;
+		size_t out_y = st->unpack_flip_y ? (height - 1 - y) : y;
+		uint8_t *out = tmp.data() + out_y * stride;
+		size_t row_bytes = width * bpp;
+		if (y == height - 1)
+			row_bytes = width * bpp; // last row may be short in src; same size
+		memcpy(out, in, row_bytes);
+	}
+	if (st->unpack_premultiply && format == GL_RGBA &&
+	    type == GL_UNSIGNED_BYTE) {
+		for (size_t y = 0; y < height; y++) {
+			uint8_t *row = tmp.data() + y * stride;
+			for (size_t x = 0; x < width; x++) {
+				uint8_t *p = row + x * 4;
+				uint32_t a = p[3];
+				p[0] = (uint8_t)((p[0] * a + 127) / 255);
+''',
+r'''	                                      st->unpack_row_length);
+	if (needed == 0 || avail < needed)
+		return src; // caller validates; don't crash here
+	size_t total_bytes = stride * height;
+	uint8_t *tmp = st->ensure_scratch(total_bytes);
+	if (!tmp)
+		return src;
+	for (size_t y = 0; y < height; y++) {
+		const uint8_t *in = src + y * stride;
+		size_t out_y = st->unpack_flip_y ? (height - 1 - y) : y;
+		uint8_t *out = tmp + out_y * stride;
+		size_t row_bytes = width * bpp;
+		memcpy(out, in, row_bytes);
+	}
+	if (st->unpack_premultiply && format == GL_RGBA &&
+	    type == GL_UNSIGNED_BYTE) {
+		for (size_t y = 0; y < height; y++) {
+			uint8_t *row = tmp + y * stride;
+			size_t x = 0;
+#if defined(__aarch64__)
+			uint16x8_t bias = vdupq_n_u16(128);
+			for (; x + 16 <= width; x += 16) {
+				uint8x16x4_t px = vld4q_u8(row + x * 4);
+				uint8_t min_a = vminvq_u8(px.val[3]);
+				if (min_a < 255) {
+					uint8_t max_a = vmaxvq_u8(px.val[3]);
+					if (max_a == 0) {
+						px.val[0] = vdupq_n_u8(0);
+						px.val[1] = vdupq_n_u8(0);
+						px.val[2] = vdupq_n_u8(0);
+					} else {
+						uint8x8_t a_lo = vget_low_u8(px.val[3]);
+						uint8x8_t a_hi = vget_high_u8(px.val[3]);
+						for (int c = 0; c < 3; c++) {
+							uint16x8_t lo = vmull_u8(vget_low_u8(px.val[c]), a_lo);
+							uint16x8_t hi = vmull_u8(vget_high_u8(px.val[c]), a_hi);
+							lo = vaddq_u16(lo, bias);
+							hi = vaddq_u16(hi, bias);
+							lo = vaddq_u16(lo, vshrq_n_u16(lo, 8));
+							hi = vaddq_u16(hi, vshrq_n_u16(hi, 8));
+							px.val[c] = vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
+						}
+					}
+					vst4q_u8(row + x * 4, px);
+				}
+			}
+#endif
+			for (; x < width; x++) {
+				uint8_t *p = row + x * 4;
+				uint32_t a = p[3];
+				p[0] = (uint8_t)((p[0] * a + 127) / 255);
+''',
+        ),
+        (
+r'''			}
+		}
+	}
+	return tmp.data();
+}
+
+// ---------------------------------------------------------------------------
+''',
+r'''			}
+		}
+	}
+	return tmp;
+}
+
+static const uint32_t *unpremul_recip_table() {
+	static uint32_t table[256];
+	static bool inited = false;
+	if (!inited) {
+		table[0] = 0;
+		for (int a = 1; a < 256; a++) {
+			table[a] = ((255u << 16) + (uint32_t)(a >> 1)) / (uint32_t)a;
+		}
+		inited = true;
+	}
+	return table;
+}
+
+// Convert premultiplied BGRA8 (`nx_image_t` / `nx_canvas_t`) directly to GL
+// RGBA8 or RGB8 in `dst`, honoring `unpack_flip_y` and `unpack_premultiply`
+// with zero intermediate canvas/ImageData allocations.
+static void convert_bgra_premul_to_gl(const uint8_t *src_bgra, size_t width,
+                                      size_t height, bool flip_y,
+                                      bool out_premul, bool rgb_only,
+                                      uint8_t *dst) {
+	const size_t src_stride = width * 4;
+	const size_t dst_bpp = rgb_only ? 3 : 4;
+	const size_t dst_stride = width * dst_bpp;
+	const uint32_t *recip = out_premul ? nullptr : unpremul_recip_table();
+
+	for (size_t y = 0; y < height; y++) {
+		const uint8_t *in = src_bgra + y * src_stride;
+		size_t out_y = flip_y ? (height - 1 - y) : y;
+		uint8_t *out = dst + out_y * dst_stride;
+
+		if (out_premul && !rgb_only) {
+			size_t x = 0;
+#if defined(__aarch64__)
+			for (; x + 16 <= width; x += 16) {
+				uint8x16x4_t px = vld4q_u8(in + x * 4);
+				uint8x16_t tmp_rb = px.val[0];
+				px.val[0] = px.val[2];
+				px.val[2] = tmp_rb;
+				vst4q_u8(out + x * 4, px);
+			}
+#endif
+			for (; x < width; x++) {
+				const uint8_t *p = in + x * 4;
+				uint8_t *q = out + x * 4;
+				q[0] = p[2];
+				q[1] = p[1];
+				q[2] = p[0];
+				q[3] = p[3];
+			}
+		} else if (!rgb_only) {
+			size_t x = 0;
+#if defined(__aarch64__)
+			for (; x + 16 <= width; x += 16) {
+				uint8x16x4_t px = vld4q_u8(in + x * 4);
+				uint8_t min_a = vminvq_u8(px.val[3]);
+				if (min_a == 255) {
+					uint8x16_t tmp_rb = px.val[0];
+					px.val[0] = px.val[2];
+					px.val[2] = tmp_rb;
+					vst4q_u8(out + x * 4, px);
+					continue;
+				}
+				if (vmaxvq_u8(px.val[3]) == 0) {
+					memset(out + x * 4, 0, 64);
+					continue;
+				}
+				// Vectorized AArch64 NEON unpremultiply + BGRA->RGBA swap for mixed-alpha blocks
+				const float32x4_t v255 = vdupq_n_f32(255.0f);
+				const float32x4_t v1 = vdupq_n_f32(1.0f);
+				const float32x4_t vhalf = vdupq_n_f32(0.5f);
+				auto unpremul_lane = [&](uint8x16_t ch, uint8x16_t al) -> uint8x16_t {
+					uint16x8_t c_lo = vmovl_u8(vget_low_u8(ch));
+					uint16x8_t c_hi = vmovl_u8(vget_high_u8(ch));
+					uint16x8_t a_lo = vmovl_u8(vget_low_u8(al));
+					uint16x8_t a_hi = vmovl_u8(vget_high_u8(al));
+					auto do4 = [&](uint32x4_t cv, uint32x4_t av) -> uint16x4_t {
+						uint32x4_t nz = vcgtq_u32(av, vdupq_n_u32(0));
+						float32x4_t af = vcvtq_f32_u32(vbslq_u32(nz, av, vdupq_n_u32(1)));
+						float32x4_t scale = vbslq_f32(nz, vdivq_f32(v255, af), v1);
+						float32x4_t cf = vmlaq_f32(vhalf, vcvtq_f32_u32(cv), scale);
+						cf = vminq_f32(cf, v255);
+						return vqmovn_u32(vcvtq_u32_f32(cf));
+					};
+					uint16x8_t r_lo = vcombine_u16(do4(vmovl_u16(vget_low_u16(c_lo)), vmovl_u16(vget_low_u16(a_lo))),
+					                               do4(vmovl_u16(vget_high_u16(c_lo)), vmovl_u16(vget_high_u16(a_lo))));
+					uint16x8_t r_hi = vcombine_u16(do4(vmovl_u16(vget_low_u16(c_hi)), vmovl_u16(vget_low_u16(a_hi))),
+					                               do4(vmovl_u16(vget_high_u16(c_hi)), vmovl_u16(vget_high_u16(a_hi))));
+					return vcombine_u8(vqmovn_u16(r_lo), vqmovn_u16(r_hi));
+				};
+				uint8x16x4_t res;
+				res.val[0] = unpremul_lane(px.val[2], px.val[3]);
+				res.val[1] = unpremul_lane(px.val[1], px.val[3]);
+				res.val[2] = unpremul_lane(px.val[0], px.val[3]);
+				res.val[3] = px.val[3];
+				vst4q_u8(out + x * 4, res);
+			}
+#endif
+			for (; x < width; x++) {
+				const uint8_t *p = in + x * 4;
+				uint8_t *q = out + x * 4;
+				uint8_t a = p[3];
+				q[3] = a;
+				if (a == 0 || a == 255) {
+					q[0] = p[2];
+					q[1] = p[1];
+					q[2] = p[0];
+				} else {
+					uint32_t m = recip[a];
+					uint32_t r = (p[2] * m + 32768u) >> 16;
+					uint32_t g = (p[1] * m + 32768u) >> 16;
+					uint32_t b = (p[0] * m + 32768u) >> 16;
+					q[0] = r > 255u ? 255u : (uint8_t)r;
+					q[1] = g > 255u ? 255u : (uint8_t)g;
+					q[2] = b > 255u ? 255u : (uint8_t)b;
+				}
+			}
+		} else {
+			for (size_t x = 0; x < width; x++) {
+				const uint8_t *p = in + x * 4;
+				uint8_t *q = out + x * 3;
+				uint8_t a = p[3];
+				if (out_premul || a == 0 || a == 255) {
+					q[0] = p[2];
+					q[1] = p[1];
+					q[2] = p[0];
+				} else {
+					uint32_t m = recip[a];
+					uint32_t r = (p[2] * m + 32768u) >> 16;
+					uint32_t g = (p[1] * m + 32768u) >> 16;
+					uint32_t b = (p[0] * m + 32768u) >> 16;
+					q[0] = r > 255u ? 255u : (uint8_t)r;
+					q[1] = g > 255u ? 255u : (uint8_t)g;
+					q[2] = b > 255u ? 255u : (uint8_t)b;
+				}
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+''',
+        ),
+        (
+r'''	GLenum type = a_u32(info, 7);
+	Local<Value> src = info[8];
+	const void *ptr = nullptr;
+	std::vector<uint8_t> tmp;
+	if (src->IsNumber()) {
+		// PBO offset variant.
+		ptr = (const void *)(uintptr_t)a_i64(info, 8);
+''',
+r'''	GLenum type = a_u32(info, 7);
+	Local<Value> src = info[8];
+	const void *ptr = nullptr;
+	if (src->IsNumber()) {
+		// PBO offset variant.
+		ptr = (const void *)(uintptr_t)a_i64(info, 8);
+''',
+        ),
+        (
+r'''			return;
+		}
+		ptr = apply_unpack_emulation(bytes + srcOffset, len - srcOffset, w, h,
+		                             bpp, format, type, tmp);
+	}
+	if (sub)
+		glTexSubImage2D(target, level, p2, p3, w, h, format, type, ptr);
+''',
+r'''			return;
+		}
+		ptr = apply_unpack_emulation(bytes + srcOffset, len - srcOffset, w, h,
+		                             bpp, format, type);
+	}
+	if (sub)
+		glTexSubImage2D(target, level, p2, p3, w, h, format, type, ptr);
+''',
+        ),
+        (
+r'''FN(w_tex_image_2d) { tex_image_2d_common(info, false); }
+FN(w_tex_sub_image_2d) { tex_image_2d_common(info, true); }
+
+// texImage3D(target, level, internalformat, w, h, depth, border, format, type,
+//            src[, srcOffset])
+FN(w_tex_image_3d) {
+''',
+r'''FN(w_tex_image_2d) { tex_image_2d_common(info, false); }
+FN(w_tex_sub_image_2d) { tex_image_2d_common(info, true); }
+
+// Fast native TexImageSource upload for wrapped Image (`nx_image_t`) and
+// raster Canvas (`nx_canvas_t`). Returns true if handled natively, false if
+// caller should fall back to generic ImageData conversion.
+//   texImage2DSource(target, level, internalformat, format, type, source)
+//   texSubImage2DSource(target, level, xoffset, yoffset, format, type, source)
+static void tex_image_2d_source_common(const FunctionCallbackInfo<Value> &info,
+                                       bool sub) {
+	Isolate *iso = info.GetIsolate();
+	if (!st || !st->active) {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+	int src_idx = sub ? 6 : 5;
+	if (info.Length() <= src_idx || !info[src_idx]->IsObject()) {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+	GLenum format = a_u32(info, sub ? 4 : 3);
+	GLenum type = a_u32(info, sub ? 5 : 4);
+	if (type != GL_UNSIGNED_BYTE || (format != GL_RGBA && format != GL_RGB)) {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+	Local<Value> src_val = info[src_idx];
+	const uint8_t *bgra = nullptr;
+	uint32_t w = 0, h = 0;
+	if (nx_image_t *img = nx_get_image(iso, src_val)) {
+		if (!img->data || img->width == 0 || img->height == 0) {
+			info.GetReturnValue().Set(false);
+			return;
+		}
+		bgra = img->data;
+		w = img->width;
+		h = img->height;
+	} else if (nx_canvas_t *cv = nx_get_canvas(iso, src_val)) {
+		if (cv->gpu || cv->width == 0 || cv->height == 0) {
+			info.GetReturnValue().Set(false);
+			return;
+		}
+		// When `surface_dirty` is true (e.g. after `canvas.width = w; canvas.height = h;`
+		// before any 2D draw call), `cv->data` still points to the pre-resize buffer!
+		// Per HTML5 Canvas spec, a resized untouched canvas is transparent black (all 0s).
+		bgra = cv->surface_dirty ? nullptr : cv->data;
+		w = cv->width;
+		h = cv->height;
+	} else {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+
+	bool rgb_only = (format == GL_RGB);
+	size_t out_bpp = rgb_only ? 3 : 4;
+	size_t total = (size_t)w * (size_t)h * out_bpp;
+	uint8_t *scratch = st->ensure_scratch(total);
+	if (!scratch) {
+		info.GetReturnValue().Set(false);
+		return;
+	}
+	if (bgra) {
+		convert_bgra_premul_to_gl(bgra, w, h, st->unpack_flip_y,
+		                          st->unpack_premultiply, rgb_only,
+		                          scratch);
+	} else {
+		memset(scratch, 0, total);
+	}
+
+	int saved_row_len = st->unpack_row_length;
+	int saved_align = st->unpack_alignment;
+	int req_align = rgb_only ? 1 : 4;
+	if (saved_row_len != 0)
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+	if (saved_align > req_align)
+		glPixelStorei(GL_UNPACK_ALIGNMENT, req_align);
+
+	GLenum target = a_u32(info, 0);
+	GLint level = a_i32(info, 1);
+	if (sub) {
+		GLint xoff = a_i32(info, 2);
+		GLint yoff = a_i32(info, 3);
+		glTexSubImage2D(target, level, xoff, yoff, (GLsizei)w, (GLsizei)h,
+		                format, type, scratch);
+	} else {
+		GLint internalformat = a_i32(info, 2);
+		glTexImage2D(target, level, internalformat, (GLsizei)w, (GLsizei)h, 0,
+		             format, type, scratch);
+	}
+
+	if (saved_row_len != 0)
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, saved_row_len);
+	if (saved_align > req_align)
+		glPixelStorei(GL_UNPACK_ALIGNMENT, saved_align);
+
+	info.GetReturnValue().Set(true);
+}
+FN(w_tex_image_2d_source) { tex_image_2d_source_common(info, false); }
+FN(w_tex_sub_image_2d_source) { tex_image_2d_source_common(info, true); }
+
+// texImage3D(target, level, internalformat, w, h, depth, border, format, type,
+//            src[, srcOffset])
+FN(w_tex_image_3d) {
+''',
+        ),
+        (
+r'''	    {"stencilOp", w_stencil_op, 3},
+	    {"stencilOpSeparate", w_stencil_op_separate, 4},
+	    {"texImage2D", w_tex_image_2d, 9},
+	    {"texImage3D", w_tex_image_3d, 10},
+	    {"texParameterf", w_tex_parameterf, 3},
+	    {"texParameteri", w_tex_parameteri, 3},
+	    {"texStorage2D", w_tex_storage_2d, 5},
+	    {"texStorage3D", w_tex_storage_3d, 6},
+	    {"texSubImage2D", w_tex_sub_image_2d, 9},
+	    {"texSubImage3D", w_tex_sub_image_3d, 11},
+	    {"transformFeedbackVaryings", w_transform_feedback_varyings, 3},
+	    {"uniform1f", w_uniform1f, 2},
+''',
+r'''	    {"stencilOp", w_stencil_op, 3},
+	    {"stencilOpSeparate", w_stencil_op_separate, 4},
+	    {"texImage2D", w_tex_image_2d, 9},
+	    {"texImage2DSource", w_tex_image_2d_source, 6},
+	    {"texImage3D", w_tex_image_3d, 10},
+	    {"texParameterf", w_tex_parameterf, 3},
+	    {"texParameteri", w_tex_parameteri, 3},
+	    {"texStorage2D", w_tex_storage_2d, 5},
+	    {"texStorage3D", w_tex_storage_3d, 6},
+	    {"texSubImage2D", w_tex_sub_image_2d, 9},
+	    {"texSubImage2DSource", w_tex_sub_image_2d_source, 7},
+	    {"texSubImage3D", w_tex_sub_image_3d, 11},
+	    {"transformFeedbackVaryings", w_transform_feedback_varyings, 3},
+	    {"uniform1f", w_uniform1f, 2},
+''',
+        ),
+        (
+r'''	if (!st)
+		return;
+	webgl_teardown_egl();
+	for (int i = 0; i < K_COUNT; i++)
+		st->protos[i].Reset();
+}
+''',
+r'''	if (!st)
+		return;
+	webgl_teardown_egl();
+	if (st->scratch_buf) {
+		free(st->scratch_buf);
+		st->scratch_buf = nullptr;
+		st->scratch_cap = 0;
+		st->scratch_small_uploads = 0;
+	}
+	for (int i = 0; i < K_COUNT; i++)
+		st->protos[i].Reset();
+}
+''',
+        ),
+    ], 'webgl fast uploads')
+
+
+patch_webgl_fast_uploads()

@@ -2,3 +2,27 @@ dist/
 upstream/
 *.nro
 **/node_modules/
+
+# build outputs and generated files
+*.elf
+*.nacp
+*.map
+*.o
+*.d
+*.a
+launcher/build-switch2/
+loader/romfs/main.js
+loader/romfs/mz-main.js
+wolf-engine/romfs/
+**/__pycache__/
+*.pyc
+scripts/.*.rf.sh
+*.log
+*.tmp
+
+# editors and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

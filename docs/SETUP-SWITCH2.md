@@ -34,17 +34,20 @@ Copy each game's **whole folder** (the folder that contains its `Game.exe`) into
 
 ```text
 switch/SW2RPGMGL/games/
+    ├── My 2000 Game/
     ├── My MV Game/
     ├── My MZ Game/
     ├── My VX Ace Game/
     └── My WOLF Game/
 ```
 
-You don't need to change anything in the game folders (only non-ASCII file names need converting, see below). The launcher finds out by itself which engine a game needs (RPG Maker MV, MZ, VX Ace / VX / XP or WOLF RPG Editor).
+You don't need to change anything in the game folders (only non-ASCII file names need converting, see below). The launcher finds out by itself which engine a game needs (RPG Maker 2000 / 2003, XP / VX / VX Ace, MV, MZ or WOLF RPG Editor).
 
 > **VX Ace games only:** if a game shows **RPG Maker VX Ace RTP missing** (or complains about missing graphics or sounds), it needs the free RPG Maker VX Ace **RTP**. Download it on a PC from [rpgmakerweb.com/run-time-package](https://www.rpgmakerweb.com/run-time-package) and run its installer. Then copy the `Audio`, `Fonts` and `Graphics` folders from the folder it installed to (usually `C:\Program Files (x86)\Common Files\Enterbrain\RGSS3\RPGVXAce`) into `switch/SW2RPGMGL/RPGVXAce/`.
+>
+> **2000 / 2003 games:** if graphics or sounds are missing, the game needs the RPG Maker 2000 or 2003 **RTP**. Copy its folders (`Backdrop`, `CharSet`, `Music`, `Sound`, ...) into `switch/SW2RPGMGL/RPG2000/` or `RPG2003/`.
 
-> **Japanese file names? Convert the game first.** The Switch doesn't handle file or folder names with Japanese (or other non-ASCII) characters well: they may not show up, copy or delete. On Windows, drag the game folder onto `make-ftp-safe.bat`; on Linux, run `bash make-ftp-safe.sh "/path/to/My Game"`. Then copy the game from the new `switch-safe` folder next to it, instead of the original. Your original folder isn't changed. The copy is also smaller: files only Windows needs are left out, so it doesn't start on a PC. Step by step: [Japanese file names](../README.md#japanese-file-names) in the README.
+> **Japanese file names? Convert the game first**, see [Japanese file names](#japanese-file-names) below.
 
 ## Step 3 - Play
 
@@ -92,6 +95,8 @@ In most games **A** confirms, **B** cancels, **X** opens the menu, **Y** dashes 
 
 WOLF games can switch between keyboard and gamepad input there. Try it if a WOLF game doesn't react to the buttons as expected.
 
+**RPG Maker 2000 / 2003 games** (EasyRPG Player) have their own menu instead: press **+** or **−**. It has the video and audio settings and the **button mapping**; what you save there is kept for that game.
+
 ### Games made for the mouse
 
 Set **Input** to **Mouse (Right Stick)** or **Mouse (Left Stick)** (Quick Menu, or **ZR** on the game list) and a stick moves a mouse pointer. With **Mouse (Joy-Con)**, a Joy-Con 2 is the mouse: put it on a table with its sensor side down and move it.
@@ -104,7 +109,46 @@ Set **Input** to **Mouse (Right Stick)** or **Mouse (Left Stick)** (Quick Menu, 
 | Normal / precise speed | **ZR** | **ZL** | - |
 | Show / hide the pointer | **R3** (press the stick) | **L3** (press the stick) | **L3** or **R3** |
 
-Touch still works too. If the game draws its own pointer, hide the extra one with R3 / L3, or set **Mouse Pointer** to **Hidden** in the game's settings.
+Touch and the other buttons still work. If the game draws its own pointer, hide the extra one with R3 / L3, or set **Mouse Pointer** to **Hidden** in the game's settings. In WOLF games the mouse modes also hide the gamepad from the game, so games that complain about controllers don't. The Joy-Con only moves the pointer while its sensor lies on a surface.
+
+---
+
+## Game settings
+
+Press **ZR** in the launcher to change a game's settings. They apply from the next start of the game:
+
+- **Name** and **Controls**
+- **Scaling Filter** and other display options (VX Ace / VX / XP and WOLF default to **Sharp**, which keeps pixels crisp without uneven sizes; VX Ace / VX / XP also offer Bicubic, Lanczos3 and xBRZ)
+- **Output** (MV / MZ): 1080p (default) or 720p for slow games
+- **Sharp Text** (MV / MZ, on by default): window text and text pictures are drawn at twice the resolution, so it stays sharp on the big screen
+- **Input** (MV / MZ / WOLF): gamepad (WOLF: keyboard or gamepad) or **Mouse (Right Stick)** / **Mouse (Left Stick)** / **Mouse (Joy-Con)**, see [Games made for the mouse](#games-made-for-the-mouse)
+- **Mouse Pointer**: Shown (default) or Hidden, for games that draw their own
+- **Log**: Basic (default) or Advanced
+
+They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit on a PC:
+
+```json
+{
+  "title": "My Game",
+  "buttons": { "A": "B", "B": "A", "Minus": "X" },
+  "keys": { "L": "Q" },
+  "output": "720p",
+  "filterMode": "sharp",
+  "sharpText": false,
+  "input": "mouse",
+  "pointer": "hidden",
+  "log": "advanced",
+  "skipPlugins": ["SomeBrokenPCPlugin.js"]
+}
+```
+
+`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` (the default) or `advanced`. `input` is `mouse` (right stick), `mouse-left`, `mouse-joycon` or `gamepad`; WOLF games also take `keyboard` (their default).
+
+A few rarely needed MV / MZ options are only in `sw2rpgmgl.json`, not in the launcher: `audioFormat` (`auto`, `ogg` or `m4a`), `nativeScripts` (`false` loads the game's scripts the older, slower way, for a game that only works like that), and for MV `fastMenu` (`true` / `false`) and `live2dUpdateRate` (`auto`, `half` or `full`).
+
+For 2000 / 2003 games only **Name** is in the launcher; their other settings are made in EasyRPG's menu (**+** / **−**) and saved under `"easyrpg"` in the same file.
+
+MV / MZ games with big plugins also get a `sw2rpgmgl-cache` folder next to `sw2rpgmgl.json`: plugins already prepared for the Switch, so the next start is faster. It can be deleted at any time and is rebuilt after a game or SW2RPGMGL update.
 
 ---
 
@@ -114,9 +158,32 @@ Saves are kept inside each game's folder, in the same format as on PC, so you ca
 
 | Engine | Save location |
 |---|---|
+| 2000 / 2003 | `<game>/` (`Save*.lsd`) |
 | MV / MZ | `<game>/save/` |
 | VX Ace / VX / XP | `<game>/` (`Save*.rvdata2` and similar) |
 | WOLF RPG Editor | `<game>/Save/` |
+
+---
+
+## Japanese file names
+
+The Switch doesn't handle file or folder names with Japanese (or other non-ASCII) characters well: such files may not show up, copy or delete. **Convert those games before copying them to the Switch.** If you're not sure, convert anyway: a game without such names just comes out as a smaller copy (see below).
+
+**On Windows:**
+
+1. Download [`make-ftp-safe.bat`](../make-ftp-safe.bat) from this repository and save it anywhere.
+2. Drag the game folder onto it (several folders at once work too). A window shows the progress; press any key to close it.
+3. A `switch-safe` folder appears next to the game. Copy the game folder from there into `switch/SW2RPGMGL/games/`.
+
+**On Linux:**
+
+1. Download [`make-ftp-safe.sh`](../make-ftp-safe.sh).
+2. Run `bash make-ftp-safe.sh "/path/to/My Game"` (several folders work too).
+3. Copy the game folder from the new `switch-safe` folder into `switch/SW2RPGMGL/games/`.
+
+Your original game folder isn't changed. The renamed files are listed in `_jp_map.txt` in the copy, so the game still finds them. To convert a game again, delete its copy in `switch-safe` first.
+
+**Smaller copies:** MV and MZ games bring their own browser for Windows, usually 100-250 MB per game. The Switch doesn't use it, so it's left out of the copy. The copy therefore doesn't start on a PC; keep the original for that. To keep these files anyway, run `make-ftp-safe.bat /all "C:\path\to\My Game"` or `bash make-ftp-safe.sh --all "/path/to/My Game"`.
 
 ---
 
@@ -126,6 +193,7 @@ Saves are kept inside each game's folder, in the same format as on PC, so you ca
 - **The buttons do the wrong thing:** change them with **Controls** in the Quick Menu, or **ZR** on the game list.
 - **A game only works with a mouse:** set **Input** to one of the mouse modes (see above).
 - **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR** on the game list). This helps games that draw a lot; games that are slow because of their own scripts don't get faster.
-- **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor and `launcher.log` is the game list. Include the matching log when you report a problem.
+- **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor, `easyrpg.log` is 2000 / 2003 and `launcher.log` is the game list. Include the matching log when you report a problem. For a full log, set **Log** to **Advanced** in the game's settings and start the game again.
+- **A WOLF game closes right away:** it probably uses newer WOLF 3.x encryption. Unpacking the game on PC often helps.
 
 Compatibility is still a work in progress, so some games may have glitches, run slowly, or not start at all.

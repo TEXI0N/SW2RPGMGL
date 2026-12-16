@@ -294,6 +294,8 @@ const mzOutPath = await packNxjsEngineNro(
 //     │   ├── mv-engine-switch2.nro
 //     │   ├── mz-engine-switch2.nro
 //     │   ├── mkxp-z-switch2.nro
+//     │   ├── wolf-engine-switch2.nro
+//     │   ├── easyrpg-switch2.nro
 //     │   └── nxjs.ini
 //     └── games/
 const sdReadyAppDir = join(distDir, 'sd-ready', 'switch', 'SW2RPGMGL');
@@ -305,7 +307,7 @@ mkdirSync(sdReadyGamesDir, { recursive: true });
 mkdirSync(sdReadyLogDir, { recursive: true });
 writeFileSync(
   join(sdReadyGamesDir, 'PUT_GAMES_HERE.txt'),
-  'Place your RPG Maker MV, MZ, VX Ace / VX / XP, and WOLF RPG Editor game folders in this directory.\n',
+  'Place your RPG Maker MV, MZ, VX Ace / VX / XP, 2000 / 2003 and WOLF RPG Editor game folders in this directory.\n',
 );
 copyFileSync(mvOutPath, join(sdReadyEnginesDir, 'mv-engine-switch2.nro'));
 copyFileSync(mzOutPath, join(sdReadyEnginesDir, 'mz-engine-switch2.nro'));
@@ -390,6 +392,10 @@ if (
 const wolfDist = join(distDir, 'wolf-engine-switch2.nro');
 if (await stampCompanionNro(wolfDist)) {
   copyFileSync(wolfDist, join(sdReadyEnginesDir, 'wolf-engine-switch2.nro'));
+}
+const easyrpgDist = join(distDir, 'easyrpg-switch2.nro'); // scripts/wsl-build-easyrpg.sh
+if (await stampCompanionNro(easyrpgDist)) {
+  copyFileSync(easyrpgDist, join(sdReadyEnginesDir, 'easyrpg-switch2.nro'));
 }
 const launcherDist = join(distDir, 'SW2RPGMGL.nro');
 if (await stampCompanionNro(launcherDist)) {
