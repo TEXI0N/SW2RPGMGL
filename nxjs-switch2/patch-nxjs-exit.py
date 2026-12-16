@@ -1239,3 +1239,96 @@ def patch_gradient_stop_order() -> None:
 
 
 patch_gradient_stop_order()
+
+
+def patch_fatal_js_stack() -> None:
+    """The JS stack goes to nxjs-debug.log when V8 hits a fatal error or runs out of memory (exit(1) to hbmenu)."""
+    p = SRC / "main.cc"
+    s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    if "[sw2-fatal-js-stack]" in s:
+        print("[ok] main.cc fatal JS stack already patched")
+        return
+    old = (
+        "\t        (size_t)(fake_heap_end - fake_heap_start) / 1024);\n"
+        "\tfflush(stderr);\n"
+    )
+    new = old + (
+        "\t// [sw2-fatal-js-stack] where the JS was when it failed (once: printing can fail the same way)\n"
+        "\tstatic bool printing_stack = false;\n"
+        "\tif (!printing_stack) {\n"
+        "\t\tprinting_stack = true;\n"
+        "\t\tif (v8::Isolate *iso = v8::Isolate::TryGetCurrent()) {\n"
+        "\t\t\tstd::ostringstream st;\n"
+        "\t\t\tv8::Message::PrintCurrentStackTrace(iso, st);\n"
+        "\t\t\tfprintf(stderr, \"[v8] JS stack:\\n%s\\n\", st.str().c_str());\n"
+        "\t\t\tfflush(stderr);\n"
+        "\t\t}\n"
+        "\t}\n"
+    )
+    assert s.count(old) == 1, ("main.cc fatal exit", s.count(old))
+    s = s.replace(old, new)
+    inc = "#include <zstd.h>\n"
+    assert s.count(inc) == 1
+    s = s.replace(inc, inc + "#include <sstream>\n")
+    p.write_text(s, encoding="utf-8", newline="\n")
+    print("[patched] main.cc (fatal JS stack)")
+
+
+patch_fatal_js_stack()
+
+
+def patch_early_v8_arena() -> None:
+    """V8's memory library reserves its heap area (1 GiB, else 512/256/... MiB) in the stack region on first use.
+    Reserve it first thing in main(), before anything else takes space there; with only 512 MiB, a busy game ran
+    V8 out of address space (fatal JS heap OOM at ~150 MB used). Logs the region's free space for diagnosis."""
+    p = SRC / "main.cc"
+    s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    if "[sw2-early-v8-arena]" in s:
+        print("[ok] main.cc early V8 arena already patched")
+        return
+    old = "int main(int argc, char *argv[]) {\n\tResult rc;\n"
+    new = (
+        "// [sw2-early-v8-arena] stack-region space before and the V8 area reserved at the start of main()\n"
+        "static u64 g_sw2_stack_region_mb, g_sw2_stack_free_mb, g_sw2_stack_largest_mb, g_sw2_v8_arena_mb;\n"
+        "static void sw2_reserve_v8_arena_early(void) {\n"
+        "\tu64 base = 0, size = 0;\n"
+        "\tsvcGetInfo(&base, InfoType_StackRegionAddress, CUR_PROCESS_HANDLE, 0);\n"
+        "\tsvcGetInfo(&size, InfoType_StackRegionSize, CUR_PROCESS_HANDLE, 0);\n"
+        "\tu64 free_total = 0, largest = 0;\n"
+        "\tfor (u64 a = base; a < base + size;) {\n"
+        "\t\tMemoryInfo mi;\n"
+        "\t\tu32 page;\n"
+        "\t\tif (R_FAILED(svcQueryMemory(&mi, &page, a)) || mi.size == 0)\n"
+        "\t\t\tbreak;\n"
+        "\t\tu64 end = mi.addr + mi.size;\n"
+        "\t\tif (end > base + size)\n"
+        "\t\t\tend = base + size;\n"
+        "\t\tu64 start = mi.addr < base ? base : mi.addr;\n"
+        "\t\tif (mi.type == MemType_Unmapped && end > start) {\n"
+        "\t\t\tfree_total += end - start;\n"
+        "\t\t\tif (end - start > largest)\n"
+        "\t\t\t\tlargest = end - start;\n"
+        "\t\t}\n"
+        "\t\ta = end;\n"
+        "\t}\n"
+        "\tg_sw2_stack_region_mb = size >> 20;\n"
+        "\tg_sw2_stack_free_mb = free_total >> 20;\n"
+        "\tg_sw2_stack_largest_mb = largest >> 20;\n"
+        "\tg_sw2_v8_arena_mb = (u64)horizon_mman_data_arena_size() >> 20;\n"
+        "}\n\n"
+        "int main(int argc, char *argv[]) {\n\tResult rc;\n\tsw2_reserve_v8_arena_early();\n"
+    )
+    assert s.count(old) == 1, ("main.cc main()", s.count(old))
+    s = s.replace(old, new)
+    old2 = "\tg_debug_fd = freopen(LOG_FILENAME, \"w\", stderr);\n"
+    assert s.count(old2) == 1, ("main.cc freopen", s.count(old2))
+    s = s.replace(old2, old2 + (
+        "\tfprintf(stderr, \"[v8] stack region %llu MiB, free %llu MiB, largest free %llu MiB; V8 area %llu MiB\\n\",\n"
+        "\t        (unsigned long long)g_sw2_stack_region_mb, (unsigned long long)g_sw2_stack_free_mb,\n"
+        "\t        (unsigned long long)g_sw2_stack_largest_mb, (unsigned long long)g_sw2_v8_arena_mb);\n"
+    ))
+    p.write_text(s, encoding="utf-8", newline="\n")
+    print("[patched] main.cc (early V8 arena)")
+
+
+patch_early_v8_arena()

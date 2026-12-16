@@ -2909,6 +2909,17 @@ export function createBrowserHost(
             this._fire('onerror' in this ? 'error' : 'error');
             return;
           }
+          // Text this large is never a real game file: decoding it ran V8 out of memory (closed the game)
+          const textual = this.responseType !== 'arraybuffer' && this.responseType !== 'blob';
+          if (textual && bytes.byteLength > 16 * 1024 * 1024) {
+            log(`[xhr] ${url}: ${(bytes.byteLength / 1048576).toFixed(0)} MiB asked for as text; not loaded`);
+            this.status = 404;
+            this.statusText = 'Not Found';
+            this.readyState = 4;
+            this._fire('readystatechange');
+            this._fire('error');
+            return;
+          }
           this.status = 200;
           this.statusText = 'OK';
           if (this.responseType === 'arraybuffer') {

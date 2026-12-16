@@ -28,6 +28,8 @@ const STOCK = {
   'Tilemap._sortChildren': /^function\(\)\{this\.children\.sort\(this\._compareChildOrder\.bind\(this\)\);?\}$/,
   'Tilemap._compareChildOrder': /^function\(a,b\)\{(?:if\(a\.z!==b\.z\)\{returna\.z-b\.z;\}elseif\(a\.y!==b\.y\)\{returna\.y-b\.y;\}else\{returna\.spriteId-b\.spriteId;\}|if\(a\.z===b\.z\)\{if\(a\.y===b\.y\)\{returna\.spriteId-b\.spriteId;\}returna\.y-b\.y;\}returna\.z-b\.z;)\}$/,
   'Game_Interpreter.executeCommand': /^function\(\)\{command=this\.currentCommand\(\);if\(command\)\{this\._params=command\.parameters;this\._indent=command\.indent;methodName='command'\+command\.code;if\(typeofthis\[methodName\]==='function'\)\{if\(!this\[methodName\]\(\)\)\{returnfalse;\}\}this\._index\+\+;\}else\{this\.terminate\(\);\}returntrue;\}$/,
+  // QJ-MapProjectileMZ (not RPG Maker, but replaced the same way)
+  'Scene_Map.preloadImgQJ': /^function\(\)\{if\(!this\._transfer\)return;this\._needPreloadMPMZ=true;loadFunc=ImageManager\.loadProjectileQJ\.bind\(ImageManager\);for\(pathofpreloadImgList\)\{loadFunc\(path\);?\}\}$/,
   'Sprite_Animation.createCellSprites': /^function\(\)\{this\._cellSprites=\[\];for\(i=0;i<16;i\+\+\)\{sprite=newSprite\(\);sprite\.anchor\.x=0\.5;sprite\.anchor\.y=0\.5;this\._cellSprites\.push\(sprite\);this\.addChild\(sprite\);\}\}$/,
 } as const;
 

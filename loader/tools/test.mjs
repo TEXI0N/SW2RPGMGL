@@ -4378,7 +4378,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.13', 'SW2RPGMGL_VERSION must be bumped to 0.3.13');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.3.14', 'SW2RPGMGL_VERSION must be bumped to 0.3.14');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4468,7 +4468,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.13 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.3.14 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4507,7 +4507,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.13 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.3.14 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4516,7 +4516,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.13 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.3.14 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -7842,4 +7842,65 @@ console.log('[PASS] InputForm: actor names, length and suggested text');
 }
 console.log('[PASS] Hearts the Switch font lacks are drawn as ♥');
 
+{
+  // QJ-MapProjectileMZ decodes its preload list on every map change; only the plugin's own version is replaced
+  const qj = new Function(`const preloadImgList = []; return function() {
+    if (!this._transfer) return;
+    this._needPreloadMPMZ = true;
+    let loadFunc = ImageManager.loadProjectileQJ.bind(ImageManager);
+    for (let path of preloadImgList) {
+        loadFunc(path);
+    }
+};`)();
+  assert.equal(mod.isStock('Scene_Map.preloadImgQJ', qj), true, 'QJ preload must be recognized');
+  assert.equal(mod.isStock('Scene_Map.preloadImgQJ', function () { orig.call(this); extra(); }), false);
+  console.log('[PASS] QJ effect pictures are not decoded on every map change');
+}
+{
+  // PIXI's stock packInterleavedGeometry (v6) and the written-out copy fill the buffers the same way
+  const premultiplyTint = (rgb, alpha) => (alpha * 255 << 24) + ((rgb >> 16 & 255) * alpha + 0.5 << 16) + ((rgb >> 8 & 255) * alpha + 0.5 << 8) + ((rgb & 255) * alpha + 0.5 | 0);
+  function Stock() {}
+  Stock.prototype.packInterleavedGeometry = function (element, attributeBuffer, indexBuffer, aIndex, iIndex) {
+    var uint32View = attributeBuffer.uint32View, float32View = attributeBuffer.float32View;
+    var packedVertices = aIndex / this.vertexSize;
+    var uvs = element.uvs;
+    var indicies = element.indices;
+    var vertexData = element.vertexData;
+    var textureId = element._texture.baseTexture._batchLocation;
+    var alpha = Math.min(element.worldAlpha, 1.0);
+    var argb = (alpha < 1.0 && element._texture.baseTexture.alphaMode) ? premultiplyTint(element._tintRGB, alpha) : element._tintRGB + (alpha * 255 << 24);
+    for (var i = 0; i < vertexData.length; i += 2) {
+      float32View[aIndex++] = vertexData[i];
+      float32View[aIndex++] = vertexData[i + 1];
+      float32View[aIndex++] = uvs[i];
+      float32View[aIndex++] = uvs[i + 1];
+      uint32View[aIndex++] = argb;
+      float32View[aIndex++] = textureId;
+    }
+    for (var i = 0; i < indicies.length; i++) {
+      indexBuffer[iIndex++] = packedVertices + indicies[i];
+    }
+  };
+  function Fast() {}
+  Fast.prototype.packInterleavedGeometry = Stock.prototype.packInterleavedGeometry;
+  const PIXI = { AbstractBatchRenderer: Fast, utils: { premultiplyTint } };
+  assert.equal(mod.installFastSpritePacking(PIXI), true, 'stock packing must be replaced');
+  assert.equal(mod.installFastSpritePacking(PIXI), false, 'only once');
+  const stock = new Stock(); stock.vertexSize = 6;
+  const fast = new Fast(); fast.vertexSize = 6;
+  const mk = () => { const ab = new ArrayBuffer(4 * 6 * 4 * 3); return { float32View: new Float32Array(ab), uint32View: new Uint32Array(ab) }; };
+  const sprite = (alpha, alphaMode, n) => ({
+    vertexData: Float32Array.from({ length: n * 2 }, (_, i) => i * 1.5 + 3), uvs: Float32Array.from({ length: n * 2 }, (_, i) => i / 16),
+    indices: n === 4 ? Uint16Array.from([0, 1, 2, 0, 2, 3]) : Uint16Array.from([0, 1, 2]),
+    worldAlpha: alpha, _tintRGB: 0x336699, _texture: { baseTexture: { _batchLocation: 2, alphaMode: alphaMode } },
+  });
+  for (const [alpha, mode, n] of [[1, 1, 4], [0.5, 1, 4], [0.5, 0, 4], [1.5, 1, 4], [0.25, 1, 3]]) {
+    const a = mk(), b = mk(); const ia = new Uint16Array(18), ib = new Uint16Array(18);
+    stock.packInterleavedGeometry(sprite(alpha, mode, n), a, ia, 24, 6);
+    fast.packInterleavedGeometry(sprite(alpha, mode, n), b, ib, 24, 6);
+    assert.deepEqual(Array.from(b.uint32View), Array.from(a.uint32View), `vertex buffer alpha=${alpha} mode=${mode} n=${n}`);
+    assert.deepEqual(Array.from(ib), Array.from(ia), `index buffer alpha=${alpha} n=${n}`);
+  }
+  console.log('[PASS] Sprites are packed for drawing exactly like PIXI does');
+}
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

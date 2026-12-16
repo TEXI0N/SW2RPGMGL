@@ -4,6 +4,7 @@
  * and presents it over WebGL2 without ever touching `screen.getContext('2d')`.
  */
 import { getLogPath, log } from './log';
+import { stopLoadingCancel } from './loading-cancel';
 
 declare const screen: any;
 
@@ -163,6 +164,7 @@ export function createWebGLSplash(
 
     return {
       async draw(title: string, progress: number, status: string, detail = '', isError = false) {
+        if (isError) stopLoadingCancel();
         if (disposed) return;
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -205,7 +207,7 @@ export function createWebGLSplash(
         ctx.fillText(
           isError
             ? `Press A: Return to Game Select   •   Press +: Exit to hbmenu   •   Log: ${getLogPath()}`
-            : 'Hold Minus (-) anytime in-game for Display, HUD, Game Select & Exit',
+            : '+: Cancel   •   Hold Minus (-) in-game for Display, HUD, Game Select & Exit',
           72,
           sh - 54,
         );

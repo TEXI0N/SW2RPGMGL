@@ -16,6 +16,7 @@ import { installMzAudioCache } from './audio-cache';
 import { installMzFastJsonEx } from './mz-json';
 import { installFastEventLookup } from './event-lookup';
 import { installFastPathfinding } from './path-find';
+import { isStock } from './stock-source';
 import { rewriteUnsupportedUnicodeProps } from './unicode-props';
 import { decodeWoffToSfnt } from './woff';
 import { installFastBattle } from './mz-battle';
@@ -1361,6 +1362,13 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
       SmProto.__drLazyQjGpu = true;
       SmProto.preloadImgQJ_toGPU = function () {};
       log('[mz-compat] QJ-MapProjectileMZ: deferred synchronous GPU texture preload to on-demand');
+    }
+    // The same plugin also decodes its whole preload list on every map transfer. In one game that is five
+    // full-screen effect sheets of up to 6400x4320 (~420 MiB of pixels at once), which can crash the Switch.
+    // They are loaded when an effect first uses them instead.
+    if (SmProto && isStock('Scene_Map.preloadImgQJ', SmProto.preloadImgQJ)) {
+      SmProto.preloadImgQJ = function () { this._needPreloadMPMZ = false; };
+      log('[mz-compat] QJ-MapProjectileMZ: effect pictures load when first used, not on every map change');
     }
 
     // Shiroin_TallGrass: per-character wading masks allocate Int32Array/Set/strings and attach
@@ -3198,6 +3206,7 @@ export function installMzCompat(
 
   // 3b. Install universal RPG Maker MZ runtime performance fast-paths & OpenTypePixelFont OffscreenCanvas sync
   installMzRuntimeFastPaths(runtime);
+  if (installFastSpritePacking(runtime.PIXI)) log('[mz-compat] sprites packed for drawing with fewer steps');
   installMzOpenTypePixelFontCompat(runtime);
 
   // 4. WebGL2 Minus (-) Quick Menu + Basic/Pro Performance HUD rendered through PIXI v5 over FBO 0!
@@ -3770,4 +3779,41 @@ export function installMzCompat(
     }
   } catch { /* ignore */ }
   log('[mz-compat] Universal Switch 2 RPG Maker MZ WebGL2 compatibility layer installed');
+}
+
+/**
+ * PIXI's batch renderer copies every sprite's 4 corners into the vertex buffer with a loop. Without a JIT the
+ * loop costs about a third more than the same copy written out (busy map: 3.1% -> 2.0% of the frame on the PC).
+ * Same buffer contents; anything but a plain 4-corner sprite keeps the stock code.
+ */
+export function installFastSpritePacking(PIXI: any): boolean {
+  const proto = PIXI?.AbstractBatchRenderer?.prototype;
+  const premul = PIXI?.utils?.premultiplyTint;
+  if (!proto || proto.__drFastPack || typeof premul !== 'function') return false;
+  const orig = proto.packInterleavedGeometry;
+  const src = typeof orig === 'function' ? Function.prototype.toString.call(orig) : '';
+  if (src.length > 1600 || !src.includes('uint32View[aIndex++] = argb') || !src.includes('packedVertices + indicies[i]')) return false;
+  proto.__drFastPack = true;
+  proto.packInterleavedGeometry = function (element: any, attributeBuffer: any, indexBuffer: any, aIndex: number, iIndex: number) {
+    const v = element.vertexData;
+    const uv = element.uvs;
+    const ind = element.indices;
+    if (this.vertexSize !== 6 || v.length !== 8 || ind.length !== 6) {
+      return orig.call(this, element, attributeBuffer, indexBuffer, aIndex, iIndex);
+    }
+    const f = attributeBuffer.float32View;
+    const u = attributeBuffer.uint32View;
+    const bt = element._texture.baseTexture;
+    const tid = bt._batchLocation;
+    const alpha = Math.min(element.worldAlpha, 1.0);
+    const argb = alpha < 1.0 && bt.alphaMode ? premul(element._tintRGB, alpha) : element._tintRGB + ((alpha * 255) << 24);
+    const p = aIndex / 6;
+    f[aIndex] = v[0]; f[aIndex + 1] = v[1]; f[aIndex + 2] = uv[0]; f[aIndex + 3] = uv[1]; u[aIndex + 4] = argb; f[aIndex + 5] = tid;
+    f[aIndex + 6] = v[2]; f[aIndex + 7] = v[3]; f[aIndex + 8] = uv[2]; f[aIndex + 9] = uv[3]; u[aIndex + 10] = argb; f[aIndex + 11] = tid;
+    f[aIndex + 12] = v[4]; f[aIndex + 13] = v[5]; f[aIndex + 14] = uv[4]; f[aIndex + 15] = uv[5]; u[aIndex + 16] = argb; f[aIndex + 17] = tid;
+    f[aIndex + 18] = v[6]; f[aIndex + 19] = v[7]; f[aIndex + 20] = uv[6]; f[aIndex + 21] = uv[7]; u[aIndex + 22] = argb; f[aIndex + 23] = tid;
+    indexBuffer[iIndex] = p + ind[0]; indexBuffer[iIndex + 1] = p + ind[1]; indexBuffer[iIndex + 2] = p + ind[2];
+    indexBuffer[iIndex + 3] = p + ind[3]; indexBuffer[iIndex + 4] = p + ind[4]; indexBuffer[iIndex + 5] = p + ind[5];
+  };
+  return true;
 }

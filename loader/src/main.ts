@@ -9,6 +9,7 @@ import { runGameSelect } from './game-select';
 import { discoverGames, engineFullLabel, findMkxpzNroPath, inspectSingleMvGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
 import { installButtonMap } from './button-map';
+import { stopLoadingCancel, watchLoadingCancel } from './loading-cancel';
 import { installHiResText } from './hires-text';
 import { installNameKeyboard } from './name-keyboard';
 import { configureStickMouse, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse, stickMouseHooks } from './stick-mouse';
@@ -130,7 +131,7 @@ function drawSplash(
   ctx.fillText(
     isError
       ? `Press A: Return to Game Select   •   Press +: Exit to hbmenu   •   Log: ${getLogPath()}`
-      : 'Hold Minus (-) anytime in-game for Display, Filter, HUD, Game Select & Exit',
+      : '+: Cancel   •   Hold Minus (-) in-game for Display, Filter, HUD, Game Select & Exit',
     72,
     sh - 54,
   );
@@ -166,6 +167,7 @@ let fatalActive = false;
 let activeReturnNro: string | null = null;
 
 function showFatalError(ctx: any, heading: string, title: string, detail: string): void {
+  stopLoadingCancel();
   if (fatalActive) return;
   fatalActive = true;
   log(`FATAL: ${title} :: ${detail}`);
@@ -317,6 +319,10 @@ async function launchGame(
   // The loading screen first: the screen stayed black while the game folder was indexed for the diagnostics
   await updateSplash(0.02, 'Starting…', game.gameDir);
   log('[boot] loading screen shown');
+  const stopLoadingCancel = watchLoadingCancel(() => {
+    log('[boot] + pressed on the loading screen: back to the game list');
+    exitGameCleanly();
+  });
   logGameDiagnostics(sw, game, assets, {
     rendererMode: enableWebGL ? `Hardware WebGL2 (OunceVK ES3, reason: ${webglReason})` : 'Canvas2D (Skia GPU)',
     displayMode: game.config.displayMode ?? 'fit',
@@ -433,6 +439,7 @@ async function launchGame(
   glSplash?.dispose();
   glSplash = null;
 
+  stopLoadingCancel();
   log('Launching Scene_Boot via window.onload / SceneManager.run');
   if (typeof runtime.onload === 'function') {
     runtime.onload();

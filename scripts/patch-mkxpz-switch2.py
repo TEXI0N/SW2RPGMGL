@@ -698,58 +698,8 @@ static bool isSilentProbeFilename(const char *fn) {
                 "      }\n"
                 "    }\n"
                 "  }\n"
-                "  if (!p->pathCache.contains(\"graphics/system/iconset.png\")) {\n"
-                "    // 2. Fallback: only if no dedicated RTP folder exists, check sibling VX Ace games.\n"
-                "    DIR *pd = opendir(\"..\");\n"
-                "    if (pd) {\n"
-                "      int mountedRgssArchives = 0;\n"
-                "      while (struct dirent *pe = readdir(pd)) {\n"
-                "        if (!strcmp(pe->d_name, \".\") || !strcmp(pe->d_name, \"..\") || pe->d_type != DT_DIR)\n"
-                "          continue;\n"
-                "        std::string sibDir = std::string(\"../\") + pe->d_name;\n"
-                "        std::string sibSelfIni = sibDir + \"/Game.ini\";\n"
-                "        std::string sibRgss3a = sibDir + \"/Game.rgss3a\";\n"
-                "        bool mountedAny = false;\n"
-                "        FILE *fRgss = fopen(sibRgss3a.c_str(), \"rb\");\n"
-                "        if (fRgss) {\n"
-                "          fclose(fRgss);\n"
-                "          if (PHYSFS_mount(sibRgss3a.c_str(), 0, 1)) {\n"
-                "            mountedAny = true;\n"
-                "            ++mountedRgssArchives;\n"
-                "          } else {\n"
-                "            try {\n"
-                "              PHYSFS_Io *io = createSDLRWIo(sibRgss3a.c_str());\n"
-                "              if (io && PHYSFS_mountIo(io, sibRgss3a.c_str(), 0, 1)) {\n"
-                "                mountedAny = true;\n"
-                "                ++mountedRgssArchives;\n"
-                "              }\n"
-                "            } catch (...) {}\n"
-                "          }\n"
-                "        }\n"
-                "        FILE *fIni = fopen(sibSelfIni.c_str(), \"rb\");\n"
-                "        if (fIni || mountedAny) {\n"
-                "          if (fIni) fclose(fIni);\n"
-                "          DIR *gDir = opendir((sibDir + \"/Graphics\").c_str());\n"
-                "          DIR *aDir = opendir((sibDir + \"/Audio\").c_str());\n"
-                "          if (gDir || aDir) {\n"
-                "            if (gDir) { closedir(gDir); data.scanRealDirMounted(sibDir, \"Graphics\"); }\n"
-                "            if (aDir) { closedir(aDir); data.scanRealDirMounted(sibDir, \"Audio\"); }\n"
-                "            if (PHYSFS_mount(sibDir.c_str(), 0, 1))\n"
-                "              mountedAny = true;\n"
-                "          }\n"
-                "        }\n"
-                "        if (mountedAny) {\n"
-                "          Debug() << \"[fs] Mounted sibling VX Ace RTP fallback source:\" << sibDir;\n"
-                "        }\n"
-                "      }\n"
-                "      closedir(pd);\n"
-                "      if (mountedRgssArchives > 0 && !p->pathCache.contains(\"graphics/system/iconset.png\")) {\n"
-                "        data.fileLists.push(&p->fileLists[\"graphics\"]);\n"
-                "        PHYSFS_enumerate(\"Graphics\", cacheEnumCB, &data);\n"
-                "        data.fileLists.pop();\n"
-                "      }\n"
-                "    }\n"
-                "  }\n"
+                "  // No RTP folder: other games' folders are not borrowed as a stand-in RTP any more (slow to scan, and\n"
+                "  // their files could replace this game's). A missing RTP file is reported by the error screen.\n"
                 "#endif\n\n"
                 "  p->havePathCache = true;",
             ),
@@ -2652,6 +2602,40 @@ def patch_essentials_xp_resolution() -> None:
     )
 
 
+def patch_error_screen() -> None:
+    # The Switch has no message box: a script error ended the game without a word on screen. Show it with
+    # the loading screen's look (SW2Loading.show_error in loading_screen.rb), with a note where to copy the RTP
+    # when a Graphics/Audio/Fonts file is missing, and wait for A or B before returning to the game list.
+    patch_file(
+        "binding/binding-mri.cpp",
+        "// [switch2-error-screen]",
+        [
+            (
+                "    snprintf(&ms[0], ms.size(), \"Script '%s' line %s: %s occurred.\\n\\n%s\",\n"
+                "             file.c_str(), line, RSTRING_PTR(name), RSTRING_PTR(msg));\n"
+                "    \n"
+                "    showMsg(ms);\n",
+                "    snprintf(&ms[0], ms.size(), \"Script '%s' line %s: %s occurred.\\n\\n%s\",\n"
+                "             file.c_str(), line, RSTRING_PTR(name), RSTRING_PTR(msg));\n"
+                "    \n"
+                "#ifdef __SWITCH__\n"
+                "    // [switch2-error-screen]\n"
+                "    {\n"
+                "        VALUE info = rb_ary_new_from_args(5, name, msg, rb_str_new_cstr(file.c_str()), rb_str_new_cstr(line),\n"
+                "                                          INT2FIX(rgssVer));\n"
+                "        rb_gv_set(\"$sw2_fatal_error\", info);\n"
+                "        rb_set_errinfo(Qnil);\n"
+                "        int st = 0;\n"
+                "        rb_eval_string_protect(\"SW2Loading.show_error(*$sw2_fatal_error) if defined?(SW2Loading) && \"\n"
+                "                               \"SW2Loading.respond_to?(:show_error)\", &st);\n"
+                "    }\n"
+                "#endif\n"
+                "    showMsg(ms);\n",
+            ),
+        ],
+    )
+
+
 def patch_loading_screen_progress() -> None:
     # MV/MZ-style loading screen for mkxp-z games: the preload draws it, and the script loader advances
     # its progress bar before each game script (throttled in Ruby to a few frames per second).
@@ -2686,6 +2670,30 @@ def patch_loading_screen_progress() -> None:
                 "                }\n"
                 "            }\n"
                 "            // [switch2-rgss1-source-fixups]\n",
+            ),
+        ],
+    )
+
+
+def patch_loading_cancel() -> None:
+    # + on the loading screen (SW2Loading.check_cancel sets $__sw2_cancel_load): the next game script is
+    # replaced by `raise SystemExit`, which ends the script loop like the game quitting -> back to the game list.
+    patch_file(
+        "binding/binding-mri.cpp",
+        "// [switch2-loading-cancel]",
+        [
+            (
+                "                    rb_gv_set(\"$__sw2_script_name\", Qnil);\n"
+                "                }\n"
+                "            }\n",
+                "                    rb_gv_set(\"$__sw2_script_name\", Qnil);\n"
+                "                }\n"
+                "            }\n"
+                "            // [switch2-loading-cancel]\n"
+                "            if (RTEST(rb_gv_get(\"$__sw2_cancel_load\"))) {\n"
+                "                static const char kCancel[] = \"raise SystemExit.new(0)\";\n"
+                "                string = newStringUTF8(kCancel, sizeof(kCancel) - 1);\n"
+                "            }\n",
             ),
         ],
     )
@@ -5095,10 +5103,6 @@ def patch_gc_exists_rtp() -> None:
                 "  // [switch2-rtp-vxace-only] the VX Ace RTP is for VX Ace games\n"
                 "  if ((rgssVer >= 3 && !p->pathCache.contains(\"graphics/system/iconset.png\")) || gameIniWantsVxAceRtp()) {\n",
             ),
-            (
-                "  if (!p->pathCache.contains(\"graphics/system/iconset.png\")) {\n",
-                "  if ((rgssVer >= 3 || gameIniWantsVxAceRtp()) && !p->pathCache.contains(\"graphics/system/iconset.png\")) {\n",
-            ),
         ],
     )
 
@@ -6260,6 +6264,37 @@ def patch_controls_controller_view() -> None:
     )
 
 
+def patch_missing_font_system_font() -> None:
+    # A font the game names but doesn't ship (VL Gothic came with the VX Ace RTP): the built-in fallback is
+    # Liberation Sans, which has no Japanese, so Japanese text was drawn as empty boxes. Use the Switch system
+    # font instead (Latin and Japanese). Arial requests still go to Liberation Sans (same widths, pickFontName).
+    patch_file(
+        "src/display/font.cpp",
+        "// [switch2-missing-font-system]",
+        [
+            (
+                "\tconst bool sw2Ui = family == \"sw2rpgmgl ui\" && sw2_ui_font_data(&sw2UiData, &sw2UiSize);\n",
+                "\tbool sw2Ui = family == \"sw2rpgmgl ui\" && sw2_ui_font_data(&sw2UiData, &sw2UiSize);\n",
+            ),
+            (
+                "\tif (req->empty() && !sw2Ui)\n"
+                "\t{\n",
+                "\tif (req->empty() && !sw2Ui)\n"
+                "\t{\n"
+                "#ifdef __SWITCH__\n"
+                "\t\t// [switch2-missing-font-system] the Switch system font (has Japanese) instead of the built-in one\n"
+                "\t\tif (sw2_ui_font_data(&sw2UiData, &sw2UiSize))\n"
+                "\t\t{\n"
+                "\t\t\tsw2Ui = true;\n"
+                "\t\t\tfamily = \"sw2rpgmgl ui\";\n"
+                "\t\t}\n"
+                "\t\telse\n"
+                "#endif\n",
+            ),
+        ],
+    )
+
+
 def patch_ui_font_present() -> None:
     # Font.name = "SW2RPGMGL UI" must count as an existing font; otherwise mkxp falls back to the
     # built-in font and logs "Primary font not found" every time the Quick Menu / HUD sets the name.
@@ -7227,6 +7262,88 @@ def patch_switch2_perf_v0310() -> None:
     )
 
 
+def patch_fsdirread_resolve_dots() -> None:
+    # The RTP folder is mounted as "../../RPGVXAce" (from the game folder). fsFsOpenDirectory does not resolve
+    # ".." and failed, so its scan fell back to readdir, one SD access per file: 3.5 s at every VX Ace start.
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-fsdirread-dots]",
+        [
+            (
+                "      if (absDir.compare(0, 5, \"sdmc:\") == 0) {\n",
+                "      // [switch2-fsdirread-dots] resolve \".\" and \"..\" (sdmc:/a/b/../c -> sdmc:/a/c)\n"
+                "      if (absDir.compare(0, 5, \"sdmc:\") == 0 && absDir.find(\"/.\") != std::string::npos) {\n"
+                "        std::vector<std::string> parts;\n"
+                "        size_t at = 5;\n"
+                "        while (at <= absDir.size()) {\n"
+                "          size_t slash = absDir.find('/', at);\n"
+                "          if (slash == std::string::npos) slash = absDir.size();\n"
+                "          std::string part = absDir.substr(at, slash - at);\n"
+                "          if (part == \"..\") { if (!parts.empty()) parts.pop_back(); }\n"
+                "          else if (!part.empty() && part != \".\") parts.push_back(part);\n"
+                "          at = slash + 1;\n"
+                "        }\n"
+                "        std::string clean = \"sdmc:\";\n"
+                "        for (const auto &part : parts) clean += \"/\" + part;\n"
+                "        absDir = clean.size() > 5 ? clean : std::string(\"sdmc:/\");\n"
+                "      }\n"
+                "      if (absDir.compare(0, 5, \"sdmc:\") == 0) {\n",
+            ),
+        ],
+    )
+
+
+def patch_rtp_scan_entry_types() -> None:
+    # With the RTP mounted as well (more than one mount), the game folder walk asks PHYSFS_stat for every entry
+    # the game-folder scan did not list: each RTP file cost several ms of filesystem calls (650 files: 3.5 s at
+    # every VX Ace start). The entry types of the other folder mounts are noted too, so no stat is needed.
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-rtp-scan-types]",
+        [
+            (
+                "  void scanRealDirMounted(const std::string &fsBase, const std::string &virtDir) {\n",
+                "  // [switch2-rtp-scan-types] entries of another mounted folder (the RTP) under their game paths\n"
+                "  void scanRealDirUnder(const std::string &base, const std::string &rel) {\n"
+                "    DIR *d = opendir(rel.empty() ? base.c_str() : (base + \"/\" + rel).c_str());\n"
+                "    if (!d)\n"
+                "      return;\n"
+                "    while (struct dirent *e = readdir(d)) {\n"
+                "      if (!strcmp(e->d_name, \".\") || !strcmp(e->d_name, \"..\"))\n"
+                "        continue;\n"
+                "      std::string path = rel.empty() ? e->d_name : rel + \"/\" + e->d_name;\n"
+                "      if (e->d_type == DT_DIR) {\n"
+                "        realDirs.insert(path);\n"
+                "        scanRealDirUnder(base, path);\n"
+                "      } else {\n"
+                "        realFiles.insert(path);\n"
+                "      }\n"
+                "    }\n"
+                "    closedir(d);\n"
+                "  }\n"
+                "\n"
+                "  void scanRealDirMounted(const std::string &fsBase, const std::string &virtDir) {\n",
+            ),
+            (
+                "      data.scanRealDir(\"\");\n",
+                "      data.scanRealDir(\"\");\n"
+                "      // [switch2-rtp-scan-types] the other folder mounts (archives are skipped: opendir fails)\n"
+                "      char **sp2 = PHYSFS_getSearchPath();\n"
+                "      for (char **i = sp2; i && *i; ++i) {\n"
+                "        if (i == sp2)\n"
+                "          continue;  // the game folder, scanned above\n"
+                "        DIR *probe = opendir(*i);\n"
+                "        if (!probe)\n"
+                "          continue;\n"
+                "        closedir(probe);\n"
+                "        data.scanRealDirUnder(*i, \"\");\n"
+                "      }\n"
+                "      PHYSFS_freeList(sp2);\n",
+            ),
+        ],
+    )
+
+
 def patch_switch2_fsdirread_v0313() -> None:
     # Batched Horizon fsDirRead (128 entries/IPC) in scanRealDirMounted() for sdmc:/ directories.
     # Closes FsDir before recursing so only 1 Horizon dir handle is open at a time.
@@ -7351,6 +7468,7 @@ if __name__ == "__main__":
     patch_binding_rgss18_retry()
     patch_binding_rgss18_retry_v3()
     patch_binding_runtime_error_context()
+    patch_error_screen()
     patch_preload_stdlib_env_shims()
     patch_preload_compat_v2()
     patch_win32_hooks()
@@ -7366,6 +7484,7 @@ if __name__ == "__main__":
     patch_resize_screen_log()
     patch_essentials_xp_resolution()
     patch_loading_screen_progress()
+    patch_loading_cancel()
     patch_switch_controls_keyboard()
     patch_zl_yields_to_xinput_games()
     patch_saved_bindings_switch_pad()
@@ -7387,6 +7506,7 @@ if __name__ == "__main__":
     patch_controls_keys_minus()
     patch_controls_controller_view()
     patch_ui_font_present()
+    patch_missing_font_system_font()
     patch_perf_trace_stutter()
     patch_perf_trace_prepend()
     patch_perf_trace_game_probes()
@@ -7394,5 +7514,7 @@ if __name__ == "__main__":
     patch_quickmenu_scaling_filter()
     patch_switch2_perf_v0310()
     patch_switch2_fsdirread_v0313()
+    patch_fsdirread_resolve_dots()
+    patch_rtp_scan_entry_types()
     write_switch2_cross_files()
     print("[done] mkxp-z Switch 2 patches applied cleanly")

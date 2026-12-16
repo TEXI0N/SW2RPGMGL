@@ -1,6 +1,6 @@
 # Safe saves of the VX Ace / VX / XP engine: ruby scripts/test-safesave.rb
 require 'tmpdir'
-src = File.read(File.join(__dir__, "mkxpz", "preload-compat-v2.rb"), encoding: "UTF-8")
+src = File.read(File.join(__dir__, "mkxpz", "preload-compat-v2.rb"), encoding: "UTF-8").gsub("\r\n", "\n")
 pf = src[/^module SW2PathFix.*?^end\n/m] or abort "no pathfix"
 ss = src[/^unless defined\?\(::SW2SafeSave\).*?^end\n/m] or abort "no safesave"
 Dir.mktmpdir do |d|

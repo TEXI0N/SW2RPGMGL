@@ -13,6 +13,7 @@ import { createScriptCache } from './script-cache';
 import { discoverGames, inspectSingleMzGame, type GameEntry } from './games';
 import { createInputBridge } from './input';
 import { installButtonMap } from './button-map';
+import { watchLoadingCancel } from './loading-cancel';
 import { installHiResText } from './hires-text';
 import { installNameKeyboard } from './name-keyboard';
 import { configureStickMouse, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse, stickMouseHooks } from './stick-mouse';
@@ -83,6 +84,10 @@ async function launchMzGame(
   );
   await splash?.draw(game.title, 0.02, 'Starting...', game.gameDir);
   log(`[boot] loading screen shown`);
+  const stopLoadingCancel = watchLoadingCancel(() => {
+    log('[boot] + pressed on the loading screen: back to the game list');
+    returnToLauncher(returnNroPath);
+  });
 
   logGameDiagnostics(sw, game, assets, {
     rendererMode: 'Hardware WebGL2 (OunceVK ES3)',
@@ -233,6 +238,7 @@ async function launchMzGame(
 
   splash?.dispose();
 
+  stopLoadingCancel();
   log('[mz] Launching Scene_Boot via SceneManager.run(Scene_Boot)');
   const bootT0 = performance.now();
   const SceneBootProto = runtime.Scene_Boot?.prototype;

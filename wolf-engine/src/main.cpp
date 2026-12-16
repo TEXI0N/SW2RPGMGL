@@ -55,7 +55,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.13"
+#define SW2RPGMGL_VERSION "0.3.14"
 #endif
 
 namespace {
@@ -812,7 +812,7 @@ void renderBootLoadingFrame(float pct, const std::string& statusText, const std:
   g_font.draw(px, SCREEN_W, SCREEN_H, statusText, margin, 242, 24, 0xFFFFFFFFu);
   if (!detail.empty()) g_font.draw(px, SCREEN_W, SCREEN_H, clipUtf8(detail, 110), margin, 288, 18, 0xA8B5D1FFu);
   g_font.draw(px, SCREEN_W, SCREEN_H,
-              "Hold Minus (-) anytime in-game for Display, Filter, HUD, Game Select & Exit",
+              "+: Cancel   \xE2\x80\xA2   Hold Minus (-) in-game for Display, Filter, HUD, Game Select & Exit",
               margin, SCREEN_H - 54, 16, 0x73809EFFu);
 
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -2070,6 +2070,19 @@ void pollSwitchInput() {
   }
   const u64 rawDown = kDown;  // the Quick Menu uses the real buttons, so a map can never lock it
   const u64 rawHeld = kHeld;
+  // + on the loading screen (until the game shows its first picture): back to the game list. A + still held
+  // from the launcher is not a cancel: the first 300 ms are ignored.
+  {
+    static double firstPollMs = 0.0;
+    const double nowPoll = nowMs();
+    if (firstPollMs == 0.0) firstPollMs = nowPoll;
+    if (!g_gameShown && !g_quickMenuOpen && (rawDown & HidNpadButton_Plus) && nowPoll - firstPollMs > 300.0) {
+      logMsg("[boot] + pressed on the loading screen: back to the game list");
+      g_returnToLauncher = !g_returnNro.empty();
+      g_shouldExit = true;
+      return;
+    }
+  }
   u64 keyed = 0;  // buttons that press a keyboard key instead
   for (int k = 0; k < kButtonMapCount; k++) if (!g_buttonKey[k].empty()) keyed |= kButtonMapEntries[k].bit;
   kDown = applyButtonMap(kDown & ~keyed);

@@ -48,7 +48,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.3.13"
+#define SW2RPGMGL_VERSION "0.3.14"
 #endif
 
 namespace {
@@ -2377,6 +2377,14 @@ public:
     }
 
     void startCheck() { check_ = std::thread([this]() { runCheck(); }); }
+    // "Check for updates" in the launcher menu: a new check once the last one has finished
+    bool recheck() {
+        const int s = state_;
+        if (s != UpToDate && s != CheckFailed) return false;
+        if (check_.joinable()) check_.join();
+        startCheck();
+        return true;
+    }
 
     // A on the dialog: download and install (also after a failed or cancelled try)
     void startUpdate() {
@@ -2660,19 +2668,23 @@ private:
         removeTree(dir_ + "/update");  // the remains of an interrupted update
         state_ = Checking;
         const double t0 = nowMs();
-        const Result rc = socketInitializeDefault();
-        if (R_FAILED(rc)) {
-            logMsg("[update] no network: socketInitializeDefault -> 0x%x", rc);
-            state_ = CheckFailed;
-            return;
+        if (!netReady_) {  // once: a check from the menu runs again on the same set-up
+            const Result rc = socketInitializeDefault();
+            if (R_FAILED(rc)) {
+                logMsg("[update] no network: socketInitializeDefault -> 0x%x", rc);
+                state_ = CheckFailed;
+                return;
+            }
+            netReady_ = true;
         }
-        netReady_ = true;
-        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
-            logMsg("[update] curl_global_init failed");
-            state_ = CheckFailed;
-            return;
+        if (!curlReady_) {
+            if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+                logMsg("[update] curl_global_init failed");
+                state_ = CheckFailed;
+                return;
+            }
+            curlReady_ = true;
         }
-        curlReady_ = true;
         std::string body, err;
         if (!transfer(kApi, nullptr, &body, false, &err)) {
             logMsg("[update] check failed after %.0f ms: %s", nowMs() - t0, err.c_str());
@@ -3168,13 +3180,29 @@ int main(int argc, char* argv[]) {
     };
     // ---- per-game settings screen ----
     bool settingsOpen = false;
-    // Update dialog: offered once when the background check finds a newer release, B on the list opens it again
+    // Update dialog: offered once when the background check finds a newer release; afterwards from the menu (X)
     bool updOpen = false;
     bool updOffered = false;
-    bool updPrevTouch = false;
-    int updTouchX = 0, updTouchY = 0;
     double updDoneAt = 0;
-    Rect updBadgeRect {};
+    bool updManual = false;  // "Check for updates" in the menu: its result is shown
+    int updScroll = 0;       // first release-notes line shown in the update dialog
+    int updScrollMax = 0;    // set when the dialog is drawn
+    bool updWasShown = false;
+    int updHoldDir = 0;
+    double updHoldNext = 0.0;
+    int updDragY = -1;
+    int updDragAccum = 0;
+    // Launcher menu (X): game settings, hide, hidden games, sort, rescan, update check, exit
+    enum MenuItem { MenuSettings, MenuHide, MenuShowHidden, MenuSort, MenuRescan, MenuUpdate, MenuExit, MenuCount };
+    bool menuOpen = false;
+    bool menuExit = false;
+    int menuSel = 0;
+    int menuHoldDir = 0;
+    double menuHoldNext = 0.0;
+    std::vector<Rect> menuRowRects;
+    Rect menuBoxRect {};
+    bool menuPrevTouch = false;
+    int menuTouchX = 0, menuTouchY = 0;
     std::string settingsId;
     GameCfgFile settingsCfg;
     std::vector<SettingDef> settingsDefs;
@@ -3462,21 +3490,32 @@ int main(int argc, char* argv[]) {
             if (updater.tag() != state.updateDismissed) updOpen = true;
             else logMsg("[update] %s was left for later: footer note only", state.updateDismissed.c_str());
         }
-        {
-            HidTouchScreenState uts {};
-            const bool uTouch = hidGetTouchScreenStates(&uts, 1) > 0 && uts.count > 0;
-            if (uTouch) {
-                updTouchX = static_cast<int>(uts.touches[0].x);
-                updTouchY = static_cast<int>(uts.touches[0].y);
-            } else if (updPrevTouch && !updOpen && !settingsOpen && updState == Updater::Available &&
-                       updBadgeRect.contains(updTouchX, updTouchY)) {
-                updOpen = true;  // tap on the footer note
-            }
-            updPrevTouch = uTouch;
-        }
         const bool updWasOpen = updOpen;
         if (updOpen) {
             if (updState == Updater::Available) {
+                // release notes longer than the dialog: Up/Down or a finger drag scrolls them
+                const bool nUp = (kHeld & HidNpadButton_Up) || (stickL.y > 16000);
+                const bool nDown = (kHeld & HidNpadButton_Down) || (stickL.y < -16000);
+                const int nDir = nUp ? -1 : (nDown ? 1 : 0);
+                const double nNow = nowMs();
+                if (nDir != 0 && (nDir != updHoldDir || nNow >= updHoldNext)) {
+                    updScroll = std::clamp(updScroll + nDir, 0, updScrollMax);
+                    updHoldNext = nNow + (nDir != updHoldDir ? 320.0 : 90.0);
+                }
+                updHoldDir = nDir;
+                HidTouchScreenState dts {};
+                if (hidGetTouchScreenStates(&dts, 1) > 0 && dts.count > 0) {
+                    const int ty = static_cast<int>(dts.touches[0].y);
+                    if (updDragY >= 0) {
+                        updDragAccum += updDragY - ty;
+                        while (updDragAccum >= 24) { updScroll = std::min(updScroll + 1, updScrollMax); updDragAccum -= 24; }
+                        while (updDragAccum <= -24) { updScroll = std::max(updScroll - 1, 0); updDragAccum += 24; }
+                    }
+                    updDragY = ty;
+                } else {
+                    updDragY = -1;
+                    updDragAccum = 0;
+                }
                 if (kDown & HidNpadButton_A) {
                     updater.startUpdate();
                 } else if (kDown & (HidNpadButton_B | HidNpadButton_Plus)) {
@@ -3512,10 +3551,118 @@ int main(int argc, char* argv[]) {
             kDown = 0;            // the list and the settings get no input while the dialog is open
             kHeld = 0;
             stickL = HidAnalogStickState {};
-        } else if (updState == Updater::Available && !settingsOpen && (kDown & HidNpadButton_B)) {
-            updOpen = true;
-            frameChanged = true;
-            kDown = 0;
+        }
+
+        if (updManual) {
+            const int st = updater.state();
+            if (st == Updater::Available) {
+                updManual = false;
+                updOffered = true;
+                updOpen = true;
+                menuOpen = false;
+                frameChanged = true;
+            } else if (st == Updater::UpToDate) {
+                updManual = false;
+                showToast(std::string("SW2RPGMGL v") + SW2_UPDATE_SELF_VERSION + " is up to date", 2600.0);
+                frameChanged = true;
+            } else if (st == Updater::CheckFailed) {
+                updManual = false;
+                showToast("Could not check for updates: no internet connection?", 3200.0);
+                frameChanged = true;
+            }
+        }
+
+        const bool menuWasOpen = menuOpen;
+        if (menuOpen) {
+            const bool hasGame = !games.empty();
+            auto enabled = [&](int i) { return hasGame || (i != MenuSettings && i != MenuHide); };
+            auto step = [&](int d) {
+                for (int k = 0; k < MenuCount; k++) {
+                    menuSel = (menuSel + d + MenuCount) % MenuCount;
+                    if (enabled(menuSel)) break;
+                }
+            };
+            auto change = [&](int d) {  // Left / Right on a setting row
+                if (menuSel == MenuShowHidden) {
+                    toggleShowHidden();
+                } else if (menuSel == MenuSort) {
+                    if (d < 0) {  // backwards: three steps forward
+                        for (int k = 0; k < kSortModeCount - 1; k++) cycleSort();
+                    } else {
+                        cycleSort();
+                    }
+                }
+            };
+            auto activate = [&]() {
+                if (!enabled(menuSel)) return;
+                switch (menuSel) {
+                    case MenuSettings: menuOpen = false; openSettings(); break;
+                    case MenuHide: menuOpen = false; toggleHidden(); break;
+                    case MenuShowHidden:
+                    case MenuSort: change(1); break;
+                    case MenuRescan: menuOpen = false; rescan(); break;
+                    case MenuUpdate: {
+                        const int st = updater.state();
+                        if (st == Updater::Available) {
+                            menuOpen = false;
+                            updOpen = true;
+                        } else if (updater.recheck()) {
+                            updManual = true;
+                            showToast("Checking for updates\xE2\x80\xA6", 8000.0);
+                        } else if (st == Updater::Checking || st == Updater::Idle) {
+                            updManual = true;  // the check at start is still running: its result is shown
+                            showToast("Checking for updates\xE2\x80\xA6", 8000.0);
+                        }
+                        break;
+                    }
+                    case MenuExit: menuExit = true; break;
+                }
+            };
+            if (!enabled(menuSel)) step(1);
+            const bool mUp = (kHeld & HidNpadButton_Up) || (stickL.y > 16000);
+            const bool mDown = (kHeld & HidNpadButton_Down) || (stickL.y < -16000);
+            const int mDir = mUp ? -1 : (mDown ? 1 : 0);
+            const double mNow = nowMs();
+            if (mDir != 0 && (mDir != menuHoldDir || mNow >= menuHoldNext)) {
+                step(mDir);
+                menuHoldNext = mNow + (mDir != menuHoldDir ? 320.0 : 110.0);
+            }
+            menuHoldDir = mDir;
+            if (kDown & (HidNpadButton_Left | HidNpadButton_StickLLeft)) change(-1);
+            if (kDown & (HidNpadButton_Right | HidNpadButton_StickLRight)) change(1);
+            if (kDown & HidNpadButton_A) activate();
+            if (kDown & (HidNpadButton_B | HidNpadButton_X)) menuOpen = false;
+
+            HidTouchScreenState mts {};
+            const bool mTouch = hidGetTouchScreenStates(&mts, 1) > 0 && mts.count > 0;
+            if (mTouch) {
+                menuTouchX = static_cast<int>(mts.touches[0].x);
+                menuTouchY = static_cast<int>(mts.touches[0].y);
+            } else if (menuPrevTouch) {  // tap on release
+                if (!menuBoxRect.contains(menuTouchX, menuTouchY)) {
+                    menuOpen = false;
+                } else {
+                    for (size_t k = 0; k < menuRowRects.size(); k++) {
+                        if (menuRowRects[k].contains(menuTouchX, menuTouchY) && enabled(static_cast<int>(k))) {
+                            menuSel = static_cast<int>(k);
+                            activate();
+                            break;
+                        }
+                    }
+                }
+            }
+            if (kDown != 0 || kHeld != 0 || std::abs(stickL.x) > 12000 || std::abs(stickL.y) > 12000 || mTouch ||
+                menuPrevTouch) {
+                frameChanged = true;
+            }
+            menuPrevTouch = mTouch;
+            kDown = 0;  // nothing below gets this frame's input (a menu item may have opened the settings)
+            kHeld = 0;
+            stickL = HidAnalogStickState {};
+        }
+        if (menuExit) {
+            logMsg("[exit] launcher menu -> exiting to hbmenu");
+            break;
         }
 
         const bool settingsWasOpen = settingsOpen;
@@ -3606,8 +3753,11 @@ int main(int argc, char* argv[]) {
             movedByPad = true;
         }
         if (kDown & HidNpadButton_X) {
-            rescan();
-            movedByPad = true;
+            menuOpen = true;
+            menuSel = games.empty() ? MenuRescan : MenuSettings;
+            menuHoldDir = 0;
+            menuPrevTouch = false;
+            frameChanged = true;
         }
         if ((kDown & HidNpadButton_Y) && !games.empty()) {
             cycleSort();
@@ -3637,7 +3787,8 @@ int main(int argc, char* argv[]) {
         bool touchDown = false;
         int curTouchX = lastTouchX;
         int curTouchY = lastTouchY;
-        if (!settingsWasOpen && !updWasOpen && hidGetTouchScreenStates(&touchState, 1) > 0 && touchState.count > 0) {
+        if (!settingsWasOpen && !updWasOpen && !menuWasOpen && !menuOpen &&
+            hidGetTouchScreenStates(&touchState, 1) > 0 && touchState.count > 0) {
             touchDown = true;
             curTouchX = static_cast<int>(touchState.touches[0].x);
             curTouchY = static_cast<int>(touchState.touches[0].y);
@@ -3755,7 +3906,7 @@ int main(int argc, char* argv[]) {
             prevToastActive = toastActive;
             frameChanged = true;
         }
-        if (frameChanged || (settingsOpen != settingsWasOpen) || kDown != 0 || kHeld != 0 ||
+        if (frameChanged || (settingsOpen != settingsWasOpen) || (menuOpen != menuWasOpen) || kDown != 0 || kHeld != 0 ||
             std::abs(stickL.x) > 12000 || std::abs(stickL.y) > 12000 ||
             touchDown || prevTouchDown || scanThread.joinable()) {
             dirtyFrames = 3;
@@ -4130,6 +4281,70 @@ int main(int argc, char* argv[]) {
                           SCREEN_W / 2, by + boxH - 22, 13, hexColor(0x6f7e9e), FontRenderer::Align::Center, true);
         }
 
+        menuRowRects.clear();
+        menuBoxRect = {};
+        if (menuOpen) {
+            const bool hasGame = !games.empty();
+            canvas.fillRect(0, 0, SCREEN_W, SCREEN_H, hexColor(0x05070c, 200));
+            const int rowHM = 48;
+            const int boxW = 640;
+            const int boxH = 120 + MenuCount * rowHM + 44;
+            const int bx = (SCREEN_W - boxW) / 2;
+            const int by = std::max(20, (SCREEN_H - boxH) / 2 - 10);
+            menuBoxRect = {bx, by, boxW, boxH};
+            canvas.drawRoundedRect(bx, by, boxW, boxH, 16, hexColor(0x141926), 2, hexColor(0x5c7cfa));
+            font.drawText(canvas, "Menu", bx + 28, by + 22, 24, hexColor(0xffffff));
+            char ver[48];
+            snprintf(ver, sizeof(ver), "SW2RPGMGL v%s", SW2_UPDATE_SELF_VERSION);
+            font.drawText(canvas, ver, bx + boxW - 28, by + 34, 14, hexColor(0x6f7e9e), FontRenderer::Align::Right, true);
+            const std::string gameTitle = hasGame ? games[selected].title : std::string("No game selected");
+            font.drawText(canvas, font.truncate(gameTitle, 16, boxW - 56), bx + 28, by + 62, 16, hexColor(0x9db4ff));
+            const int ust = updater.state();
+            for (int k = 0; k < MenuCount; k++) {
+                const int ry = by + 104 + k * rowHM;
+                const Rect rr {bx + 20, ry, boxW - 40, rowHM - 6};
+                menuRowRects.push_back(rr);
+                const bool on = k == menuSel;
+                const bool en = hasGame || (k != MenuSettings && k != MenuHide);
+                canvas.drawRoundedRect(rr.x, rr.y, rr.w, rr.h, 8, on ? hexColor(0x1f2942) : hexColor(0x171d2c),
+                                       on ? 2 : 1, on ? hexColor(0x6c8cff) : hexColor(0x232c43));
+                std::string label, value;
+                switch (k) {
+                    case MenuSettings: label = "Game Settings"; value = "ZR"; break;
+                    case MenuHide:
+                        label = hasGame && games[selected].hidden ? "Unhide This Game" : "Hide This Game";
+                        value = "(-)";
+                        break;
+                    case MenuShowHidden: label = "Show Hidden Games"; value = showHidden ? "On" : "Off"; break;
+                    case MenuSort: label = "Sort By"; value = sortModeLabel(state.sort); break;
+                    case MenuRescan: label = "Rescan SD Card"; break;
+                    case MenuUpdate:
+                        label = "Check for Updates";
+                        if (ust == Updater::Checking || ust == Updater::Idle) value = "Checking\xE2\x80\xA6";
+                        else if (ust == Updater::UpToDate) value = "Up to date";
+                        else if (ust == Updater::CheckFailed) value = "No connection";
+                        else if (ust == Updater::Available) value = updater.tag() + " available";
+                        break;
+                    case MenuExit: label = "Back to Homebrew Menu"; value = "+"; break;
+                }
+                const int cy = rr.y + rr.h / 2;
+                font.drawText(canvas, label, rr.x + 16, cy, 16, en ? hexColor(0xe5edff) : hexColor(0x4a556e),
+                              FontRenderer::Align::Left, true);
+                if (!value.empty()) {
+                    const bool setting = k == MenuShowHidden || k == MenuSort;
+                    if (setting && on) value = "<  " + value + "  >";
+                    const Color vc = !en ? hexColor(0x3a4560)
+                                        : setting ? hexColor(0xffffff)
+                                        : (k == MenuUpdate && ust == Updater::Available) ? hexColor(0x7ee2b8)
+                                        : hexColor(0x6f7e9e);
+                    font.drawText(canvas, value, rr.x + rr.w - 16, cy, 15, vc, FontRenderer::Align::Right, true);
+                }
+            }
+            font.drawText(canvas,
+                          "Up/Down: Select   \xE2\x80\xA2   A: Choose   \xE2\x80\xA2   Left/Right: Change   \xE2\x80\xA2   B: Close",
+                          SCREEN_W / 2, by + boxH - 24, 13, hexColor(0x6f7e9e), FontRenderer::Align::Center, true);
+        }
+
         if (updOpen) {
             const int st = updater.state();
             const std::string tag = updater.tag();
@@ -4194,22 +4409,21 @@ int main(int argc, char* argv[]) {
             font.drawText(canvas, font.truncate(title, 24, boxW - 64), bx + 32, by + 26, 24, hexColor(0xffffff));
             if (!sub.empty()) font.drawText(canvas, font.truncate(sub, 16, boxW - 64), bx + 32, by + 66, 16, hexColor(0x9db4ff));
             if (!sub2.empty()) font.drawText(canvas, font.truncate(sub2, 14, boxW - 64), bx + 32, by + 96, 14, hexColor(0x8b98b8));
+            if (!updWasShown) updScroll = 0;  // the dialog starts at the top of the notes each time
+            bool notesScroll = false;
             if (st == Updater::Available) {
-                int y = by + 112;
-                const int yMax = by + boxH - 70;  // above the button hint
+                // the notes as drawn lines: headings, and bullets wrapped after the dot
+                struct NoteLine { std::string text; bool heading; bool dot; int h; };
+                std::vector<NoteLine> lines;
                 const std::string dot = "\xE2\x80\xA2  ";
+                const int x0 = bx + 44, indent = font.measureWidth(dot, 14), maxW = boxW - 88 - indent;
                 for (const std::string& ln : updater.notes()) {
-                    if (y > yMax) break;
-                    const bool heading = ln.rfind(dot, 0) != 0;
-                    if (heading) {
-                        font.drawText(canvas, font.truncate(ln, 16, boxW - 80), bx + 32, y, 16, hexColor(0xc9d6ff));
-                        y += 28;
+                    if (ln.rfind(dot, 0) != 0) {
+                        lines.push_back({font.truncate(ln, 16, boxW - 80), true, false, 28});
                         continue;
                     }
-                    // a bullet wraps onto further lines, aligned after the dot; the last line that fits ends in "..."
-                    const int x0 = bx + 44, indent = font.measureWidth(dot, 14), maxW = boxW - 88 - indent;
-                    font.drawText(canvas, dot, x0, y, 14, hexColor(0x9aa8c7));
                     std::string rest = ln.substr(dot.size());
+                    bool first = true;
                     while (!rest.empty()) {
                         std::string lineText;
                         size_t used = 0;
@@ -4221,16 +4435,44 @@ int main(int argc, char* argv[]) {
                             used = next;
                         }
                         rest = used < rest.size() ? rest.substr(used + 1) : std::string();
-                        const bool lastRoom = y + 24 > yMax;
-                        if (lastRoom && !rest.empty()) lineText += " " + rest;  // no room left: cut with "..."
-                        font.drawText(canvas, font.truncate(lineText, 14, maxW), x0 + indent, y, 14, hexColor(0x9aa8c7));
-                        y += 24;
-                        if (lastRoom) {
-                            rest.clear();
-                            y = yMax + 1;
-                        }
+                        lines.push_back({font.truncate(lineText, 14, maxW), false, first, 24});
+                        first = false;
                     }
-                    y += 4;  // a little space between bullets
+                    if (!lines.empty()) lines.back().h += 4;  // a little space between bullets
+                }
+                const int top = by + 112;
+                const int yMax = by + boxH - 70;  // above the button hint
+                // the first start line from which the last line is still drawn (a line is drawn when its top <= yMax)
+                const int n = static_cast<int>(lines.size());
+                int below = 0;  // height of the lines from start to the second-to-last one
+                for (int i = 0; i + 1 < n; i++) below += lines[i].h;
+                int firstFit = 0;
+                while (firstFit + 1 < n && top + below > yMax) below -= lines[firstFit++].h;
+                updScrollMax = firstFit;
+                updScroll = std::clamp(updScroll, 0, updScrollMax);
+                notesScroll = updScrollMax > 0;
+                int y = top;
+                for (size_t i = static_cast<size_t>(updScroll); i < lines.size(); i++) {
+                    if (y > yMax) break;
+                    const NoteLine& nl = lines[i];
+                    if (nl.heading) {
+                        font.drawText(canvas, nl.text, bx + 32, y, 16, hexColor(0xc9d6ff));
+                    } else {
+                        if (nl.dot) font.drawText(canvas, dot, x0, y, 14, hexColor(0x9aa8c7));
+                        font.drawText(canvas, nl.text, x0 + indent, y, 14, hexColor(0x9aa8c7));
+                    }
+                    y += nl.h;
+                }
+                if (notesScroll) {  // more above / below
+                    if (updScroll > 0) {
+                        font.drawText(canvas, "\xE2\x96\xB2", bx + boxW - 32, top, 14, hexColor(0x6f7e9e),
+                                      FontRenderer::Align::Right);
+                    }
+                    if (updScroll < updScrollMax) {
+                        font.drawText(canvas, "\xE2\x96\xBC", bx + boxW - 32, yMax, 14, hexColor(0x6f7e9e),
+                                      FontRenderer::Align::Right);
+                    }
+                    hint = "Up/Down: Scroll   \xE2\x80\xA2   " + hint;
                 }
             } else if (st == Updater::Downloading) {
                 bar(by + 140, updater.size() ? static_cast<double>(updater.downloaded()) / static_cast<double>(updater.size()) : 0);
@@ -4243,6 +4485,7 @@ int main(int argc, char* argv[]) {
                 font.drawText(canvas, hint, SCREEN_W / 2, by + boxH - 30, 15, hexColor(0x9aa8c7), FontRenderer::Align::Center, true);
             }
         }
+        updWasShown = updOpen;
 
         if (!statusBanner.empty() && tNow < statusBannerUntil) {
             int toastW = 540;
@@ -4261,15 +4504,12 @@ int main(int argc, char* argv[]) {
         canvas.fillRect(0, footerY, SCREEN_W, 1, hexColor(0x232b40));
 
         const char* legend = games.empty()
-            ? "X: Rescan SD Card   \xE2\x80\xA2   +: Exit to hbmenu"
-            : "D-Pad: Browse  \xE2\x80\xA2  A: Launch  \xE2\x80\xA2  Y: Sort  \xE2\x80\xA2  (-): Hide  \xE2\x80\xA2  ZL: Hidden  \xE2\x80\xA2  ZR: Settings  \xE2\x80\xA2  X: Rescan  \xE2\x80\xA2  +: Exit";
+            ? "X: Menu   \xE2\x80\xA2   +: Exit to hbmenu"
+            : "D-Pad: Browse  \xE2\x80\xA2  A: Launch  \xE2\x80\xA2  X: Menu  \xE2\x80\xA2  Y: Sort  \xE2\x80\xA2  (-): Hide  \xE2\x80\xA2  ZL: Hidden  \xE2\x80\xA2  ZR: Settings  \xE2\x80\xA2  +: Exit";
         font.drawText(canvas, legend, padX, footerY + footerH / 2, 15,
                       hexColor(0x9aa8c7), FontRenderer::Align::Left, true);
-        updBadgeRect = {};
-        if (updater.state() == Updater::Available && !updOpen) {  // a newer release: tap or B to install
-            const std::string note = "Update " + updater.tag() + " available  \xE2\x80\xA2  B: Install";
-            const int nw = font.measureWidth(note, 15) + 24;
-            updBadgeRect = {SCREEN_W - padX - nw, footerY, nw, footerH};
+        if (updater.state() == Updater::Available && !updOpen) {  // a newer release: installed from the menu (X)
+            const std::string note = "Update " + updater.tag() + " available";
             font.drawText(canvas, note, SCREEN_W - padX, footerY + footerH / 2, 15, hexColor(0x7ee2b8),
                           FontRenderer::Align::Right, true);
         } else {

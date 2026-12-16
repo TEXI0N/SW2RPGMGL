@@ -36,7 +36,7 @@ sdmc:/switch/SW2RPGMGL/
 ├── SW2RPGMGL.nro        the launcher
 ├── engines/             the game engines (don't change)
 ├── log/                 log files for bug reports
-├── RPGVXAce/            optional: the VX Ace RTP, for games that need it
+├── RPGVXAce/            optional: the VX Ace RTP, for games that need it (free download: rpgmakerweb.com/run-time-package)
 └── games/
     ├── My MV Game/
     ├── My VX Ace Game/
@@ -45,9 +45,9 @@ sdmc:/switch/SW2RPGMGL/
 
 **Saves** stay where the game keeps them on PC, so you can copy them back and forth.
 
-**Updates:** when online, the launcher checks for a new version at start. **A** installs it, **B** leaves it for later (press **B** in the game list to install it then). Games, saves and settings are not touched. You can still update by hand by copying a new release over the old files.
+**Updates:** when online, the launcher checks for a new version at start. **A** installs it, **B** leaves it for later. To install it then, or to look again at any time, choose **Check for Updates** in the menu (**X**). Games, saves and settings are not touched. You can still update by hand by copying a new release over the old files.
 
-**Game icons** come from the game itself. To use your own, put an `icon.png` in the game folder (for MV/MZ: `www/icon/icon.png`), then press **X** in the launcher to rescan.
+**Game icons** come from the game itself. To use your own, put an `icon.png` in the game folder (for MV/MZ: `www/icon/icon.png`), then choose **Rescan SD Card** in the launcher menu (**X**).
 
 ### Japanese file names
 
@@ -79,18 +79,18 @@ Your original game folder isn't changed. The renamed files are listed in `_jp_ma
 |---|---|
 | **D-Pad / Stick / Touch** | Browse |
 | **A** / tap | Start the game |
+| **X** | Menu: game settings, hide, hidden games, sort, rescan the SD card, check for updates, exit |
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
 | **ZR** | Game settings: name, controls, input, display, output and log |
-| **X** | Rescan the SD card |
 | **+ (Plus)** | Back to the homebrew menu |
 
 ### In games
 
 In most games **A** confirms, **B** cancels, **X** opens the menu, **Y** dashes and **L / R** turn pages. Touch works in games that support the mouse.
 
-**Hold − (Minus)** to open the **Quick Menu**. A short tap of − still goes to the game.
+**Hold − (Minus)** to open the **Quick Menu**. A short tap of − still goes to the game. **+** on the loading screen goes back to the game list.
 
 The Quick Menu has:
 - **Display** options: screen mode and **Scaling Filter** (Crisp, Smooth, ...). VX Ace / VX / XP and WOLF default to **Sharp**, which keeps pixels crisp without uneven sizes; VX Ace / VX / XP also offer Bicubic, Lanczos3 and xBRZ
@@ -157,7 +157,7 @@ MV / MZ games with big plugins also get a `sw2rpgmgl-cache` folder next to `sw2r
 ## Problems?
 
 - **Something goes wrong in a game:** send the log from `switch/SW2RPGMGL/log/` (`mv.log`, `mz.log`, `mkxpz.log` or `wolf.log`). By default it only has the summary, problems and key events. For a full log, set **Log** to **Advanced** in the game's settings (**ZR**) and start the game again.
-- **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR**) and compare with the HUD.
+- **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR**) and compare with the HUD. This helps games that draw a lot (big pictures, many effects); games that are slow because of their own scripts don't get faster.
 - **A WOLF game closes right away:** it probably uses newer WOLF 3.x encryption. Unpacking the game on PC often helps.
 
 ---
@@ -188,6 +188,7 @@ Everything is staged in `dist/sd-ready/`. The WOLF build compiles 2 files at a t
 - **BrowserWoditor** by **SmokingWOLF** / SilverSecond - the WOLF RPG Editor runtime (downloaded at build time, not stored here)
 - [wabt](https://github.com/WebAssembly/wabt) - `wasm2c`, used for the WOLF engine
 - [kaiHEN](https://github.com/ouncebrew/kaihen), [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) and [OunceVK](https://github.com/ouncebrew/ouncevk) by [ouncebrew](https://github.com/ouncebrew) - Switch 2 homebrew environment, toolchain and graphics driver
+- [devkitPro](https://devkitpro.org/) - toolchain, libnx and the Switch builds of the libraries used
 
 ---
 
@@ -195,4 +196,4 @@ Everything is staged in `dist/sd-ready/`. The WOLF build compiles 2 files at a t
 
 **GNU General Public License v3.0** - see [LICENSE](LICENSE).
 
-Bundled runtimes keep their own licenses (`mkxp-z`: GPL-2.0-or-later / GPL-3.0; `nx.js`: MIT; `wabt`: Apache-2.0; BrowserWoditor: its own distribution terms).
+Bundled runtimes keep their own licenses (`mkxp-z`: GPL-2.0-or-later / GPL-3.0; `nx.js`: MIT; `wabt`: Apache-2.0; BrowserWoditor: its own distribution terms). So do the libraries and the bundled fonts (M+ 1p, Oxygen Mono and Liberation Sans: SIL Open Font License 1.1).

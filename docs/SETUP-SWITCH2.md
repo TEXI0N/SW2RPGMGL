@@ -42,7 +42,7 @@ switch/SW2RPGMGL/games/
 
 You don't need to change anything in the game folders (only non-ASCII file names need converting, see below). The launcher finds out by itself which engine a game needs (RPG Maker MV, MZ, VX Ace / VX / XP or WOLF RPG Editor).
 
-> **VX Ace games only:** if a game complains about missing graphics or sounds, it needs the free RPG Maker VX Ace **RTP**. Copy the RTP's `Audio`, `Fonts` and `Graphics` folders into `switch/SW2RPGMGL/RPGVXAce/`.
+> **VX Ace games only:** if a game shows **RPG Maker VX Ace RTP missing** (or complains about missing graphics or sounds), it needs the free RPG Maker VX Ace **RTP**. Download it on a PC from [rpgmakerweb.com/run-time-package](https://www.rpgmakerweb.com/run-time-package) and run its installer. Then copy the `Audio`, `Fonts` and `Graphics` folders from the folder it installed to (usually `C:\Program Files (x86)\Common Files\Enterbrain\RGSS3\RPGVXAce`) into `switch/SW2RPGMGL/RPGVXAce/`.
 
 > **Japanese file names? Convert the game first.** The Switch doesn't handle file or folder names with Japanese (or other non-ASCII) characters well: they may not show up, copy or delete. On Windows, drag the game folder onto `make-ftp-safe.bat`; on Linux, run `bash make-ftp-safe.sh "/path/to/My Game"`. Then copy the game from the new `switch-safe` folder next to it, instead of the original. Your original folder isn't changed. The copy is also smaller: files only Windows needs are left out, so it doesn't start on a PC. Step by step: [Japanese file names](../README.md#japanese-file-names) in the README.
 
@@ -65,20 +65,22 @@ The first start of a big game can take a little while; a loading screen shows th
 |---|---|
 | **D-Pad / Stick / Touch** | Browse |
 | **A** / tap | Start the game |
+| **X** | Menu: game settings, hide, hidden games, sort, rescan the SD card, check for updates, exit |
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
 | **ZR** | Game settings: name, controls, input, display, output and log |
-| **X** | Rescan the SD card (after adding games) |
 | **+ (Plus)** | Back to hbmenu |
 
-Want a different icon for a game? Put an `icon.png` in the game folder (for MV / MZ: `www/icon/icon.png`) and press **X**.
+Want a different icon for a game? Put an `icon.png` in the game folder (for MV / MZ: `www/icon/icon.png`) and choose **Rescan SD Card** in the menu (**X**). Rescan there after adding games too.
 
 ---
 
 ## In a game
 
 In most games **A** confirms, **B** cancels, **X** opens the menu, **Y** dashes and **L / R** turn pages.
+
+**+** on the loading screen goes back to the game list.
 
 **Hold − (Minus)** for half a second to open the **Quick Menu** (a short tap still goes to the game):
 
@@ -120,10 +122,10 @@ Saves are kept inside each game's folder, in the same format as on PC, so you ca
 
 ## Something's not working?
 
-- **A game doesn't show up:** make sure you copied the game's whole folder (not just the `.exe`) straight into `games/`, not inside an extra folder. Press **X** on the game list to rescan.
+- **A game doesn't show up:** make sure you copied the game's whole folder (not just the `.exe`) straight into `games/`, not inside an extra folder. Then choose **Rescan SD Card** in the menu (**X**).
 - **The buttons do the wrong thing:** change them with **Controls** in the Quick Menu, or **ZR** on the game list.
 - **A game only works with a mouse:** set **Input** to one of the mouse modes (see above).
-- **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR** on the game list).
+- **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR** on the game list). This helps games that draw a lot; games that are slow because of their own scripts don't get faster.
 - **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor and `launcher.log` is the game list. Include the matching log when you report a problem.
 
 Compatibility is still a work in progress, so some games may have glitches, run slowly, or not start at all.
