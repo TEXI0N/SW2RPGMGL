@@ -46,6 +46,20 @@ const bundleRes = await build({
       export * from './src/event-lookup.ts';
       export * from './src/perf-hud.ts';
       export * from './src/hires-text.ts';
+      export * from './src/map-refresh.ts';
+      export * from './src/torch-lights.ts';
+      export * from './src/fade-wait.ts';
+      export * from './src/picture-swap.ts';
+      export * from './src/spine-rate.ts';
+      export * from './src/scenery-composite.ts';
+      export * from './src/light-mask-half.ts';
+      export * from './src/redraw-skip.ts';
+      export * from './src/window-size.ts';
+      export * from './src/plugin-params.ts';
+      export * from './src/mv-image-keep.ts';
+      export * from './src/mv-preload-pace.ts';
+      export * from './src/filter-bypass.ts';
+      export * from './src/hud-refresh-skip.ts';
       export * from './src/name-keyboard.ts';
       export * from './src/stick-mouse.ts';
       export * from './src/apng-native.ts';
@@ -324,6 +338,11 @@ console.log(`[PASS] Automatic font discovery & FontLoad aliasing (${registeredFo
   assert.equal(ctx._font, '20px Other', 'native font matches the last assignment');
   ctx.restore();
   assert.equal(ctx._font, '28px GameFont');
+  assert.equal(ctx.font, 'bold 28px GameFont', 'restore() brings back the font name too');
+  ctx.save(); ctx.save(); ctx.font = '12px Inner'; ctx.restore();
+  assert.equal(ctx.font, 'bold 28px GameFont', 'nested save / restore');
+  ctx.restore(); ctx.restore();
+  assert.equal(ctx.font, 'bold 28px GameFont', 'an extra restore() changes nothing');
   console.log('  ✓ canvas font setter skips unchanged fonts');
 }
 {
@@ -506,6 +525,38 @@ const testCanvas = globalThis.document.createElement('canvas');
 assert.deepEqual(testCanvas.captureStream().getTracks(), []);
 globalThis.localStorage.setItem('k', 'v');
 assert.equal(globalThis.localStorage.getItem('k'), 'v');
+assert.equal(typeof globalThis.XMLDocument, 'function', 'PIXI BitmapFontLoader tests `instanceof XMLDocument`');
+assert.equal({} instanceof globalThis.XMLDocument, false);
+globalThis.document.exitPointerLock(); globalThis.document.createElement('canvas').requestPointerLock?.();
+assert.equal(typeof globalThis.document.exitPointerLock, 'function', 'MV3D releases the mouse on scene changes');
+{
+  // a game typing into a hidden <input>: focus() opens the Switch keyboard
+  const prevNative = globalThis.__drNative;
+  const asked = [];
+  globalThis.__drNative = { ...(prevNative || {}), swkbdPrompt: (init, max, guide) => { asked.push([init, max, guide]); return 'Takeshi Yamada!'; } };
+  try {
+    const input = globalThis.document.createElement('input');
+    input.type = 'text'; input.maxLength = 8; input.value = 'Isao';
+    let inputs = 0;
+    input.addEventListener('input', () => inputs++);
+    input.focus();
+    assert.equal(asked.length, 0, 'not in the document: nothing opens');
+    globalThis.document.body.appendChild(input);
+    input.focus();
+    assert.deepEqual(asked[0].slice(0, 2), ['Isao', 8], 'opened with the text and the length');
+    assert.equal(input.value, 'Takeshi ', 'typed text, cut to maxLength');
+    assert.equal(inputs, 1, 'an input event like a browser');
+    input.focus();
+    assert.equal(asked.length, 1, 'focused again right after closing: not opened again');
+    const file = globalThis.document.createElement('input');
+    file.type = 'file';
+    globalThis.document.body.appendChild(file);
+    file.focus();
+    assert.equal(asked.length, 1, 'not a text field: nothing');
+  } finally {
+    globalThis.__drNative = prevNative;
+  }
+}
 console.log('[PASS] Spaced folder paths + MediaRecorder / captureStream / localStorage shims');
 
 // 7. Verify asset path normalization & traversal blocking
@@ -1026,6 +1077,8 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
 {
   // PixiJS v5 MV WebGL2 auto-detection
   assert.equal(mod.detectMvWebGLReason('{"name":"enc_lv2d","status":true}', null, null), 'Live2D');
+  assert.equal(mod.detectMvWebGLReason('{"name":"mv3d","status":true,"description":""}', null, null), 'MV3D');
+  assert.equal(mod.detectMvWebGLReason('{"name":"mv3d","status":false}', null, null), null);
   assert.equal(mod.detectMvWebGLReason(null, 'this._renderer = new PIXI.Renderer(options);', null), 'PixiJS v5');
   assert.equal(mod.detectMvWebGLReason(null, null, '/*!\n * pixi.js - v5.3.8\n */'), 'PixiJS v5');
   assert.equal(mod.detectMvWebGLReason('{"name":"YEP_CoreEngine","status":true}', 'new PIXI.CanvasRenderer()', 'pixi.js - v4.5.4'), null);
@@ -1476,6 +1529,10 @@ class __MzTestClass { static ok() { const inner = 1; for (let i = 0; i < 2; i++)
   nwTarget.nw.Window.get().close();
   nwTarget.nw.App.quit();
   assert.equal(closeCalls, 2);
+  assert.equal(nwTarget.process.execPath, 'sdmc:/g/Game.exe', 'the default program name');
+  const langTarget = {};
+  mod.installNodeCompat(langTarget, createMockSwitch({}), 'sdmc:/g/www', 'sdmc:/g/save', undefined, undefined, 'T', 'Game_E.exe');
+  assert.equal(langTarget.process.execPath, 'sdmc:/g/Game_E.exe', 'Start As: the game sees the exe it picks its language by');
 
   // 7) YEP_CoreEngine-style command355 (>360 chars with try/catch) fast-path + EventReSpawn / MKR view-range caches
   let prefabFullCalls = 0;
@@ -4378,7 +4435,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.4.0', 'SW2RPGMGL_VERSION must be bumped to 0.4.0');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.4.1', 'SW2RPGMGL_VERSION must be bumped to 0.4.1');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4468,7 +4525,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.4.0 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.4.1 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4507,7 +4564,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.4.0 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.4.1 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4516,7 +4573,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.4.0 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.4.1 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -7807,6 +7864,35 @@ for (const [engine, filterModes] of [['MV', ['auto', 'nearest', 'bilinear', 'tri
   assert.deepEqual([menu.isOpen(), closed, overlay], [false, 1, [true, false]]);
 }
 console.log('[PASS] Shared Quick Menu (MV & MZ)');
+{
+  // advanced log: opening and closing the Quick Menu is logged (a long frame right after is the menu time)
+  const make = () => mod.createQuickMenu({
+    engine: 'MZ', filterModes: ['auto'], hint: 'h', accent: '#fff', highlight: '#000', runtime: {},
+    host: { getDisplayMode: () => 'fit', setDisplayMode: () => {}, getFilterMode: () => 'auto', setFilterMode: () => {} },
+    input: { setOverlayOpen: () => {}, pollGamepadRaw: () => null },
+    game: { title: 'T', gameDir: 'sdmc:/g', saveDir: 'sdmc:/g/save' },
+  });
+  const lines = [];
+  const origConsole = console.log;
+  const wasAdvanced = mod.isAdvancedLog();
+  try {
+    console.log = (m) => { lines.push(String(m)); };
+    mod.setAdvancedLog(false);
+    const quiet = make();
+    quiet.toggle(); quiet.toggle();
+    assert.equal(lines.filter((l) => l.includes('quick menu')).length, 0, 'basic log: nothing');
+    mod.setAdvancedLog(true);
+    const menu = make();
+    menu.toggle(); menu.toggle();
+    const ql = lines.filter((l) => l.includes('quick menu'));
+    assert.equal(ql.length, 2, 'opened and closed');
+    assert.ok(ql[0].includes('[mz-overlay] quick menu opened') && /quick menu closed after \d+\.\d s/.test(ql[1]));
+  } finally {
+    console.log = origConsole;
+    mod.setAdvancedLog(wasAdvanced);
+  }
+}
+
 
 {
   // A save the game ships in www/save: existsSync finds it, so MZ moves it away before saving (a throw stopped the game)
@@ -7919,4 +8005,708 @@ console.log('[PASS] Hearts the Switch font lacks are drawn as ♥');
   }
   console.log('[PASS] Sprites are packed for drawing exactly like PIXI does');
 }
+// --- Characters the Standard system font lacks: the Switch's Korean / Chinese built-in fonts (glyph-fallback.ts)
+{
+  const makeFont = (ranges) => {  // a font whose cmap (format 4) maps these ranges
+    const segs = [...ranges, [0xffff, 0xffff]];
+    const segX2 = segs.length * 2;
+    const sub = new DataView(new ArrayBuffer(16 + segX2 * 4));
+    sub.setUint16(0, 4); sub.setUint16(2, sub.byteLength); sub.setUint16(6, segX2);
+    segs.forEach(([st, en], k) => {
+      sub.setUint16(14 + k * 2, en);
+      sub.setUint16(16 + segX2 + k * 2, st);
+      sub.setUint16(16 + segX2 * 2 + k * 2, 1);
+    });
+    const head = 12;
+    const font = new DataView(new ArrayBuffer(12 + 16 + head + sub.byteLength));
+    font.setUint32(0, 0x00010000); font.setUint16(4, 1);
+    font.setUint32(12, 0x636d6170); font.setUint32(20, 28); font.setUint32(24, head + sub.byteLength);
+    font.setUint16(28 + 2, 1); font.setUint16(28 + 4, 3); font.setUint16(28 + 6, 1); font.setUint32(28 + 8, head);
+    new Uint8Array(font.buffer, 28 + head).set(new Uint8Array(sub.buffer));
+    return font.buffer;
+  };
+  const sysFonts = { 0: makeFont([[0x20, 0x20], [0x41, 0x5a], [0x25bc, 0x25bc]]), 4: makeFont([[0xac00, 0xd7a3]]), 1: makeFont([[0x4e00, 0x9fff]]) };
+  const requested = [];
+  const added = [];
+  class FakeSet { add(f) { added.push(f.family); return this; } }
+  class FakeFace { constructor(family, data) { this.family = family; this.data = data; } }
+  const prev = { $: globalThis.$, __drNative: globalThis.__drNative, FontFace: globalThis.FontFace, fonts: globalThis.fonts };
+  // the runtime deletes `$` before game code runs: only __drNative has getSystemFont there
+  globalThis.$ = { getSystemFont: () => { throw new Error('$ is gone at runtime'); } };
+  globalThis.__drNative = { getSystemFont: (t) => { requested.push(t); return sysFonts[t] ?? makeFont([]); } };
+  const fontLogs = [];
+  globalThis.FontFace = FakeFace;
+  globalThis.fonts = new FakeSet();
+  try {
+    mod.installGlyphFallback((m) => fontLogs.push(m));
+    mod.resetSystemFonts();
+    assert.equal(mod.systemFamilyFor(0x41), 'system-ui', 'the Standard font has it');
+    assert.deepEqual(requested, [0], 'no other font loaded for a character Standard has');
+    assert.equal(mod.systemFamilyFor(0xc635), 'sw2-system-ko', 'Hangul from the Korean font');
+    assert.equal(mod.systemFamilyFor(0x7b80), 'sw2-system-sc', 'a Simplified Chinese character');
+    assert.equal(mod.systemFamilyFor(0x1ec7), 'system-ui', 'in no font: stays with system-ui');
+    assert.deepEqual(added, ['sw2-system-ko', 'sw2-system-sc', 'sw2-system-scx', 'sw2-system-tc'], 'loaded one by one, as characters need them');
+    assert.deepEqual(requested, [0, 4, 1, 2, 3], 'each built-in font read once');
+    mod.systemFamilyFor(0xc636);
+    assert.equal(requested.length, 5, 'loaded fonts are not read again');
+    assert.ok(fontLogs.some((m) => m.includes("'sw2-system-ko' loaded")), 'loading a built-in font is logged');
+    assert.ok(fontLogs.some((m) => m.includes('U+1EC7')), 'a character no Switch font has is logged');
+    // a PC font the Switch does not have ("Segoe UI Symbol"): drawn with the system font, so its characters count
+    assert.equal(mod.substituteLookalikes('A\u25be', 'segoe ui symbol'), 'A\u25bc', 'small triangle -> the one the system font has');
+    assert.deepEqual(mod.splitByCoverage('A\uc635', 'segoe ui symbol'), [['A', false], ['\uc635', true]], 'Korean from the other fonts');
+    assert.deepEqual(mod.splitByCoverage('A\uc635', 'sans-serif'), [['A', false], ['\uc635', true]], 'generic families too');
+    globalThis.fonts.add(new FakeFace('Own Font', new ArrayBuffer(4)));
+    assert.equal(mod.splitByCoverage('A\uc635', 'own font'), null, 'a known family without a readable table: left alone');
+    assert.deepEqual(mod.fontRunsFor([['A', false], ['\uc635\uc158 \u7b80', true]]),
+      [['A', null], ['\uc635\uc158 ', 'sw2-system-ko'], ['\u7b80', 'sw2-system-sc']]);
+  } finally {
+    Object.assign(globalThis, prev);
+    mod.resetSystemFonts();
+  }
+  console.log('[PASS] Korean / Chinese characters from the Switch built-in fonts');
+}
+
+// --- WOFF2 fonts through the runtime's decoder (woff.ts)
+{
+  const prevNative = globalThis.__drNative;
+  const woff2 = new ArrayBuffer(64);
+  new DataView(woff2).setUint32(0, 0x774f4632);
+  const ttf = new ArrayBuffer(100);
+  new DataView(ttf).setUint32(0, 0x00010000);
+  try {
+    globalThis.__drNative = undefined;
+    assert.equal(mod.hasWoff2Decoder(), false);
+    assert.equal(mod.decodeWoffToSfnt(woff2), null, 'no decoder: not used (the game font falls back)');
+    let got = null;
+    globalThis.__drNative = { woff2Decode: (u8) => { got = u8; return ttf; } };
+    assert.equal(mod.decodeWoffToSfnt(woff2), ttf, 'WOFF2 unpacked by the runtime');
+    assert.ok(got instanceof Uint8Array && got.byteLength === 64);
+    assert.equal(mod.unpackWoffFont(woff2, 'a.woff2'), ttf, 'MV fonts too');
+    globalThis.__drNative = { woff2Decode: () => null };
+    assert.equal(mod.decodeWoffToSfnt(woff2), null, 'a broken file: null');
+    assert.equal(mod.unpackWoffFont(woff2, 'a.woff2'), woff2, 'MV: left as it is');
+  } finally {
+    globalThis.__drNative = prevNative;
+  }
+  console.log('[PASS] WOFF2 fonts through the runtime decoder');
+}
+
+// --- Window size set to the size it has (window-size.ts)
+{
+  const make = () => {
+    function Window() { this._width = 0; this._height = 0; this.rebuilds = 0; }
+    Window.prototype._refreshAllParts = function() { this.rebuilds++; };
+    Object.defineProperty(Window.prototype, 'width', {
+      get: function() { return this._width; },
+      set: function(value) { this._width = value; this._refreshAllParts(); },
+      configurable: true,
+    });
+    Object.defineProperty(Window.prototype, 'height', {
+      get: function() { return this._height; },
+      set: function(value) { this._height = value; this._refreshAllParts(); },
+      configurable: true,
+    });
+    return Window;
+  };
+  const Window = make();
+  const logs = [];
+  assert.equal(mod.installWindowSizeSkip({ Window }, (m) => logs.push(m)), true);
+  const w = new Window();
+  w.width = 400; w.height = 72;
+  assert.equal(w.rebuilds, 2);
+  for (let i = 0; i < 10; i++) { w.width = 400; w.height = 72; }
+  assert.equal(w.rebuilds, 2, 'the same size: no rebuild');
+  w.width = 401;
+  assert.equal(w.rebuilds, 3, 'a new size still rebuilds');
+  assert.equal(w.width, 401);
+  assert.equal(logs.length, 1, 'logged once');
+  // a plugin's own setter stays
+  const Own = make();
+  Object.defineProperty(Own.prototype, 'width', { get() { return this._width; }, set(v) { this._width = v; this._refreshAllParts(); this.extra = true; }, configurable: true });
+  mod.installWindowSizeSkip({ Window: Own });
+  const o = new Own();
+  o.width = 5; o.width = 5;
+  assert.equal(o.rebuilds, 2, 'not the stock setter: left alone');
+  o.height = 3; o.height = 3;
+  assert.equal(o.rebuilds, 3, 'the stock height setter is still replaced');
+  console.log('[PASS] Window size set to the size it has');
+}
+// --- Torch lights on the GPU (torch-lights.ts)
+{
+  // the plugin's own hueShift, for comparison
+  const hexToRgb = (hex) => { const c = hex.replace('#', ''); return [0, 2, 4].map((i) => parseInt(c.substring(i, i + 2), 16)); };
+  const rgbToHsv = (r, g, b) => { r /= 255; g /= 255; b /= 255; const max = Math.max(r, g, b), min = Math.min(r, g, b); let h; const v = max; const d = max - min; const s = max === 0 ? 0 : d / max;
+    if (max === min) h = 0; else { switch (max) { case r: h = (g - b) / d + (g < b ? 6 : 0); break; case g: h = (b - r) / d + 2; break; case b: h = (r - g) / d + 4; break; } h /= 6; } return [h, s, v]; };
+  const hsvToRgb = (h, s, v) => { let r, g, b; const i = Math.floor(h * 6); const f = h * 6 - i; const p = v * (1 - s); const q = v * (1 - f * s); const t = v * (1 - (1 - f) * s);
+    switch (i % 6) { case 0: r = v, g = t, b = p; break; case 1: r = q, g = v, b = p; break; case 2: r = p, g = v, b = t; break; case 3: r = p, g = q, b = v; break; case 4: r = t, g = p, b = v; break; case 5: r = v, g = p, b = q; break; }
+    return [Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)]; };
+  const hueShift = (hex, shift) => { const [h, s, v] = rgbToHsv(...hexToRgb(hex)); const [r, g, b] = hsvToRgb((h + shift * 0.02) % 1, s, v); return (r << 16) | (g << 8) | b; };
+  for (const [hex, sh] of [['#BF804D', 0.3], ['#807468', 0.97], ['#ffaa66', 0], ['#00ff00', 0.5], ['#ff0000', 0.999]]) {
+    assert.equal(mod.torchHueShift(hex, sh), hueShift(hex, sh), `hue shift ${hex} ${sh}`);
+  }
+  assert.equal(mod.readTorchPluginConstants('const PLAYER_LIGHT_RADIUS = 250; const PLAYER_LIGHT_COLOR = "#fff6cc"; const PLAYER_LIGHT_ALPHA = 0.15;'), null, 'not the known plugin: left alone');
+  assert.equal(mod.installTorchLightGpu({ Spriteset_Map: function () {}, PIXI: {} }, { readSync: () => null }, () => {}), false, 'no light plugin: nothing changed');
+  console.log('[PASS] Torch lights on the GPU');
+}
+// --- Fade-in waits for its pictures (fade-wait.ts)
+{
+  function Game_Screen() { this._brightness = 0; this._fadeInDuration = 0; this._pictures = []; }
+  Game_Screen.prototype.startFadeIn = function (d) { this._fadeInDuration = d; };
+  Game_Screen.prototype.updateFadeIn = function () {
+    if (this._fadeInDuration > 0) { const d = this._fadeInDuration; this._brightness = (this._brightness * (d - 1) + 255) / d; this._fadeInDuration--; }
+  };
+  const ready = new Map();
+  const ImageManager = { loadPicture: (n) => ({ isReady: () => ready.get(n) === true, isError: () => ready.get(n) === 'error' }) };
+  const logs = [];
+  assert.equal(mod.installFadeInWait({ Game_Screen, ImageManager }, (m) => logs.push(m)), true);
+  const s = new Game_Screen();
+  s._pictures = [null, { _name: 'Bed' }];
+  s.startFadeIn(24);
+  for (let i = 0; i < 5; i++) s.updateFadeIn();
+  assert.equal(s._brightness, 0, 'stays black while the picture loads');
+  assert.equal(s._fadeInDuration, 24);
+  ready.set('Bed', true);
+  s.updateFadeIn();
+  assert.ok(s._brightness > 0, 'fades in once loaded');
+  assert.equal(logs.length, 1);
+  const s2 = new Game_Screen();
+  s2._pictures = [{ _name: 'Missing' }];
+  s2.startFadeIn(10);
+  for (let i = 0; i < 31; i++) s2.updateFadeIn();
+  assert.ok(s2._brightness > 0, 'gives up after 30 frames');
+  ready.set('Missing', 'error');
+  const s3 = new Game_Screen();
+  s3._pictures = [{ _name: 'Missing' }];
+  s3.startFadeIn(10); s3.updateFadeIn();
+  assert.ok(s3._brightness > 0, 'a failed picture does not hold the fade');
+  assert.equal(Object.keys(s).some((k) => k.startsWith('__dr')), false, 'nothing added to the saved screen');
+  console.log('[PASS] Fade-in waits for its pictures');
+}
+// --- A changed picture keeps the old one until loaded (picture-swap.ts)
+{
+  const state = new Map();
+  const bmp = (n) => ({ n, width: 10, isReady: () => state.get(n) === 'ok', isError: () => state.get(n) === 'err' });
+  const cache = new Map();
+  const ImageManager = { loadPicture: (n) => { if (!cache.has(n)) cache.set(n, bmp(n)); return cache.get(n); } };
+  function Sprite_Picture() { this.bitmap = null; this._pictureName = ''; }
+  Sprite_Picture.prototype.loadBitmap = function () { this.bitmap = ImageManager.loadPicture(this._pictureName); };
+  Sprite_Picture.prototype.update = function () {};
+  assert.equal(mod.installPictureSwapKeep({ Sprite_Picture }), true);
+  const sp = new Sprite_Picture();
+  state.set('A', 'ok');
+  sp._pictureName = 'A'; sp.loadBitmap();
+  assert.equal(sp.bitmap.n, 'A');
+  sp._pictureName = 'B'; sp.loadBitmap();
+  assert.equal(sp.bitmap.n, 'A', 'old picture stays while B loads');
+  sp.update();
+  assert.equal(sp.bitmap.n, 'A');
+  state.set('B', 'ok'); sp.update();
+  assert.equal(sp.bitmap.n, 'B', 'switched once B is ready');
+  sp._pictureName = 'C'; sp.loadBitmap();
+  assert.equal(sp.bitmap.n, 'B');
+  state.set('C', 'err'); sp.update();
+  assert.equal(sp.bitmap.n, 'C', 'a failed file switches like before');
+  state.set('D', undefined);
+  sp._pictureName = 'C2'; state.set('C2', 'ok'); sp.loadBitmap();
+  sp._pictureName = 'D'; sp.loadBitmap();
+  sp._pictureName = ''; sp.bitmap = null; // erased meanwhile
+  state.set('D', 'ok'); sp.update();
+  assert.equal(sp.bitmap, null, 'an erased picture stays erased');
+  console.log('[PASS] A changed picture keeps the old one until loaded');
+}
+// --- Spine models posed every other frame when slow (spine-rate.ts)
+{
+  const Graphics = { frameCount: 0 };
+  let cost = 0;
+  function Spine() { this.time = 0; this.calls = 0; }
+  Spine.prototype.update = function (dt) { this.time += dt; this.calls++; const t = performance.now(); while (performance.now() - t < cost) { /* busy */ } };
+  const logs = [];
+  assert.equal(mod.installSpineHalfRate({ PIXI: { spine: { Spine } }, Graphics }, (m) => logs.push(m)), true);
+  const s = new Spine();
+  for (let i = 0; i < 40; i++) { Graphics.frameCount++; s.update(1 / 60); }
+  assert.equal(s.calls, 40, 'cheap models update every frame');
+  cost = 5;
+  for (let i = 0; i < 60; i++) { Graphics.frameCount++; s.update(1 / 60); }
+  assert.ok(logs.some((l) => l.includes('every other frame')), 'slow model switches');
+  cost = 0;
+  const before = s.calls;
+  for (let i = 0; i < 10; i++) { Graphics.frameCount++; s.update(1 / 60); s.update(0); }
+  assert.ok(s.calls - before < 20, 'some frames skipped');
+  assert.ok(Math.abs(s.time - 110 / 60) < 2 / 60, 'skipped time carried over');
+  console.log('[PASS] Spine models posed every other frame when slow');
+}
+// --- LandlordExpertScenery composite only replaced for the known text (scenery-composite.ts)
+{
+  const src = '(() => {\n    const mix = (a, b, t) => a;\n    function composite(bitmap, edges, placement) {\n    }\n    function prepare(scene) {\n    }\n})();\n';
+  assert.equal(mod.fastSceneryComposite(src, 'js/plugins/LandlordExpertScenery.js'), src, 'other text: unchanged');
+  assert.equal(mod.fastSceneryComposite('x', 'js/plugins/Other.js'), 'x');
+  console.log('[PASS] Scenery composite only for the known plugin text');
+}
+// --- Community Lighting masks at half size (light-mask-half.ts)
+{
+  class Bitmap {
+    constructor(w, h) {
+      this.width = w; this.height = h; this.destroyed = false; this.calls = [];
+      const calls = this.calls;
+      this.context = { setTransform(...a) { calls.push(['set', ...a]); }, resetTransform() { calls.push(['reset']); }, clearRect(...a) { calls.push(['clear', ...a]); } };
+    }
+    clearRect(x, y, w, h) { this.context.clearRect(x, y, w, h); }
+    destroy() { this.destroyed = true; }
+  }
+  function Lightmask() { this._sprites = []; this.children = []; this._createBitmaps(); }
+  Lightmask.prototype._createBitmaps = function () { this._maskBitmaps = { multiply: new Bitmap(1664, 900), additive: new Bitmap(1664, 900) }; };
+  Lightmask.prototype._addSprite = function (x, y, bitmap) { const sp = { bitmap, scale: { x: 1, y: 1, set(a, b) { this.x = a; this.y = b; } } }; this._sprites.push(sp); };
+  function Spriteset_Map() { this.children = []; this.createLowerLayer(); }
+  Spriteset_Map.prototype.createLowerLayer = function () { this.children.push(new Lightmask()); };
+  Spriteset_Map.prototype.update = function () {};
+  const logs = [];
+  assert.equal(mod.installHalfLightMask({ Spriteset_Map, Bitmap }, (m) => logs.push(m)), true);
+  const ss = new Spriteset_Map();
+  ss.update();
+  const lm = ss.children[0];
+  assert.equal(lm._maskBitmaps.multiply.width, 832, 'half width');
+  assert.equal(lm._maskBitmaps.multiply.height, 450);
+  const ctx = lm._maskBitmaps.multiply.context;
+  ctx.setTransform(1, 0, 0, 2, 10, 20);
+  ctx.resetTransform();
+  const sets = lm._maskBitmaps.multiply.calls.filter((c) => c[0] === 'set');
+  assert.deepEqual(sets.slice(-2), [['set', 0.5, 0, 0, 1, 5, 10], ['set', 0.5, 0, 0, 0.5, 0, 0]], 'transforms keep the half scale');
+  lm._maskBitmaps.multiply.clear();
+  assert.deepEqual(lm._maskBitmaps.multiply.calls.at(-1), ['clear', 0, 0, 1664, 900], 'clear covers the full-size area');
+  lm._addSprite(0, 0, lm._maskBitmaps.multiply);
+  assert.equal(lm._sprites.at(-1).scale.x, 2, 'shown at 2x');
+  const lm2 = new Lightmask();
+  assert.equal(lm2._maskBitmaps.additive.width, 832, 'new masks are half size too');
+  assert.equal(logs.length, 1);
+  console.log('[PASS] Community Lighting masks at half size');
+}
+
+// --- No GPU upload for a bitmap redrawn the same (redraw-skip.ts)
+{
+  // like the loader's CanvasNode: the native canvas is surface()
+  class Native { constructor(w, h) { this.width = w; this.height = h; this.pixels = ''; this.gpu = false; } }
+  class Canvas {
+    constructor(w, h) { this._n = new Native(w, h); }
+    surface() { return this._n; }
+    get width() { return this._n.width; } set width(v) { this._n.width = v; }
+    get height() { return this._n.height; } set height(v) { this._n.height = v; }
+  }
+  let uploads = 0;
+  class BaseTexture { constructor(src) { this.resource = { source: src }; } update() { uploads++; return this; } }
+  let renders = 0;
+  class Renderer { render() { renders++; } }
+  const Graphics = { frameCount: 0 };
+  const rt = { Graphics, PIXI: { Renderer, BaseTexture } };
+  const prevNative = globalThis.__drNative;
+  let hashes = 0;
+  globalThis.__drNative = { canvasHash: (c) => { hashes++; if (!(c instanceof Native) || c.gpu) return null; return [...`${c.width}x${c.height}:${c.pixels}`].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) % 1e9, 7); } };
+  try {
+    const logs = [];
+    assert.equal(mod.installRedrawSkip({ PIXI: { Renderer } }), false, 'no BaseTexture: not installed');
+    assert.equal(mod.installRedrawSkip(rt, (m) => logs.push(m)), true);
+    const renderer = new Renderer();
+    const cv = new Canvas(1152, 648);
+    const bt = new BaseTexture(cv);
+    const frame = (t, b = bt, c = cv, updates = 2) => {
+      Graphics.frameCount++;
+      const before = uploads;
+      c._n.pixels = t;
+      for (let i = 0; i < updates; i++) b.update();
+      renderer.render();
+      return uploads - before;
+    };
+    for (let i = 0; i < 3; i++) assert.ok(frame('HP 10') >= 1, 'uploads as usual until the texture is followed');
+    assert.equal(mod.redrawSkipState(bt).followed, true, 'followed after updates in frames in a row');
+    assert.equal(frame('HP 10'), 0, 'the same pixels: no upload');
+    assert.equal(frame('HP 10'), 0);
+    assert.equal(frame('HP 9'), 1, 'other pixels: one upload');
+    assert.equal(frame('HP 9'), 0);
+    assert.equal(mod.redrawSkipState(bt).skips, 3);
+    assert.equal(logs.filter((m) => m.includes('same redraw: 1152x648')).length, 1, 'logged once');
+    cv._n.gpu = true;
+    assert.equal(frame('HP 9'), 1, 'no hash (GPU canvas): uploaded');
+    cv._n.gpu = false;
+    cv.width = 1000;
+    assert.equal(frame('HP 9'), 1, 'resized: other hash, uploaded');
+    bt.destroyed = true;
+    assert.equal(frame('HP 9'), 0, 'destroyed: nothing uploaded');
+    // a texture that changes every frame is let go after GIVE_UP uploads
+    const ac = new Canvas(512, 512);
+    const anim = new BaseTexture(ac);
+    for (let i = 0; i < 3; i++) frame(`f${i}`, anim, ac);
+    assert.equal(mod.redrawSkipState(anim).followed, true);
+    for (let i = 0; i < mod.GIVE_UP; i++) frame(`g${i}`, anim, ac);
+    assert.equal(mod.redrawSkipState(anim).followed, false, 'always different: let go');
+    assert.ok(logs.some((m) => m.includes('512x512 bitmap changes every time')), 'letting go is logged');
+    hashes = 0;
+    assert.equal(frame('same', anim, ac, 1), 1);
+    assert.equal(frame('same', anim, ac, 1), 1);
+    assert.equal(hashes, 0, 'no hashing once let go');
+    const sc = new Canvas(100, 100);
+    const small = new BaseTexture(sc);
+    for (let i = 0; i < 5; i++) frame('x', small, sc);
+    assert.equal(mod.redrawSkipState(small).followed, false, 'small textures are not followed');
+    const img = new BaseTexture({ width: 2000, height: 2000 });
+    for (let i = 0; i < 5; i++) { Graphics.frameCount++; img.update(); }
+    assert.equal(mod.redrawSkipState(img).followed, false, 'images (no canvas) are not followed');
+    assert.ok(renders > 0);
+  } finally {
+    globalThis.__drNative = prevNative;
+  }
+  console.log('[PASS] No GPU upload for a bitmap redrawn the same');
+}
+
+// --- Plugin settings that cost too much on the Switch (plugin-params.ts)
+{
+  const plugins = [
+    { name: 'LL_StandingPicture', status: true, parameters: { catheBootPicture: 'true', other: '1' } },
+    { name: 'LL_StandingPicture', status: false, parameters: {} },
+    { name: 'Other', status: true, parameters: { catheBootPicture: 'true' } },
+  ];
+  const changed = mod.relaxHeavyPluginSettings(plugins);
+  assert.deepEqual(changed, ['LL_StandingPicture: catheBootPicture']);
+  assert.equal(plugins[0].parameters.catheBootPicture, 'false');
+  assert.equal(plugins[0].parameters.other, '1', 'other settings stay');
+  assert.deepEqual(plugins[1].parameters, {}, 'disabled plugins stay');
+  assert.equal(plugins[2].parameters.catheBootPicture, 'true', 'other plugins stay');
+  const noParam = [{ name: 'LL_StandingPicture', status: true, parameters: {} }];
+  mod.relaxHeavyPluginSettings(noParam);
+  assert.equal(noParam[0].parameters.catheBootPicture, 'false', 'the default (on) is turned off too');
+  const newer = [{ name: 'LL_StandingPicture', status: true, parameters: { catheBootPicture: 'false', bootCachePictures: 'true' } }];
+  assert.deepEqual(mod.relaxHeavyPluginSettings(newer), ['LL_StandingPicture: bootCachePictures'], 'the newer name');
+  assert.equal(newer[0].parameters.bootCachePictures, 'false');
+  console.log('[PASS] LL_StandingPicture pictures loaded when first shown');
+}
+
+// --- MV: small image folders stay cached across ImageManager.clear (mv-image-keep.ts)
+{
+  class ImageCache { constructor() { this._items = {}; } get(k) { return this._items[k]?.bitmap ?? null; } add(k, b) { this._items[k] = { bitmap: b, key: k }; } }
+  const bm = (ready = true) => ({ isReady: () => ready, isError: () => false });
+  const IM = {
+    _imageCache: new ImageCache(),
+    loadNormalBitmap() {},
+    clear() { this._imageCache = new ImageCache(); },
+  };
+  const logs = [];
+  assert.equal(mod.installMvImageKeep(IM, (m) => logs.push(m)), false, 'needs the runtime object');
+  assert.equal(mod.installMvImageKeep({ ImageManager: IM }, (m) => logs.push(m)), true);
+  const skin = bm(), face = bm(), pic = bm(), loading = bm(false);
+  IM._imageCache.add('img/system/Window.png:0', skin);
+  IM._imageCache._items['img/system/Window.png:0'].reservationId = 7;
+  IM._imageCache.add('img/faces/Actor1.png:0', face);
+  IM._imageCache.add('img/pictures/Big.png:0', pic);
+  IM._imageCache.add('img/characters/Walk.png:0', loading);
+  IM.clear();
+  assert.equal(IM._imageCache.get('img/system/Window.png:0'), skin, 'the window skin stays');
+  assert.equal(IM._imageCache._items['img/system/Window.png:0'].reservationId, 7, 'with its reservation');
+  assert.equal(IM._imageCache.get('img/faces/Actor1.png:0'), face);
+  assert.equal(IM._imageCache.get('img/pictures/Big.png:0'), null, 'pictures are dropped like before');
+  assert.equal(IM._imageCache.get('img/characters/Walk.png:0'), null, 'one still loading is dropped');
+  assert.equal(logs.length, 1);
+  console.log('[PASS] MV: window skins and sprite sheets stay cached across ImageManager.clear');
+}
+
+// --- Canvas helpers a plugin adds reach the OffscreenCanvas contexts too (browser-host.ts)
+{
+  class C2D {}
+  class Off {}
+  C2D.prototype.radialGradient = function () { return 'drawn'; };
+  Off.prototype.fillRect = function () {};
+  const rt = { CanvasRenderingContext2D: C2D, OffscreenCanvasRenderingContext2D: Off };
+  mod.syncCanvas2DPluginPrototypes(rt);
+  assert.equal(new Off().radialGradient(), 'drawn', 'OcRam_Lights: ctx.radialGradient on a bitmap context');
+  console.log('[PASS] Plugin canvas helpers reach OffscreenCanvas contexts');
+}
+
+// --- A game's own 111_InputForm (xoForm) is kept; the standard one is replaced (mv-compat.ts)
+{
+  const prep = mod.createScriptPreparer();
+  assert.equal(prep('js/plugins/111_InputForm.js', '(function(){ /* standard */ })();'), null, 'the standard plugin is skipped');
+  assert.notEqual(prep('js/plugins/111_InputForm.js', '(function(){ window.xoForm = []; })();'), null, 'the game\'s own form runs');
+  assert.equal(mod.createScriptPreparer(['111_InputForm'])('js/plugins/111_InputForm.js', 'window.xoForm = [];'), null, 'skipPlugins still wins');
+  console.log('[PASS] A game\'s own 111_InputForm is kept');
+}
+
+// --- Map refresh for a variable that changes every frame (map-refresh.ts)
+{
+  let refreshes = 0;
+  let needs = false;
+  class Game_Map { requestRefresh() { needs = true; } refresh() { refreshes++; } update() { if (needs) { needs = false; this.refresh(); } } }
+  class Game_Variables { setValue(id, v) { this._v = v; this.onChange(); } }
+  Game_Variables.prototype.onChange = function() { $gameMap.requestRefresh(); };
+  const rt = { Game_Map, Game_Variables, Graphics: { frameCount: 0 }, $dataMap: { events: [null, { pages: [{ conditions: { variableValid: true, variableId: 7 } }] }] },
+    $dataSystem: { variables: [] } };
+  rt.$gameMap = new Game_Map();
+  const logs = [];
+  assert.ok(mod.installMapRefreshThrottle(rt, (m) => logs.push(m)));
+  assert.ok(!mod.installMapRefreshThrottle(rt), 'only once');
+  const vars = new Game_Variables();
+  const run = (frames, ids) => { const r0 = refreshes; for (let f = 0; f < frames; f++) { rt.Graphics.frameCount++; for (const id of ids) vars.setValue(id, f); rt.$gameMap.update(); } return refreshes - r0; };
+  assert.equal(run(mod.HOT_STREAK - 1, [22]), mod.HOT_STREAK - 1, 'refreshed every frame until the variable proves to change every frame');
+  const later = run(100, [22]);
+  assert.ok(later >= 9 && later <= 11, `then about every ${mod.REFRESH_EVERY} frames (got ${later} in 100)`);
+  assert.equal(run(40, [7]), 40, 'a variable in a page condition always refreshes');
+  assert.equal(run(1, [22, 3]), 1, 'another variable refreshes at once (and counts for the pending one)');
+  assert.match(logs[0], /variable 22 changes every frame/);
+  // a plugin's own onChange: not touched
+  class GV2 { setValue() {} }
+  GV2.prototype.onChange = function() { $gameMap.requestRefresh(); someOtherThing(); };
+  assert.equal(mod.installMapRefreshThrottle({ Game_Map, Game_Variables: GV2 }), false);
+  console.log('[PASS] Map refresh for a variable that changes every frame');
+}
+
+// --- make-ftp-safe-pack.bat is make-ftp-safe.bat under another name (the name switches packing on)
+{
+  const a = readFileSync(resolve(loaderDir, '..', 'make-ftp-safe.bat'));
+  const b = readFileSync(resolve(loaderDir, '..', 'make-ftp-safe-pack.bat'));
+  assert.ok(a.equals(b), 'make-ftp-safe-pack.bat must be an identical copy of make-ftp-safe.bat');
+  console.log('[PASS] make-ftp-safe-pack.bat = make-ftp-safe.bat');
+}
+
+// --- MV preload burst pacing (mv-preload-pace.ts)
+{
+  let requested = [];
+  let truncates = 0;
+  class ImageCache {
+    constructor() { this._items = {}; }
+    get(k) { return this._items[k]?.bitmap ?? null; }
+    add(k, b) { this._items[k] = { key: k, bitmap: b }; this._truncateCache(); }
+    reserve(k, b, id) { if (!this._items[k]) this._items[k] = { key: k, bitmap: b }; this._items[k].reservationId = id; }
+    _truncateCache() { truncates++; }
+    isReady() { return Object.values(this._items).every((it) => it.bitmap.isReady()); }
+  }
+  class Bitmap {
+    constructor() { this._loadingState = 'none'; this._url = ''; this._loadListeners = []; }
+    static load(url) {
+      const b = new Bitmap();
+      b._decodeAfterRequest = true;
+      b._requestImage(url);
+      return b;
+    }
+    _requestImage(url) { this._url = url; this._loadingState = 'requesting'; requested.push(url); }
+    _onLoad() { this._loadingState = 'loaded'; }
+    _onError() { this._loadingState = 'error'; }
+    decode() { if (this._loadingState === 'pending') this._requestImage(this._url); }
+    addLoadListener(fn) { this._loadListeners.push(fn); }
+    isReady() { return this._loadingState === 'loaded'; }
+  }
+  const cache = new ImageCache();
+  const IM = {
+    _imageCache: cache,
+    _generateCacheKey(path, hue) { return `${path}:${hue}`; },
+    loadNormalBitmap(path, hue) {
+      const k = this._generateCacheKey(path, hue);
+      let b = this._imageCache.get(k);
+      if (!b) { b = Bitmap.load(path); this._imageCache.add(k, b); }
+      else if (!b.isReady()) { b.decode(); }
+      return b;
+    },
+    reserveNormalBitmap(path, hue, id) {
+      const b = this.loadNormalBitmap(path, hue);
+      this._imageCache.reserve(this._generateCacheKey(path, hue), b, id);
+      return b;
+    },
+    clear() { this._imageCache = new ImageCache(); },
+    isReady() { return this._imageCache.isReady(); },
+  };
+  const rt = {
+    ImageManager: IM,
+    ImageCache,
+    Bitmap,
+    Graphics: { frameCount: 10 },
+    SceneManager: { _sceneStarted: true, updateMain() {} },
+  };
+  const logs = [];
+  assert.ok(mod.installMvPreloadPace(rt, (m) => logs.push(m)));
+  assert.ok(!mod.installMvPreloadPace(rt), 'only once');
+  // Burst of 20 uncached reservations in one frame: first BURST_THRESHOLD start immediately, rest queued
+  const bmps = [];
+  for (let i = 0; i < 20; i++) bmps.push(IM.reserveNormalBitmap(`img/pictures/p${i}.png`, 0, 1));
+  assert.equal(requested.length, mod.BURST_THRESHOLD, 'only first BURST_THRESHOLD start immediately');
+  assert.equal(IM.__drPreloadPaceState().queued, 20 - mod.BURST_THRESHOLD, 'remaining queued');
+  assert.equal(truncates, mod.BURST_THRESHOLD, '_truncateCache throttled during burst');
+  assert.match(logs[0], /MV preload bursts paced/);
+  // Queued speculative preloads must NOT block ImageManager.isReady() once the non-queued ones finish
+  for (let i = 0; i < mod.BURST_THRESHOLD; i++) bmps[i]._onLoad();
+  assert.equal(IM.isReady(), true, 'queued speculative preloads do not stall ImageManager.isReady()');
+  // Immediate promotion when actually loaded outside reserveNormalBitmap
+  const promoIdx = 15;
+  IM.loadNormalBitmap(`img/pictures/p${promoIdx}.png`, 0);
+  assert.ok(requested.includes(`img/pictures/p${promoIdx}.png`), 'promoted immediately on real load');
+  // Frame drain starts at most MAX_IN_FLIGHT
+  rt.SceneManager.updateMain();
+  assert.equal(IM.__drPreloadPaceState().inFlight, mod.MAX_IN_FLIGHT);
+  assert.equal(truncates, mod.BURST_THRESHOLD + 1, 'deferred _truncateCache ran once on next frame');
+  // In-flight background preloads must STILL not block ImageManager.isReady() (e.g. CG Show Picture waitMode)
+  bmps[promoIdx]._onLoad();
+  assert.equal(IM.isReady(), true, 'in-flight background preloads do not stall ImageManager.isReady()');
+  // Promoting an already in-flight background preload makes ImageManager.isReady() wait for THAT specific image
+  IM.loadNormalBitmap(`img/pictures/p${mod.BURST_THRESHOLD}.png`, 0);
+  assert.equal(IM.isReady(), false, 'promoted in-flight bitmap DOES block ImageManager.isReady() until loaded');
+  bmps[mod.BURST_THRESHOLD]._onLoad();
+  assert.equal(IM.isReady(), true, 'ready again once promoted bitmap finishes');
+  // ImageManager.clear() drops remaining queued preloads
+  IM.clear();
+  assert.equal(IM.__drPreloadPaceState().queued, 0, 'clear() drops stale queued preloads');
+  console.log('[PASS] MV preload burst pacing (mv-preload-pace.ts)');
+}
+
+// --- MZ identity ColorMatrixFilter auto-bypass (filter-bypass.ts)
+{
+  const idMat = [1,0,0,0,0, 0,1,0,0,0, 0,0,1,0,0, 0,0,0,1,0];
+  class ColorMatrixFilter {
+    constructor() {
+      this.enabled = true;
+      this.uniforms = { m: idMat.slice(), uAlpha: 1 };
+    }
+    get matrix() { return this.uniforms.m; }
+    set matrix(v) { this.uniforms.m = v; }
+    get alpha() { return this.uniforms.uAlpha; }
+    set alpha(v) { this.uniforms.uAlpha = v; }
+    _loadMatrix(m) { this.uniforms.m = m.slice(); }
+    brightness(b) { this._loadMatrix([b,0,0,0,0, 0,b,0,0,0, 0,0,b,0,0, 0,0,0,1,0]); }
+    reset() { this._loadMatrix(idMat); }
+  }
+  class Container {
+    constructor() { this.filters = null; }
+    renderAdvanced() {}
+  }
+  const rt = { PIXI: { filters: { ColorMatrixFilter }, Container } };
+  const logs = [];
+  assert.ok(mod.installColorMatrixBypass(rt, (m) => logs.push(m)));
+  assert.ok(!mod.installColorMatrixBypass(rt), 'only once');
+  const f = new ColorMatrixFilter();
+  const c = new Container();
+  c.filters = [f];
+  assert.equal(f.enabled, true, 'starts enabled before first renderAdvanced or mutation');
+  c.renderAdvanced({});
+  assert.equal(f.enabled, false, 'auto-disabled on first render when identity');
+  assert.match(logs[0], /identity ColorMatrixFilter bypassed/);
+  f.brightness(0.4);
+  assert.equal(f.enabled, true, 're-enabled when brightness becomes non-identity');
+  f.brightness(1.0);
+  assert.equal(f.enabled, false, 'auto-disabled again when brightness returns to 1.0');
+  // Explicit user disable must be preserved when matrix changes
+  f.brightness(0.5);
+  f.enabled = false;
+  f.brightness(0.3);
+  assert.equal(f.enabled, false, 'explicitly disabled filter stays disabled');
+  console.log('[PASS] MZ identity ColorMatrixFilter auto-bypass (filter-bypass.ts)');
+}
+
+// --- MZ Window_CustomHUD unchanged periodic redraw skip (hud-refresh-skip.ts)
+{
+  let refreshes = 0;
+  let vars = { 5: 1, 8: 0 };
+  let sws = { 6: false };
+  class Window_CustomHUD {
+    constructor() { this._elements = []; this._timer = 0; }
+    drawCustomHStatus() {}
+    refresh() { refreshes++; this.drawCustomHStatus(); }
+    updateContent() { this.refresh(); }
+  }
+  class Scene_Map {
+    createCustomHUD() { this._customHudWindow = new Window_CustomHUD(); }
+  }
+  const rt = {
+    Scene_Map,
+    $gameVariables: { value(id) { return vars[id] ?? 0; } },
+    $gameSwitches: { value(id) { return Boolean(sws[id]); } },
+    $dataSystem: { locale: 'zh-CN' },
+    ImageManager: { loadPicture() { return { isReady: () => true }; } },
+  };
+  const logs = [];
+  assert.ok(mod.installHudRefreshSkip(rt, (m) => logs.push(m)));
+  const scene = new Scene_Map();
+  scene.createCustomHUD();
+  const win = scene._customHudWindow;
+  win.updateContent();
+  assert.equal(refreshes, 1, 'first refresh runs');
+  win.updateContent();
+  win.updateContent();
+  assert.equal(refreshes, 1, 'unchanged periodic refreshes are skipped');
+  assert.match(logs[0], /Window_CustomHUD: unchanged periodic redraws skipped/);
+  vars[8] = 2; // lustLevel changed
+  win.updateContent();
+  assert.equal(refreshes, 2, 'refreshes immediately when a variable changes');
+  sws[6] = true; // night switched on
+  win.updateContent();
+  assert.equal(refreshes, 3, 'refreshes immediately when day/night switch changes');
+  win.refresh();
+  assert.equal(refreshes, 4, 'direct refresh() outside updateContent() always runs');
+  // HUD texts use the plugin's own codes ({V12}, {V13:pad3}, {S20?a:b}) and drawTextEx's \V[n]: all watched
+  const win2 = new Window_CustomHUD();
+  win2._elements = [{ Content: 'Gold {V12} / {V13:pad3}' }, { Content: '{S20?Open:Closed}' }, { Content: 'x \\V[14]' }];
+  Object.setPrototypeOf(win2, Window_CustomHUD.prototype);
+  const before = refreshes;
+  win2.updateContent(); win2.updateContent();
+  assert.equal(refreshes, before + 1, 'second unchanged refresh skipped');
+  for (const [k, set] of [[12, () => { vars[12] = 7; }], [13, () => { vars[13] = 8; }], [20, () => { sws[20] = true; }], [14, () => { vars[14] = 9; }]]) {
+    const n = refreshes;
+    set();
+    win2.updateContent();
+    assert.equal(refreshes, n + 1, `a change of ${k} shown in a HUD text redraws it`);
+  }
+  const win3 = new Window_CustomHUD();
+  win3._elements = [{ Content: 'Leader \\N[1]' }];
+  const n3 = refreshes;
+  win3.updateContent(); win3.updateContent();
+  assert.equal(refreshes, n3 + 2, 'texts with names are never skipped');
+  console.log('[PASS] MZ Window_CustomHUD unchanged periodic redraw skip (hud-refresh-skip.ts)');
+}
+
+// --- MZ DCP_MapUI drawDcpHud unchanged redraw skip (hud-refresh-skip.ts)
+{
+  let draws = 0;
+  let gold = 100;
+  let clock = '08:00';
+  let arousal = 10;
+  class Scene_Map {
+    constructor() { this._dcpHud = { bitmap: {} }; }
+    drawDcpHud() { draws++; }
+  }
+  const rt = {
+    Scene_Map,
+    DCPNative: {
+      active: () => true,
+      ACTORS: { hero: 1, heroine: 2 },
+      itemCount: () => 3,
+      itemLimit: () => 10,
+      model: {
+        get noelArousal() { return arousal; },
+        heroes: [],
+        state: {
+          revision: 1, turn: 1, day: 1, headerNoelAdjacent: false,
+          hero: { name: 'Hero', hp: 50, maxHp: 50 },
+          heroine: { name: 'Noel', hp: 40, maxHp: 40, status: 'active' },
+          noelStatus: { depravity: 0 },
+        },
+      },
+    },
+    DCPDailyLife: { isSleepFastForwarding: () => false, displayedDay: () => 1, clockText: () => clock },
+    DCPMapUI: { headerFace: () => ({ bitmap: { isReady: () => true } }) },
+    $gameActors: { actor: () => ({ level: 5, mp: 20, mmp: 20, tp: 0 }) },
+    $gameParty: { gold: () => gold },
+  };
+  const logs = [];
+  assert.ok(mod.installHudRefreshSkip(rt, (m) => logs.push(m)));
+  const scene = new Scene_Map();
+  scene.drawDcpHud();
+  scene.drawDcpHud();
+  scene.drawDcpHud();
+  assert.equal(draws, 1, 'unchanged drawDcpHud skipped');
+  assert.match(logs[0], /DCP_MapUI: unchanged drawDcpHud redraws skipped/);
+  clock = '08:05';
+  scene.drawDcpHud();
+  assert.equal(draws, 2, 'redraws immediately when clock changes');
+  gold = 150;
+  scene.drawDcpHud();
+  assert.equal(draws, 3, 'redraws immediately when gold changes');
+  arousal = 20;
+  scene.drawDcpHud();
+  scene.drawDcpHud();
+  assert.equal(draws, 5, 'keeps animating during arousal/depravity meter gain window');
+  console.log('[PASS] MZ DCP_MapUI drawDcpHud unchanged redraw skip (hud-refresh-skip.ts)');
+}
+
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

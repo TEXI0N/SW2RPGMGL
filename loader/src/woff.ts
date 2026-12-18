@@ -4,6 +4,22 @@
  * Passes valid raw TTF/OTF/TTC files through unchanged; returns `null` for unsupported
  * formats (such as `.woff2` Brotli) so we never register a broken tofu-box font face.
  */
+/** True when the runtime can unpack .woff2 fonts (__drNative.woff2Decode: Brotli + Google's woff2 decoder). */
+export function hasWoff2Decoder(): boolean {
+  return typeof (globalThis as any).__drNative?.woff2Decode === 'function';
+}
+
+/** A .woff2 font as TTF/OTF, or null (no decoder in the runtime, or a broken file). */
+export function decodeWoff2(raw: ArrayBuffer): ArrayBuffer | null {
+  if (!hasWoff2Decoder() || raw.byteLength < 48 || new DataView(raw).getUint32(0, false) !== 0x774f4632) return null;
+  try {
+    const out = (globalThis as any).__drNative.woff2Decode(new Uint8Array(raw));
+    return out instanceof ArrayBuffer && out.byteLength > 12 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
 export function decodeWoffToSfnt(
   raw: ArrayBuffer,
   inflate?: (data: Uint8Array) => Uint8Array,
@@ -21,6 +37,9 @@ export function decodeWoffToSfnt(
   ) {
     return raw;
   }
+
+  // WOFF 2.0 ('wOF2'): native decoder
+  if (sig === 0x774f4632) return decodeWoff2(raw);
 
   // WOFF 1.0 ('wOFF' = 0x774F4646)
   if (sig !== 0x774f4646 || raw.byteLength < 44) return null;

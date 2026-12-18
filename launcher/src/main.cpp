@@ -48,7 +48,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.4.0"
+#define SW2RPGMGL_VERSION "0.4.1"
 #endif
 
 namespace {
@@ -1009,7 +1009,7 @@ ImageRGBA loadGameIconRaw(const std::string& path) {
 // ============================================================================
 // Game Discovery & Metadata (Exact Parity with loader/src/games.ts)
 // ============================================================================
-enum class GameEngine { MV, MZ, VXAce, VX, XP, Wolf, EasyRPG };  // new ones at the end: launcher.json keeps the numbers
+enum class GameEngine { MV, MZ, VXAce, VX, XP, Wolf, EasyRPG, Packed, Unsupported };  // Packed: a .sw2zip, unpacked on first start  // new ones at the end: launcher.json keeps the numbers
 
 struct GameEntry {
     std::string id;
@@ -1027,6 +1027,9 @@ struct GameEntry {
     long long lastPlayed = 0;  // 0 = never started from the launcher
     bool hidden = false;       // hidden from the list (shown with ZL)
     std::string baseTitle;     // the name without the one set in sw2rpgmgl.json
+    std::vector<std::string> packParts;  // Packed: the archive files (part order)
+    uint64_t packBytes = 0;              // Packed: their size
+    std::string unsupportedWhy;          // Unsupported: why it cannot run (shown in the list)
 
     // Lazily decoded icon cache
     bool iconAttempted = false;
@@ -1048,6 +1051,8 @@ const char* engineBadgeLabel(GameEngine e) {
         case GameEngine::XP: return "XP";
         case GameEngine::Wolf: return "WOLF";
         case GameEngine::EasyRPG: return "2000/03";
+        case GameEngine::Packed: return "PACKED";
+        case GameEngine::Unsupported: return "N/A";
     }
     return "MV";
 }
@@ -1061,6 +1066,8 @@ const char* engineFullLabel(GameEngine e) {
         case GameEngine::XP: return "RPG Maker XP (mkxp-z)";
         case GameEngine::Wolf: return "WOLF RPG Editor (Woditor ARM64)";
         case GameEngine::EasyRPG: return "RPG Maker 2000 / 2003 (EasyRPG)";
+        case GameEngine::Packed: return "Packed game (unpacked on first start)";
+        case GameEngine::Unsupported: return "Not supported";
     }
     return "RPG Maker MV";
 }
@@ -1074,6 +1081,8 @@ std::pair<Color, Color> engineBadgeColor(GameEngine e) {
         case GameEngine::XP:    return {hexColor(0x28543a), hexColor(0x9ef5be)};
         case GameEngine::Wolf:  return {hexColor(0x4a3319), hexColor(0xffcf87)};
         case GameEngine::EasyRPG: return {hexColor(0x5a2430), hexColor(0xffb3c1)};
+        case GameEngine::Packed: return {hexColor(0x33384a), hexColor(0xd0d6e6)};
+        case GameEngine::Unsupported: return {hexColor(0x3a2a2e), hexColor(0x9c8a90)};
     }
     return {hexColor(0x23386b), hexColor(0x9ec5ff)};
 }
@@ -1472,6 +1481,25 @@ bool tryInspectFolder(const std::string& id, const std::string& folderName,
 // the launch wait for the rest of the SD card.
 std::atomic<bool> g_cancelScan{false};
 
+// Games that are made for a PC but cannot run here, listed so they do not just go missing. Now: NW.js games whose
+// code is a compiled V8 snapshot (index.html loads game.bin with evalNWBin): there is no script to run.
+bool inspectUnsupported(const std::string& id, const std::string& folderName, const std::string& dir, GameEntry& out) {
+    const std::string html = readTextFile(dir + "/index.html", 64 * 1024);
+    if (html.find("evalNWBin") == std::string::npos) return false;
+    out = GameEntry {};
+    out.id = id;
+    out.folderName = folderName;
+    out.gameDir = dir;
+    out.engine = GameEngine::Unsupported;
+    std::string title;
+    const size_t t0 = html.find("<title>");
+    const size_t t1 = t0 == std::string::npos ? t0 : html.find("</title>", t0);
+    if (t1 != std::string::npos) title = html.substr(t0 + 7, t1 - t0 - 7);
+    out.title = out.baseTitle = title.empty() ? folderName : title;
+    out.unsupportedWhy = "compiled NW.js game code (game.bin): nothing this engine can run";
+    return true;
+}
+
 void scanGamesRoot(const std::string& rootDir, const std::string& idPrefix, std::vector<GameEntry>& games) {
     if (!isDir(rootDir)) return;
     for (const auto& ent : listDirEntries(rootDir)) {
@@ -1481,12 +1509,18 @@ void scanGamesRoot(const std::string& rootDir, const std::string& idPrefix, std:
         if (name.empty() || name[0] == '.') continue;
         std::string lower = toLower(name);
         if (IGNORED_DIRS.count(lower)) continue;
+        if (lower.size() > 10 && lower.compare(lower.size() - 10, 10, ".unpacking") == 0) continue;  // GameUnpacker's
         std::string dir = rootDir + "/" + name;
 
         std::string fullId = idPrefix.empty() ? name : (idPrefix + "/" + name);
         GameEntry g;
         if (tryInspectFolder(fullId, name, dir, g)) {
             logMsg("[games] + '%s' [%s] (%s)", g.title.c_str(), engineBadgeLabel(g.engine), g.gameDir.c_str());
+            games.push_back(std::move(g));
+            continue;
+        }
+        if (inspectUnsupported(fullId, name, dir, g)) {
+            logMsg("[games] + '%s' [not supported: %s] (%s)", g.title.c_str(), g.unsupportedWhy.c_str(), dir.c_str());
             games.push_back(std::move(g));
             continue;
         }
@@ -1507,10 +1541,74 @@ void scanGamesRoot(const std::string& rootDir, const std::string& idPrefix, std:
     }
 }
 
+// ---- Packed games: <Game>.sw2zip (or <Game>.part1.sw2zip, .part2...) in games/, made by make-ftp-safe-pack.bat ----
+struct PackedGame {
+    std::string name;                // folder name of the game
+    std::vector<std::string> parts;  // archive files, in part order
+    uint64_t archiveBytes = 0;
+};
+
+std::vector<PackedGame> findPackedGames(const std::string& launcherDir) {
+    std::map<std::string, std::map<int, std::string>> byName;
+    std::map<std::string, uint64_t> bytes;
+    const std::string dir = launcherDir + "/games";
+    for (const auto& e : listDirEntries(dir)) {
+        if (e.isDir || e.name.empty() || e.name[0] == '.') continue;
+        const std::string low = toLower(e.name);
+        const std::string ext = ".sw2zip";
+        if (low.size() <= ext.size() || low.compare(low.size() - ext.size(), ext.size(), ext) != 0) continue;
+        std::string base = e.name.substr(0, e.name.size() - ext.size());
+        int part = 0;
+        const size_t dot = toLower(base).rfind(".part");
+        if (dot != std::string::npos && dot + 5 < base.size() &&
+            base.find_first_not_of("0123456789", dot + 5) == std::string::npos) {
+            part = std::atoi(base.c_str() + dot + 5);
+            base = base.substr(0, dot);
+        }
+        if (base.empty()) continue;
+        byName[base][part] = dir + "/" + e.name;
+        uint64_t sz = e.size;
+        if (sz == 0) {
+            struct stat st {};
+            if (stat((dir + "/" + e.name).c_str(), &st) == 0) sz = static_cast<uint64_t>(st.st_size);
+        }
+        bytes[base] += sz;
+    }
+    std::vector<PackedGame> out;
+    for (auto& kv : byName) {
+        PackedGame p;
+        p.name = kv.first;
+        for (auto& part : kv.second) p.parts.push_back(part.second);
+        p.archiveBytes = bytes[kv.first];
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+
 std::vector<GameEntry> discoverGames(const std::string& launcherDir) {
     std::vector<GameEntry> games;
     // Primary location: <launcherDir>/games/
     scanGamesRoot(launcherDir + "/games", "games", games);
+    // Packed games are in the list too (unpacked when first started), unless their folder is there already
+    for (PackedGame& p : findPackedGames(launcherDir)) {
+        if (g_cancelScan) break;
+        const std::string dir = launcherDir + "/games/" + p.name;
+        if (isDir(dir)) {
+            logMsg("[games] %s.sw2zip skipped: the folder games/%s exists already", p.name.c_str(), p.name.c_str());
+            continue;
+        }
+        GameEntry g;
+        g.id = "games/" + p.name;
+        g.folderName = p.name;
+        g.title = g.baseTitle = p.name;
+        g.engine = GameEngine::Packed;
+        g.gameDir = dir;
+        g.packParts = std::move(p.parts);
+        g.packBytes = p.archiveBytes;
+        logMsg("[games] + '%s' [PACKED] (%zu part(s), %llu MB)", g.title.c_str(), g.packParts.size(),
+               (unsigned long long)(g.packBytes >> 20));
+        games.push_back(std::move(g));
+    }
     // Backwards-compatible fallback: games directly in <launcherDir>/
     scanGamesRoot(launcherDir, "", games);
 
@@ -1588,7 +1686,7 @@ bool sameGames(const std::vector<GameEntry>& a, const std::vector<GameEntry>& b)
         if (o.title != g.title || o.baseTitle != g.baseTitle || o.engine != g.engine || o.gameDir != g.gameDir ||
             o.wwwRoot != g.wwwRoot || o.saveDir != g.saveDir || o.iconPath != g.iconPath ||
             o.pluginCount != g.pluginCount || o.saveCount != g.saveCount || o.encrypted != g.encrypted ||
-            o.folderName != g.folderName)
+            o.folderName != g.folderName || o.packParts != g.packParts || o.packBytes != g.packBytes)
             return false;
     }
     return true;
@@ -1925,7 +2023,10 @@ bool loadGameCache(const std::string& launcherDir, std::vector<GameEntry>& games
 void saveGameCache(const std::string& launcherDir, const std::vector<GameEntry>& games) {
     loadLauncherStore(launcherDir);
     g_store.cache.clear();
-    for (const auto& g : games) g_store.cache.push_back(scanDetailsOnly(g));
+    for (const auto& g : games) {
+        if (g.engine == GameEngine::Packed || g.engine == GameEngine::Unsupported) continue;  // found again by every scan
+        g_store.cache.push_back(scanDetailsOnly(g));
+    }
     g_store.hasCache = !g_store.cache.empty();
     writeLauncherStore(launcherDir);
 }
@@ -1940,7 +2041,8 @@ void applyGameHistory(const std::string& launcherDir, std::map<std::string, Game
         if (it == hist.end()) {
             GameHistory h;
             struct stat st {};
-            if (stat(g.gameDir.c_str(), &st) == 0 && st.st_mtime > 946684800 && st.st_mtime <= now) {
+            const std::string dated = g.packParts.empty() ? g.gameDir : g.packParts.front();
+            if (stat(dated.c_str(), &st) == 0 && st.st_mtime > 946684800 && st.st_mtime <= now) {
                 h.firstSeen = static_cast<long long>(st.st_mtime);
             } else {
                 h.firstSeen = now;
@@ -1965,6 +2067,8 @@ int engineSortRank(GameEngine e) {
         case GameEngine::MV: return 4;
         case GameEngine::MZ: return 5;
         case GameEngine::Wolf: return 6;
+        case GameEngine::Packed: return 7;
+        case GameEngine::Unsupported: return 8;
     }
     return 7;
 }
@@ -2101,7 +2205,11 @@ std::vector<SettingDef> controlDefs() {
     return d;
 }
 
-std::vector<SettingDef> settingDefsFor(GameEngine e) {
+// Game*.exe besides Game.exe in an MV / MZ game folder (games that pick their language by the name of the exe
+// they were started as: Game_E.exe = English). Kept here: SettingChoice holds plain pointers.
+std::vector<std::string> g_startAsExes;
+
+std::vector<SettingDef> settingDefsFor(GameEngine e, const std::string& gameDir = "") {
     std::vector<SettingDef> d;
     d.push_back({SettingDef::Text, "Name", "title", {}});
     // EasyRPG (2000 / 2003) does not read sw2rpgmgl.json's controls and log setting yet: only the name
@@ -2134,6 +2242,22 @@ std::vector<SettingDef> settingDefsFor(GameEngine e) {
                       {"mouse-joycon", "Mouse (Joy-Con)", false}}});
         d.push_back({SettingDef::Choice, "Mouse Pointer", "pointer",
                      {{nullptr, "Default (Shown)", false}, {"shown", "Shown", false}, {"hidden", "Hidden", false}}});
+        // "exe": the name the game sees as the program it runs in (process.execPath), loader/src/node-compat.ts
+        g_startAsExes.clear();
+        if (!gameDir.empty()) {
+            for (const auto& ent : listDirEntries(gameDir)) {
+                const std::string l = toLower(ent.name);
+                if (ent.isDir || l == "game.exe" || l.size() < 9 || l.compare(0, 4, "game") != 0 ||
+                    !endsWithIgnoreCase(l, ".exe")) continue;
+                g_startAsExes.push_back(ent.name);
+            }
+            std::sort(g_startAsExes.begin(), g_startAsExes.end());
+        }
+        if (!g_startAsExes.empty()) {
+            SettingDef sd {SettingDef::Choice, "Start As", "exe", {{nullptr, "Default (Game.exe)", false}}};
+            for (const auto& n : g_startAsExes) sd.choices.push_back({n.c_str(), n.c_str(), false});
+            d.push_back(std::move(sd));
+        }
     }
     if (e == GameEngine::VXAce || e == GameEngine::VX || e == GameEngine::XP) {
         // Scaling filter (also in the Quick Menu): scripts/patch-mkxpz-switch2.py, patch_quickmenu_scaling_filter
@@ -2154,8 +2278,10 @@ std::vector<SettingDef> settingDefsFor(GameEngine e) {
     }
     // Log detail for this game's engine log (from the next start): Basic or Advanced
     if (e != GameEngine::EasyRPG) {
+        // Default: the launcher-wide setting (X menu, "log" in switch/SW2RPGMGL/sw2rpgmgl.json)
         d.push_back({SettingDef::Choice, "Log", "log",
-                     {{nullptr, "Basic", false}, {"advanced", "Advanced", false}}});
+                     {{nullptr, "Default (All Games)", false}, {"basic", "Basic", false},
+                      {"advanced", "Advanced", false}}});
     }
     d.push_back({SettingDef::ResetAll, "Reset All to Default", "", {}});
     return d;
@@ -2221,6 +2347,8 @@ std::string makeInitials(const std::string& title, GameEngine engine) {
         case GameEngine::XP: return "XP";
         case GameEngine::Wolf: return "WF";
         case GameEngine::EasyRPG: return "2K";
+        case GameEngine::Packed: return "ZIP";
+        case GameEngine::Unsupported: return "NA";
     }
     return "RM";
 }
@@ -2971,6 +3099,302 @@ private:
     std::thread check_, work_;  // last: started after the members they use
 };
 
+// ---- Packed games: <Game>.sw2zip (or <Game>.part1.sw2zip, .part2...) in games/, made by make-ftp-safe-pack.bat ----
+// One big file moves over FTP far faster than thousands of small ones. The launcher unpacks it into games/<Game>/:
+// first into games/<Game>.unpacking/, renamed to games/<Game>/ only when every part is unpacked, then the archives
+// are deleted. An interrupted run leaves the archives, so the next start does it again.
+class GameUnpacker {
+public:
+    enum State { Idle, Running, Done };
+    using Pack = PackedGame;
+
+    static std::vector<Pack> find(const std::string& launcherDir) { return findPackedGames(launcherDir); }
+
+    // Left over from an interrupted run: games/<Game>.unpacking
+    static void removeLeftovers(const std::string& launcherDir) {
+        const std::string dir = launcherDir + "/games";
+        for (const auto& e : listDirEntries(dir)) {
+            const std::string suffix = ".unpacking";
+            if (e.isDir && e.name.size() > suffix.size() &&
+                e.name.compare(e.name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                logMsg("[unpack] removing the unfinished %s", e.name.c_str());
+                removeTree(dir + "/" + e.name);
+            }
+        }
+    }
+
+    void start(const std::string& launcherDir, std::vector<Pack> packs) {
+        if (state_ == Running) return;
+        if (work_.joinable()) work_.join();
+        packs_ = std::move(packs);
+        cancel_ = false;
+        gameIndex_ = 0;
+        filesDone_ = filesTotal_ = 0;
+        bytesDone_ = bytesTotal_ = 0;
+        okCount_ = 0;
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            current_.clear();
+            errors_.clear();
+        }
+        state_ = Running;
+        work_ = std::thread([this, launcherDir]() { run(launcherDir); });
+    }
+    void cancel() { cancel_ = true; }
+    void finish() {  // after Done was shown
+        if (work_.joinable()) work_.join();
+        state_ = Idle;
+    }
+    void stop() {
+        cancel_ = true;
+        if (work_.joinable()) work_.join();
+    }
+
+    int state() const { return state_; }
+    int gameIndex() const { return gameIndex_; }
+    int gameCount() const { return static_cast<int>(packs_.size()); }
+    int okCount() const { return okCount_; }
+    uint64_t filesDone() const { return filesDone_; }
+    uint64_t filesTotal() const { return filesTotal_; }
+    uint64_t bytesDone() const { return bytesDone_; }
+    uint64_t bytesTotal() const { return bytesTotal_; }
+    bool cancelled() const { return cancel_; }
+    std::string current() { std::lock_guard<std::mutex> l(mu_); return current_; }
+    std::vector<std::string> errors() { std::lock_guard<std::mutex> l(mu_); return errors_; }
+
+private:
+    static void mkdirs(const std::string& path) {
+        for (size_t i = 0; (i = path.find('/', i + 1)) != std::string::npos;) mkdir(path.substr(0, i).c_str(), 0777);
+        mkdir(path.c_str(), 0777);
+    }
+    static void removeTree(const std::string& path) {
+        if (DIR* d = opendir(path.c_str())) {
+            while (struct dirent* e = readdir(d)) {
+                const std::string name = e->d_name;
+                if (name == "." || name == "..") continue;
+                const std::string p = path + "/" + name;
+                struct stat st {};
+                if (stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) removeTree(p);
+                else remove(p.c_str());
+            }
+            closedir(d);
+            rmdir(path.c_str());
+        }
+    }
+    // "Game/www/img/a.png" -> "www/img/a.png": the archive's top folder is dropped (the game folder is named after
+    // the archive). Empty, "." and ".." parts, absolute paths, ':' and '\' are refused.
+    static bool relPathOf(const std::string& entry, std::string* rel) {
+        const size_t slash = entry.find('/');
+        if (slash == std::string::npos) return false;
+        *rel = entry.substr(slash + 1);
+        if (rel->empty() || (*rel)[0] == '/' || rel->find_first_of("\\:") != std::string::npos) return false;
+        size_t start = 0;
+        while (start <= rel->size()) {
+            size_t end = rel->find('/', start);
+            if (end == std::string::npos) end = rel->size();
+            const std::string part = rel->substr(start, end - start);
+            if (part == "." || part == ".." || (part.empty() && end != rel->size())) return false;
+            start = end + 1;
+        }
+        return true;
+    }
+    void addError(const std::string& e) {
+        logMsg("[unpack] %s", e.c_str());
+        std::lock_guard<std::mutex> l(mu_);
+        errors_.push_back(e);
+    }
+
+    void run(const std::string& launcherDir) {
+        const std::string gamesDir = launcherDir + "/games";
+        // totals first (central directories only: quick), so one bar covers every game
+        std::vector<uint64_t> gameBytes(packs_.size(), 0);
+        for (size_t i = 0; i < packs_.size(); i++) {
+            for (const std::string& part : packs_[i].parts) {
+                unzFile z = unzOpen64(part.c_str());
+                if (!z) continue;
+                unz_file_info64 info {};
+                for (int r = unzGoToFirstFile(z); r == UNZ_OK; r = unzGoToNextFile(z)) {
+                    if (unzGetCurrentFileInfo64(z, &info, nullptr, 0, nullptr, 0, nullptr, 0) != UNZ_OK) continue;
+                    gameBytes[i] += info.uncompressed_size;
+                    filesTotal_ += 1;
+                }
+                unzClose(z);
+            }
+            bytesTotal_ += gameBytes[i];
+        }
+
+        std::vector<char> buf(4 << 20);
+        for (size_t i = 0; i < packs_.size() && !cancel_; i++) {
+            const Pack& pack = packs_[i];
+            gameIndex_ = static_cast<int>(i);
+            {
+                std::lock_guard<std::mutex> l(mu_);
+                current_ = pack.name;
+            }
+            const std::string target = gamesDir + "/" + pack.name;
+            const std::string tmp = target + ".unpacking";
+            if (isDir(target)) {
+                addError(pack.name + ": a folder with this name already exists (delete it first)");
+                continue;
+            }
+            struct statvfs vs {};
+            if (statvfs("sdmc:/", &vs) == 0) {
+                const uint64_t freeBytes = static_cast<uint64_t>(vs.f_bavail) * vs.f_frsize;
+                const uint64_t need = gameBytes[i] + (64ull << 20);
+                if (freeBytes < need) {
+                    addError(pack.name + ": not enough free space (" + std::to_string(need >> 20) + " MB needed, " +
+                             std::to_string(freeBytes >> 20) + " MB free)");
+                    continue;
+                }
+            }
+            removeTree(tmp);
+            mkdirs(tmp);
+            const uint64_t t0 = armGetSystemTick();
+            uint64_t files = 0, bytes = 0;
+            bool ok = true;
+            std::set<std::string> madeDirs;
+            char name[1024];
+            unz_file_info64 info {};
+            for (size_t p = 0; p < pack.parts.size() && ok && !cancel_; p++) {
+                unzFile z = unzOpen64(pack.parts[p].c_str());
+                FsFile zin {};
+                bool zinOpen = false;
+                {
+                    char zpath[FS_MAX_PATH];
+                    FsFileSystem* zfs = nullptr;
+                    if (fsdevTranslatePath(pack.parts[p].c_str(), &zfs, zpath) != -1 && zfs &&
+                        R_SUCCEEDED(fsFsOpenFile(zfs, zpath, FsOpenMode_Read, &zin))) {
+                        zinOpen = true;
+                    }
+                }
+                if (!z) {
+                    if (zinOpen) fsFileClose(&zin);
+                    addError(pack.name + ": " + pack.parts[p].substr(pack.parts[p].rfind('/') + 1) + " is not a zip file");
+                    ok = false;
+                    break;
+                }
+                for (int r = unzGoToFirstFile(z); r == UNZ_OK && !cancel_; r = unzGoToNextFile(z)) {
+                    if (unzGetCurrentFileInfo64(z, &info, name, sizeof(name), nullptr, 0, nullptr, 0) != UNZ_OK) {
+                        addError(pack.name + ": cannot read the archive");
+                        ok = false;
+                        break;
+                    }
+                    std::string rel;
+                    if (!relPathOf(name, &rel)) {
+                        const std::string nm = name;
+                        const size_t sl = nm.find('/');
+                        if (sl != std::string::npos && sl + 1 < nm.size()) logMsg("[unpack] skipped unsafe path %s", name);
+                        filesDone_ += 1;
+                        continue;
+                    }
+                    const bool isFolder = rel.back() == '/';
+                    const std::string out = tmp + "/" + (isFolder ? rel.substr(0, rel.size() - 1) : rel);
+                    const std::string parent = isFolder ? out : out.substr(0, out.rfind('/'));
+                    if (madeDirs.insert(parent).second) mkdirs(parent);
+                    if (isFolder) {
+                        filesDone_ += 1;
+                        continue;
+                    }
+                    // the file is created at its final size and written natively (no growing it write by write);
+                    // stored entries are copied straight from the archive in big blocks, CRC checked here
+                    if (unzOpenCurrentFile(z) != UNZ_OK) {
+                        addError(pack.name + ": cannot read " + rel);
+                        ok = false;
+                        break;
+                    }
+                    char opath[FS_MAX_PATH];
+                    FsFileSystem* ofs = nullptr;
+                    FsFile of {};
+                    const s64 fileSize = static_cast<s64>(info.uncompressed_size);
+                    bool created = fsdevTranslatePath(out.c_str(), &ofs, opath) != -1 && ofs &&
+                                   R_SUCCEEDED(fsFsCreateFile(ofs, opath, fileSize, 0)) &&
+                                   R_SUCCEEDED(fsFsOpenFile(ofs, opath, FsOpenMode_Write, &of));
+                    if (!created) {
+                        unzCloseCurrentFile(z);
+                        addError(pack.name + ": cannot write " + rel + " (SD card full?)");
+                        ok = false;
+                        break;
+                    }
+                    bool writeOk = true, readOk = true, crcOk = true;
+                    s64 pos = 0;
+                    if (info.compression_method == 0 && zinOpen && info.compressed_size == info.uncompressed_size) {
+                        const s64 base = static_cast<s64>(unzGetCurrentFileZStreamPos64(z));
+                        uLong crc = crc32(0L, Z_NULL, 0);
+                        while (pos < fileSize && writeOk && readOk) {
+                            const u64 want = static_cast<u64>(std::min<s64>(fileSize - pos, static_cast<s64>(buf.size())));
+                            u64 got = 0;
+                            readOk = R_SUCCEEDED(fsFileRead(&zin, base + pos, buf.data(), want, FsReadOption_None, &got)) &&
+                                     got == want;
+                            if (!readOk) break;
+                            crc = crc32(crc, reinterpret_cast<const Bytef*>(buf.data()), static_cast<uInt>(got));
+                            writeOk = R_SUCCEEDED(fsFileWrite(&of, pos, buf.data(), got, FsWriteOption_None));
+                            pos += static_cast<s64>(got);
+                            bytes += got;
+                            bytesDone_ += got;
+                        }
+                        crcOk = crc == info.crc;
+                        unzCloseCurrentFile(z);  // nothing read through minizip: no CRC check there
+                    } else {  // compressed (not from make-ftp-safe-pack): minizip inflates
+                        int n;
+                        while ((n = unzReadCurrentFile(z, buf.data(), static_cast<unsigned>(buf.size()))) > 0) {
+                            if (R_FAILED(fsFileWrite(&of, pos, buf.data(), static_cast<u64>(n), FsWriteOption_None))) writeOk = false;
+                            pos += n;
+                            bytes += static_cast<uint64_t>(n);
+                            bytesDone_ += static_cast<uint64_t>(n);
+                        }
+                        if (n < 0) readOk = false;
+                        crcOk = unzCloseCurrentFile(z) != UNZ_CRCERROR;
+                    }
+                    fsFileClose(&of);
+                    if (!readOk || !writeOk || !crcOk || pos != fileSize) {
+                        addError(pack.name + ": " + rel + (!crcOk || !readOk ? " is damaged (copy the archive again)"
+                                                                              : " could not be unpacked (SD card full?)"));
+                        ok = false;
+                        break;
+                    }
+                    files++;
+                    filesDone_ += 1;
+                }
+                unzClose(z);
+                if (zinOpen) fsFileClose(&zin);
+            }
+            const double secs = static_cast<double>(armTicksToNs(armGetSystemTick() - t0)) / 1e9;
+            if (cancel_ || !ok) {
+                removeTree(tmp);
+                logMsg("[unpack] %s: %s after %.1f s; archives kept", pack.name.c_str(), cancel_ ? "cancelled" : "failed", secs);
+                continue;
+            }
+            if (rename(tmp.c_str(), target.c_str()) != 0) {
+                addError(pack.name + ": cannot rename the unpacked folder (errno " + std::to_string(errno) + ")");
+                removeTree(tmp);
+                continue;
+            }
+            for (const std::string& part : pack.parts) remove(part.c_str());
+            okCount_ += 1;
+            logMsg("[unpack] %s: %llu files, %.0f MB in %.1f s (%.0f files/s, %.1f MB/s)", pack.name.c_str(),
+                   (unsigned long long)files, static_cast<double>(bytes) / 1048576.0, secs,
+                   secs > 0 ? static_cast<double>(files) / secs : 0.0,
+                   secs > 0 ? static_cast<double>(bytes) / 1048576.0 / secs : 0.0);
+        }
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            current_.clear();
+        }
+        state_ = Done;
+    }
+
+    std::vector<Pack> packs_;
+    std::thread work_;
+    std::mutex mu_;
+    std::string current_;
+    std::vector<std::string> errors_;
+    std::atomic<int> state_{Idle};
+    std::atomic<bool> cancel_{false};
+    std::atomic<int> gameIndex_{0};
+    std::atomic<int> okCount_{0};
+    std::atomic<uint64_t> filesDone_{0}, filesTotal_{0}, bytesDone_{0}, bytesTotal_{0};
+};
+
 int main(int argc, char* argv[]) {
     g_bootTicks = armGetSystemTick();
 
@@ -2988,6 +3412,12 @@ int main(int argc, char* argv[]) {
     Updater::recoverOldFiles(launcherDir);
     Updater updater(launcherDir);  // asks GitHub for a newer release on its own thread; never waited for
     updater.startCheck();
+    // Packed games (<Game>.sw2zip in games/): in the list, unpacked when first started (A) or all at once (X menu)
+    GameUnpacker::removeLeftovers(launcherDir);
+    GameUnpacker unpacker;
+    std::vector<GameUnpacker::Pack> unpPacks;
+    bool unpOpen = false;
+    std::string unpLaunchId;  // the game started once it is unpacked ("" when unpacking all)
 
     // Initialize Switch 2 input (controllers + touchscreen)
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -3126,6 +3556,21 @@ int main(int argc, char* argv[]) {
     auto tryLaunchSelected = [&]() {
         if (games.empty() || selected < 0 || selected >= static_cast<int>(games.size())) return;
         GameEntry& g = games[selected];
+        if (g.engine == GameEngine::Unsupported) {
+            showToast("Not supported: " + g.unsupportedWhy, 3500.0);
+            return;
+        }
+        if (g.engine == GameEngine::Packed) {  // unpacked first (asked), then started
+            if (unpacker.state() != GameUnpacker::Idle) return;
+            PackedGame pg;
+            pg.name = g.folderName;
+            pg.parts = g.packParts;
+            pg.archiveBytes = g.packBytes;
+            unpPacks = {pg};
+            unpLaunchId = g.id;
+            unpOpen = true;
+            return;
+        }
         state.lastGameId = g.id;
         g_store.st = state;
         g.lastPlayed = static_cast<long long>(time(nullptr));
@@ -3276,7 +3721,31 @@ int main(int argc, char* argv[]) {
     int updDragY = -1;
     int updDragAccum = 0;
     // Launcher menu (X): game settings, hide, hidden games, sort, rescan, update check, exit
-    enum MenuItem { MenuSettings, MenuHide, MenuShowHidden, MenuSort, MenuRescan, MenuUpdate, MenuExit, MenuCount };
+    enum MenuItem { MenuSettings, MenuHide, MenuShowHidden, MenuSort, MenuLog, MenuRescan, MenuUnpackAll, MenuUpdate,
+                    MenuExit, MenuCount };
+    // Log detail for all games (a game's own Log setting wins): "log" in <launcherDir>/sw2rpgmgl.json, read by
+    // every engine when the game's sw2rpgmgl.json has none
+    bool logAllAdvanced = false;
+    {
+        const GameCfgFile c = loadGameCfg(launcherDir);
+        const JVal* lv = jsonGet(c.root, "log");
+        logAllAdvanced = lv && lv->type == JVal::Str && lv->s == "advanced";
+    }
+    auto toggleLogAll = [&]() {
+        GameCfgFile c = loadGameCfg(launcherDir);
+        if (!c.ok) {
+            showToast("switch/SW2RPGMGL/sw2rpgmgl.json is not valid JSON: not changed", 3000.0);
+            return;
+        }
+        if (logAllAdvanced) jsonRemove(c.root, "log");
+        else jsonSet(c.root, "log", jStr("advanced"));
+        if (!saveGameCfg(launcherDir, c)) {
+            showToast("Could not save the log setting", 2600.0);
+            return;
+        }
+        logAllAdvanced = !logAllAdvanced;
+        logMsg("[settings] log for all games: %s", logAllAdvanced ? "advanced" : "basic");
+    };
     bool menuOpen = false;
     bool menuExit = false;
     int menuSel = 0;
@@ -3307,6 +3776,14 @@ int main(int argc, char* argv[]) {
         const std::string id = selectedId();
         GameEntry* g = findGame(allGames, id);
         if (!g) return;
+        if (g->engine == GameEngine::Packed) {
+            showToast("Unpack the game first: A unpacks and starts it", 3000.0);
+            return;
+        }
+        if (g->engine == GameEngine::Unsupported) {
+            showToast("Not supported: " + g->unsupportedWhy, 3500.0);
+            return;
+        }
         GameCfgFile c = loadGameCfg(g->gameDir);
         if (!c.ok) {
             showToast(std::string(kGameCfgName) + " has an error. Fix or delete it on a PC.", 4000.0);
@@ -3315,7 +3792,7 @@ int main(int argc, char* argv[]) {
         }
         settingsCfg = std::move(c);
         settingsId = id;
-        settingsDefs = settingDefsFor(g->engine);
+        settingsDefs = settingDefsFor(g->engine, g->gameDir);
         settingsSel = 0;
         settingsPage = 0;
         settingsPrevTouch = false;
@@ -3466,7 +3943,7 @@ int main(int argc, char* argv[]) {
         if (settingsPage == 1) {
             GameEntry* g = findGame(allGames, settingsId);
             settingsPage = 0;
-            settingsDefs = settingDefsFor(g ? g->engine : GameEngine::MV);
+            settingsDefs = settingDefsFor(g ? g->engine : GameEngine::MV, g ? g->gameDir : std::string());
             settingsSel = 0;
             for (size_t k = 0; k < settingsDefs.size(); k++) {
                 if (settingsDefs[k].kind == SettingDef::Controls) settingsSel = static_cast<int>(k);
@@ -3566,8 +4043,48 @@ int main(int argc, char* argv[]) {
         u64 kHeld = padGetButtons(&pad);
         HidAnalogStickState stickL = padGetStickPos(&pad, 0);
 
+        bool unpRescan = false;
+        if (unpOpen && !updOpen) {
+            const int us = unpacker.state();
+            if (us == GameUnpacker::Idle) {
+                if (kDown & HidNpadButton_A) {
+                    unpacker.start(launcherDir, unpPacks);
+                } else if (kDown & (HidNpadButton_B | HidNpadButton_Plus)) {
+                    unpOpen = false;
+                    unpLaunchId.clear();
+                }
+            } else if (us == GameUnpacker::Running) {
+                if (kDown & HidNpadButton_B) unpacker.cancel();
+            } else if (!unpLaunchId.empty() && unpacker.okCount() == 1 && unpacker.errors().empty()) {
+                // one game unpacked to be played: straight into it
+                unpacker.finish();
+                unpOpen = false;
+                unpRescan = true;
+            } else if (kDown & (HidNpadButton_A | HidNpadButton_B)) {  // Done: results shown
+                unpacker.finish();
+                unpOpen = false;
+                unpLaunchId.clear();
+                unpRescan = true;
+            }
+            frameChanged = true;
+            kDown = 0;  // nothing else gets input while the dialog is open
+            kHeld = 0;
+            stickL = HidAnalogStickState {};
+        }
+        if (unpRescan) {
+            rescan();  // keeps the selection: a packed game becomes the unpacked one (same id)
+            if (!unpLaunchId.empty()) {
+                if (selectedId() == unpLaunchId && !games.empty() && games[selected].engine != GameEngine::Packed) {
+                    tryLaunchSelected();
+                } else {
+                    showToast("The unpacked game was not found as a game in games/", 4000.0);
+                }
+                unpLaunchId.clear();
+            }
+        }
+
         const int updState = updater.state();
-        if (updState == Updater::Available && !updOffered && !settingsOpen) {
+        if (updState == Updater::Available && !updOffered && !settingsOpen && !unpOpen) {
             updOffered = true;
             // the popup once per version: one left for later only gets the footer note
             if (updater.tag() != state.updateDismissed) updOpen = true;
@@ -3668,6 +4185,8 @@ int main(int argc, char* argv[]) {
             auto change = [&](int d) {  // Left / Right on a setting row
                 if (menuSel == MenuShowHidden) {
                     toggleShowHidden();
+                } else if (menuSel == MenuLog) {
+                    toggleLogAll();
                 } else if (menuSel == MenuSort) {
                     if (d < 0) {  // backwards: three steps forward
                         for (int k = 0; k < kSortModeCount - 1; k++) cycleSort();
@@ -3682,8 +4201,29 @@ int main(int argc, char* argv[]) {
                     case MenuSettings: menuOpen = false; openSettings(); break;
                     case MenuHide: menuOpen = false; toggleHidden(); break;
                     case MenuShowHidden:
+                    case MenuLog:
                     case MenuSort: change(1); break;
                     case MenuRescan: menuOpen = false; rescan(); break;
+                    case MenuUnpackAll: {
+                        std::vector<PackedGame> packs;
+                        for (const auto& g : allGames) {
+                            if (g.engine != GameEngine::Packed) continue;
+                            PackedGame pg;
+                            pg.name = g.folderName;
+                            pg.parts = g.packParts;
+                            pg.archiveBytes = g.packBytes;
+                            packs.push_back(std::move(pg));
+                        }
+                        if (packs.empty()) {
+                            showToast("No packed games (.sw2zip) in games/", 2600.0);
+                        } else if (unpacker.state() == GameUnpacker::Idle) {
+                            menuOpen = false;
+                            unpPacks = std::move(packs);
+                            unpLaunchId.clear();
+                            unpOpen = true;
+                        }
+                        break;
+                    }
                     case MenuUpdate: {
                         const int st = updater.state();
                         if (st == Updater::Available) {
@@ -4137,7 +4677,13 @@ int main(int argc, char* argv[]) {
                               isSel ? hexColor(0xffffff) : (g.hidden ? hexColor(0x7d879f) : hexColor(0xdce4f7)));
 
                 char metaBuf[256];
-                if (g.engine == GameEngine::MV || g.engine == GameEngine::MZ) {
+                if (g.engine == GameEngine::Unsupported) {
+                    snprintf(metaBuf, sizeof(metaBuf), "%s/   \xE2\x80\xA2   not supported: %s", g.folderName.c_str(),
+                             g.unsupportedWhy.c_str());
+                } else if (g.engine == GameEngine::Packed) {
+                    snprintf(metaBuf, sizeof(metaBuf), "%s.sw2zip   \xE2\x80\xA2   %.1f GB   \xE2\x80\xA2   unpacked when first started",
+                             g.folderName.c_str(), static_cast<double>(g.packBytes) / (1024.0 * 1024.0 * 1024.0));
+                } else if (g.engine == GameEngine::MV || g.engine == GameEngine::MZ) {
                     if (g.saveCount > 0) {
                         snprintf(metaBuf, sizeof(metaBuf), "%s/   \xE2\x80\xA2   %d save%s   \xE2\x80\xA2   %d plugin%s",
                                  g.folderName.c_str(), g.saveCount, g.saveCount == 1 ? "" : "s",
@@ -4214,7 +4760,9 @@ int main(int argc, char* argv[]) {
                               detailX + detailW / 2, biy + bigIcon + 50, 14, hexColor(0x8294be),
                               FontRenderer::Align::Center);
 
-                bool engineReady = (sel.engine == GameEngine::MV)
+                bool engineReady = (sel.engine == GameEngine::Unsupported) ? false
+                    : (sel.engine == GameEngine::Packed) ? true
+                    : (sel.engine == GameEngine::MV)
                     ? !mvEnginePath.empty()
                     : (sel.engine == GameEngine::MZ)
                         ? !mzEnginePath.empty()
@@ -4229,7 +4777,24 @@ int main(int argc, char* argv[]) {
                 snprintf(pluginsStr, sizeof(pluginsStr), "%d enabled", sel.pluginCount);
 
                 std::vector<std::pair<std::string, std::string>> rows;
-                if (sel.engine == GameEngine::MV) {
+                if (sel.engine == GameEngine::Unsupported) {
+                    rows = {
+                        {"Status", "Not supported"},
+                        {"Why", "Compiled game code (game.bin)"},
+                        {"Engine", "NW.js, code as a V8 snapshot"},
+                    };
+                } else if (sel.engine == GameEngine::Packed) {
+                    char sizeStr[64];
+                    snprintf(sizeStr, sizeof(sizeStr), "%.1f GB in %zu archive%s",
+                             static_cast<double>(sel.packBytes) / (1024.0 * 1024.0 * 1024.0), sel.packParts.size(),
+                             sel.packParts.size() == 1 ? "" : "s");
+                    rows = {
+                        {"Status", "Packed (.sw2zip)"},
+                        {"Size", sizeStr},
+                        {"Start", "A unpacks it, then starts it"},
+                        {"All at once", "X menu: Unpack All Packed Games"},
+                    };
+                } else if (sel.engine == GameEngine::MV) {
                     rows = {
                         {"Engine", engineFullLabel(sel.engine)},
                         {"Runtime", engineReady ? "mv-engine-switch2.nro ready" : "Missing mv-engine-switch2.nro!"},
@@ -4303,7 +4868,9 @@ int main(int argc, char* argv[]) {
                 playBtnRect = {detailX + dPad, contentY + contentH - 74, detailW - dPad * 2, 50};
                 canvas.drawRoundedRect(playBtnRect.x, playBtnRect.y, playBtnRect.w, playBtnRect.h,
                                        10, engineReady ? hexColor(0x4c6ef5) : hexColor(0x4a3040));
-                font.drawText(canvas, engineReady ? "A   Launch Game" : "Engine NRO Missing",
+                font.drawText(canvas, sel.engine == GameEngine::Packed ? "A   Unpack and Start"
+                                     : sel.engine == GameEngine::Unsupported ? "Not Supported"
+                                     : engineReady ? "A   Launch Game" : "Engine NRO Missing",
                               playBtnRect.x + playBtnRect.w / 2, playBtnRect.y + playBtnRect.h / 2,
                               20, hexColor(0xffffff), FontRenderer::Align::Center, true);
             }
@@ -4417,7 +4984,15 @@ int main(int argc, char* argv[]) {
                         break;
                     case MenuShowHidden: label = "Show Hidden Games"; value = showHidden ? "On" : "Off"; break;
                     case MenuSort: label = "Sort By"; value = sortModeLabel(state.sort); break;
+                    case MenuLog: label = "Log (All Games)"; value = logAllAdvanced ? "Advanced" : "Basic"; break;
                     case MenuRescan: label = "Rescan SD Card"; break;
+                    case MenuUnpackAll: {
+                        label = "Unpack All Packed Games";
+                        int n = 0;
+                        for (const auto& g : allGames) n += g.engine == GameEngine::Packed ? 1 : 0;
+                        value = n ? std::to_string(n) : "None";
+                        break;
+                    }
                     case MenuUpdate:
                         label = "Check for Updates";
                         if (ust == Updater::Checking || ust == Updater::Idle) value = "Checking\xE2\x80\xA6";
@@ -4431,7 +5006,7 @@ int main(int argc, char* argv[]) {
                 font.drawText(canvas, label, rr.x + 16, cy, 16, en ? hexColor(0xe5edff) : hexColor(0x4a556e),
                               FontRenderer::Align::Left, true);
                 if (!value.empty()) {
-                    const bool setting = k == MenuShowHidden || k == MenuSort;
+                    const bool setting = k == MenuShowHidden || k == MenuSort || k == MenuLog;
                     if (setting && on) value = "<  " + value + "  >";
                     const Color vc = !en ? hexColor(0x3a4560)
                                         : setting ? hexColor(0xffffff)
@@ -4587,6 +5162,70 @@ int main(int argc, char* argv[]) {
         }
         updWasShown = updOpen;
 
+        if (unpOpen && !updOpen) {
+            const int us = unpacker.state();
+            canvas.fillRect(0, 0, SCREEN_W, SCREEN_H, hexColor(0x05070c, 200));
+            const int boxW = 840, boxH = 400;
+            const int bx = (SCREEN_W - boxW) / 2, by = (SCREEN_H - boxH) / 2;
+            canvas.drawRoundedRect(bx, by, boxW, boxH, 16, hexColor(0x141926), 2, hexColor(0x5c7cfa));
+            const double MB = 1024.0 * 1024.0;
+            std::string title, sub, sub2, hint;
+            char buf[200];
+            std::vector<std::string> errs;
+            if (us == GameUnpacker::Idle) {
+                uint64_t total = 0;
+                size_t parts = 0;
+                for (const auto& p : unpPacks) {
+                    total += p.archiveBytes;
+                    parts += p.parts.size();
+                }
+                if (!unpLaunchId.empty()) {
+                    title = "Unpack " + unpPacks.front().name + "?";
+                    snprintf(buf, sizeof(buf), "%.1f GB in %zu archive%s; the game starts right after.",
+                             static_cast<double>(total) / (MB * 1024.0), parts, parts == 1 ? "" : "s");
+                    hint = "A: Unpack and start   \xE2\x80\xA2   B: Cancel";
+                } else {
+                    snprintf(buf, sizeof(buf), "Unpack %zu packed game%s?", unpPacks.size(), unpPacks.size() == 1 ? "" : "s");
+                    title = buf;
+                    snprintf(buf, sizeof(buf), "%.1f GB in %zu archive%s", static_cast<double>(total) / (MB * 1024.0), parts,
+                             parts == 1 ? "" : "s");
+                    hint = "A: Unpack all   \xE2\x80\xA2   B: Cancel";
+                }
+                sub = buf;
+                sub2 = "Large games can take a few minutes. The archives are deleted once a game is unpacked.";
+            } else if (us == GameUnpacker::Running) {
+                snprintf(buf, sizeof(buf), "Unpacking %d / %d: ", unpacker.gameIndex() + 1, unpacker.gameCount());
+                title = buf + unpacker.current();
+                snprintf(buf, sizeof(buf), "%llu / %llu files   \xE2\x80\xA2   %.0f / %.0f MB",
+                         (unsigned long long)unpacker.filesDone(), (unsigned long long)unpacker.filesTotal(),
+                         static_cast<double>(unpacker.bytesDone()) / MB, static_cast<double>(unpacker.bytesTotal()) / MB);
+                sub = buf;
+                hint = unpacker.cancelled() ? "Stopping after this file\xE2\x80\xA6" : "B: Cancel (the archives are kept)";
+            } else {
+                errs = unpacker.errors();
+                snprintf(buf, sizeof(buf), "%d of %d game%s unpacked", unpacker.okCount(), unpacker.gameCount(),
+                         unpacker.gameCount() == 1 ? "" : "s");
+                title = unpacker.cancelled() ? std::string("Cancelled: ") + buf : buf;
+                if (errs.empty() && !unpacker.cancelled()) sub = "The games are in the list now.";
+                hint = "A / B: Close";
+            }
+            font.drawText(canvas, font.truncate(title, 24, boxW - 64), bx + 32, by + 26, 24, hexColor(0xffffff));
+            if (!sub.empty()) font.drawText(canvas, font.truncate(sub, 16, boxW - 64), bx + 32, by + 66, 16, hexColor(0x9db4ff));
+            if (!sub2.empty()) font.drawText(canvas, font.truncate(sub2, 14, boxW - 64), bx + 32, by + 96, 14, hexColor(0x8b98b8));
+            if (us == GameUnpacker::Running) {
+                const int bw = boxW - 96;
+                const double frac = unpacker.bytesTotal()
+                    ? std::min(1.0, static_cast<double>(unpacker.bytesDone()) / static_cast<double>(unpacker.bytesTotal())) : 0.0;
+                canvas.drawRoundedRect(bx + 48, by + 140, bw, 18, 9, hexColor(0x1e2740), 1, hexColor(0x3a4a78));
+                if (frac > 0) canvas.drawRoundedRect(bx + 48, by + 140, std::max(18, static_cast<int>(bw * frac)), 18, 9, hexColor(0x5c7cfa));
+            }
+            for (size_t i = 0; i < errs.size() && i < 6; i++) {
+                font.drawText(canvas, font.truncate(errs[i], 14, boxW - 64), bx + 32, by + 110 + static_cast<int>(i) * 28, 14,
+                              hexColor(0xffb3c1));
+            }
+            font.drawText(canvas, hint, SCREEN_W / 2, by + boxH - 30, 15, hexColor(0x9aa8c7), FontRenderer::Align::Center, true);
+        }
+
         if (!statusBanner.empty() && tNow < statusBannerUntil) {
             int toastW = 540;
             int toastH = 36;
@@ -4629,6 +5268,7 @@ int main(int argc, char* argv[]) {
     if (iconLoader.collect(iconCache)) iconCacheDirty = true;
     if (iconCacheDirty) saveIconDiskCache(launcherDir, iconCache);
     updater.stop();
+    unpacker.stop();  // a running unpack stops after its current file; the archives stay
 
     // Clean Switch 2 teardown before exiting or chain-loading engine NRO
     framebufferClose(&fb);

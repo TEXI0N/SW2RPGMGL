@@ -2,6 +2,7 @@
  * Universal RPG Maker MZ compatibility & hardware WebGL2 (OunceVK / GLES3) layer
  * for Nintendo Switch 2 (kaiHEN / nx.js).
  */
+import { fastSceneryComposite } from './scenery-composite';
 import { hasNativeZlib, nativeInflate } from './native-zlib';
 import { installNativeApng } from './apng-native';
 import { textStatsSinceLast } from './text-stats';
@@ -18,7 +19,7 @@ import { installFastEventLookup } from './event-lookup';
 import { installFastPathfinding } from './path-find';
 import { isStock } from './stock-source';
 import { rewriteUnsupportedUnicodeProps } from './unicode-props';
-import { decodeWoffToSfnt } from './woff';
+import { decodeWoffToSfnt, hasWoff2Decoder } from './woff';
 import { installFastBattle } from './mz-battle';
 import { addAnimated, installMzIncrementalTilemap } from './mz-tilemap';
 import { isSceneHiddenForGc } from './mv-compat';
@@ -137,6 +138,7 @@ export function createMzScriptPreparer(extraSkipPlugins?: string[]): ScriptFilte
       if (!nativeGlobal) out = stripTopLevelUseStrict(out);
       out = wrapAsmFactory(foldObfuscatedStringTable(out, path));
       out = disableHtmlChoiceOverlay(out, path);
+      out = fastSceneryComposite(out, path, log);
       if (!nativeGlobal) out = hoistTopLevelLexicals(out);
       return out;
     }
@@ -187,9 +189,15 @@ export async function installMzFontCompat(
     if (!raw || raw.byteLength < 64) return null;
     const sig = new DataView(raw).getUint32(0, false);
     try {
+      const t0 = Date.now();
       const sfnt = decodeWoffToSfnt(raw, pakoInflate);
       if (sfnt && sig === 0x774f4646) {
         decodedWoffCount++;
+      }
+      if (sig === 0x774f4632) {
+        log(sfnt
+          ? `[mz-fonts] WOFF2 unpacked: ${label} (${Math.round(raw.byteLength / 1024)} KB -> ${Math.round(sfnt.byteLength / 1024)} KB in ${Date.now() - t0} ms)`
+          : `[mz-fonts] WOFF2 '${label}' could not be unpacked`);
       }
       return sfnt;
     } catch (err) {
@@ -254,7 +262,7 @@ export async function installMzFontCompat(
       try { return decodeURIComponent(rawName).toLowerCase(); } catch { return rawName.toLowerCase(); }
     })();
     let ab = loadedBytesByFile.get(fileName) || null;
-    if (!ab && cleanUrl && !/\.woff2$/i.test(cleanUrl)) {
+    if (!ab && cleanUrl && (hasWoff2Decoder() || !/\.woff2$/i.test(cleanUrl))) {
       let raw = await assets.read(cleanUrl);
       if (!raw) {
         const matched = fileByLower.get(fileName);

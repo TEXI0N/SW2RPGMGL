@@ -12,6 +12,8 @@
 #include <png.h>
 #include <zlib.h>
 #include <vector>
+#include <woff2/decode.h>
+#include <woff2/output.h>
 
 using namespace v8;
 
@@ -21,6 +23,7 @@ void nx_canvas_fill_rect_rgba(const FunctionCallbackInfo<Value> &info);
 void nx_canvas_rotate_hue(const FunctionCallbackInfo<Value> &info);
 void nx_canvas_tint_rect(const FunctionCallbackInfo<Value> &info);
 void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info);
+void nx_canvas_hash(const FunctionCallbackInfo<Value> &info);
 
 namespace {
 
@@ -878,6 +881,61 @@ void zlib_inflate_latin1_to_utf8(const FunctionCallbackInfo<Value> &info) {
 }
 
 // applyGradientWipeMask(levelU8, outRgbaU8, time, soft, reverse) -> boolean.
+// woff2Decode(bytes: Uint8Array | ArrayBuffer) -> ArrayBuffer (TrueType / OpenType), or null: a .woff2 font (Brotli +
+// transformed glyph tables) as the plain font FreeType reads. Google's woff2 decoder with Brotli (third_party, MIT).
+void woff2_decode(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	info.GetReturnValue().SetNull();
+	size_t len = 0;
+	const uint8_t *data = nullptr;
+	if (info[0]->IsArrayBuffer()) {
+		std::shared_ptr<BackingStore> bs = info[0].As<ArrayBuffer>()->GetBackingStore();
+		data = static_cast<const uint8_t *>(bs->Data());
+		len = bs->ByteLength();
+	} else {
+		data = view_data(info[0], &len);
+	}
+	if (!data || len < 48)
+		return;
+	size_t size = woff2::ComputeWOFF2FinalSize(data, len);
+	if (size == 0 || size > 256u * 1024 * 1024)
+		return;
+	uint8_t *out = (uint8_t *)malloc(size);
+	if (!out)
+		return;
+	woff2::WOFF2MemoryOut writer(out, size);
+	if (!woff2::ConvertWOFF2ToTTF(data, len, &writer) || writer.Size() == 0) {
+		free(out);
+		return;
+	}
+	std::unique_ptr<BackingStore> store = ArrayBuffer::NewBackingStore(
+	    out, writer.Size(), [](void *p, size_t, void *) { free(p); }, nullptr);
+	info.GetReturnValue().Set(ArrayBuffer::New(iso, std::move(store)));
+}
+
+// getSystemFont(type): a copy of one of the Switch's shared fonts (0 Standard, 1 / 2 Simplified Chinese,
+// 3 Traditional Chinese, 4 Korean, 5 NintendoExt), or null. The runtime's own one is on `$` only.
+void get_system_font(const FunctionCallbackInfo<Value> &info) {
+	Isolate *iso = info.GetIsolate();
+	uint32_t type = 0;
+	if (!info[0]->Uint32Value(iso->GetCurrentContext()).To(&type))
+		return;
+	PlFontData font;
+	if (R_FAILED(plGetSharedFontByType(&font, (PlSharedFontType)type)) || !font.address || !font.size) {
+		info.GetReturnValue().SetNull();
+		return;
+	}
+	uint8_t *buffer = (uint8_t *)malloc(font.size);
+	if (!buffer) {
+		info.GetReturnValue().SetNull();
+		return;
+	}
+	memcpy(buffer, font.address, font.size);
+	std::unique_ptr<BackingStore> bs = ArrayBuffer::NewBackingStore(
+	    buffer, font.size, [](void *p, size_t, void *) { free(p); }, nullptr);
+	info.GetReturnValue().Set(ArrayBuffer::New(iso, std::move(bs)));
+}
+
 void apply_gradient_wipe_mask(const FunctionCallbackInfo<Value> &info) {
 	Local<Context> context = info.GetIsolate()->GetCurrentContext();
 	info.GetReturnValue().Set(false);
@@ -928,6 +986,9 @@ void nx_init_pixels(Isolate *iso, Local<Context> context, Local<Object> global) 
 	NX_SET_FUNC(helpers, "canvasRotateHue", nx_canvas_rotate_hue);
 	NX_SET_FUNC(helpers, "canvasTintRect", nx_canvas_tint_rect);
 	NX_SET_FUNC(helpers, "canvasContext2dMeasureTextWidth", nx_canvas_measure_text_width);
+	NX_SET_FUNC(helpers, "getSystemFont", get_system_font);
+	NX_SET_FUNC(helpers, "canvasHash", nx_canvas_hash);
+	NX_SET_FUNC(helpers, "woff2Decode", woff2_decode);
 	NX_SET_FUNC(helpers, "bytesToBinaryString", bytes_to_binary_string);
 	NX_SET_FUNC(helpers, "binaryStringToBytes", binary_string_to_bytes);
 	NX_SET_FUNC(helpers, "swkbdPrompt", swkbd_prompt);

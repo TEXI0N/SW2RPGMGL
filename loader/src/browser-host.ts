@@ -353,6 +353,22 @@ export function installFontLeakGuard(ctx: any): void {
           self.__drLastFontNative = origGetFont ? origGetFont.call(this) : undefined;
         },
       });
+      // restore() puts the native font back, so the font name read back must follow it: a stale name made
+      // the next drawText see the wrong font (the glyph fallback drew the outline in the Korean font, then the
+      // body with the game font, which has no Korean: dots in the letters).
+      const origSave = ctxProto.save;
+      const origRestore = ctxProto.restore;
+      if (typeof origSave === 'function' && typeof origRestore === 'function') {
+        ctxProto.save = function (this: any) {
+          (this.__drFontStack ??= []).push(this.__drCssFont);
+          return origSave.apply(this, arguments as any);
+        };
+        ctxProto.restore = function (this: any) {
+          const stack = this.__drFontStack;
+          if (stack && stack.length) this.__drCssFont = stack.pop();
+          return origRestore.apply(this, arguments as any);
+        };
+      }
     }
   } catch { /* ignore */ }
 }
@@ -413,6 +429,14 @@ export function syncCanvas2DPluginPrototypes(runtime: Record<string, any> = glob
             } catch { /* ignore */ }
           }
         }
+      }
+      // Helpers a plugin adds to CanvasRenderingContext2D only (OcRam_Lights: ctx.radialGradient(...)) are
+      // missing on the OffscreenCanvas contexts the bitmaps draw with: "ctx.radialGradient is not a function".
+      for (const key of Object.getOwnPropertyNames(c2dProto)) {
+        if (key.startsWith('__') || key in offProto) continue;
+        const d = Object.getOwnPropertyDescriptor(c2dProto, key);
+        if (!d || typeof d.value !== 'function') continue;
+        try { offProto[key] = d.value; } catch { /* ignore */ }
       }
     }
   }
@@ -1734,6 +1758,42 @@ export function createBrowserHost(
     return true;
   };
 
+  // Text fields (<input type=text>, <textarea>): there is no HTML on the Switch, so focusing one opens the Switch's
+  // keyboard (__drNative.swkbdPrompt) with the field's text; the typed text becomes its value, with the `input` and
+  // `change` events a browser sends. Enter is not pressed: the game's own confirm button stays in charge.
+  let fieldKeyboardClosedAt = 0;
+  let fieldKeyboardLogged = false;
+  const TEXT_INPUT_TYPES = new Set(['', 'text', 'search', 'email', 'url', 'tel', 'password']);
+  const openKeyboardForField = (el: any): void => {
+    const tag = String(el?.tagName ?? '');
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA') return;
+    const type = String(el.type ?? el.attributes?.type ?? 'text').toLowerCase();
+    if (tag === 'INPUT' && !TEXT_INPUT_TYPES.has(type)) return;
+    if (el.disabled || el.readOnly || !el.parentNode) return;
+    if (Date.now() - fieldKeyboardClosedAt < 600) return; // focused again right after closing it
+    const prompt = (globalThis as any).__drNative?.swkbdPrompt;
+    if (typeof prompt !== 'function') return;
+    const max = Number(el.maxLength) > 0 ? Math.floor(Number(el.maxLength)) : 0;
+    if (!fieldKeyboardLogged) {
+      fieldKeyboardLogged = true;
+      log('[compat] text field focused: the Switch keyboard opens for it');
+    }
+    let typed: unknown = null;
+    try {
+      typed = prompt(String(el.value ?? ''), max, String(el.placeholder ?? '') || 'Enter text');
+    } catch { /* no keyboard */ }
+    fieldKeyboardClosedAt = Date.now();
+    // the last field the keyboard was used for (a game's own form plugin is confirmed afterwards: mv-compat)
+    (globalThis as any).__drFieldKeyboard = { el, typed: typeof typed === 'string' ? typed : null };
+    if (typeof typed !== 'string') return;
+    const chars = Array.from(typed.replace(tag === 'INPUT' ? /[\r\n]/g : /\r/g, ''));
+    el.value = (max > 0 ? chars.slice(0, max) : chars).join('');
+    for (const name of ['input', 'change']) {
+      try { el.dispatchEvent(new Event(name)); } catch { /* ignore */ }
+      try { el[`on${name}`]?.({ type: name, target: el, currentTarget: el }); } catch { /* ignore */ }
+    }
+  };
+
   class DomNode extends EventTarget {
     children: DomNode[] = [];
     parentNode: DomNode | null = null;
@@ -1887,9 +1947,14 @@ export function createBrowserHost(
       const vp = lastViewport;
       return { x: vp.x, y: vp.y, left: vp.x, top: vp.y, right: vp.x + vp.w, bottom: vp.y + vp.h, width: vp.w, height: vp.h };
     }
-    focus() {}
+    /** A text field getting focus opens the Switch keyboard (games that type into a hidden <input>). */
+    focus() {
+      openKeyboardForField(this);
+    }
     blur() {}
     select() {}
+    /** Mouse capture (MV3D's first-person camera): there is no system pointer to lock. */
+    requestPointerLock() {}
     // JSON.stringify of a real element is `{}` (its properties are accessors). Live2D plugins keep the game
     // canvas in an object that goes into the save file; parentNode/children would make that circular.
     toJSON(): Record<string, never> { return {}; }
@@ -3003,6 +3068,9 @@ export function createBrowserHost(
         default: return new DomNode(tag.toUpperCase());
       }
     }
+    /** Mouse capture: nothing to release (MV3D calls this on every scene change). */
+    exitPointerLock() {}
+    pointerLockElement = null;
     /** Plugins that build HTML dialogs (alert boxes) with Range#createContextualFragment: an empty element. */
     createRange() {
       return {
@@ -3554,6 +3622,12 @@ export function createBrowserHost(
         }
       };
     }
+  }
+
+  // PIXI's bitmap-font loader tests every loaded resource with `data instanceof XMLDocument` (an error without it:
+  // two games froze or stayed black when their first PIXI.Loader resource arrived). Nothing here is one.
+  if (typeof g.XMLDocument !== 'function') {
+    g.XMLDocument = class XMLDocument {};
   }
 
   if (typeof g.DOMParser !== 'function') {

@@ -55,7 +55,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.4.0"
+#define SW2RPGMGL_VERSION "0.4.1"
 #endif
 
 namespace {
@@ -3271,9 +3271,19 @@ void w2c_env_glShaderSource(struct w2c_env*, u32 s, u32 count, u32 strPtrArray, 
 void w2c_env_glTexImage2D(struct w2c_env*, u32 target, u32 lvl, u32 ifmt, u32 w, u32 h,
                           u32 border, u32 fmt, u32 type, u32 pixP) {
   if (pixP && !wasmRange(pixP, glMinPixelBytes(w, h, fmt, type))) return;
+  // WebGL hands out an empty texture cleared to transparent black; native GLES leaves old GPU memory in it.
+  // Games draw into such textures only partly (e.g. a button picture with an effect), so the rest showed
+  // noise. Upload zeros instead (rows padded for any unpack alignment).
+  const void* data = pixP ? wasmPtr(pixP) : nullptr;
+  static std::vector<uint8_t> zeros;
+  if (!pixP && w && h && w <= 8192 && h <= 8192) {
+    const uint64_t need = glMinPixelBytes(w, h, fmt, type) + static_cast<uint64_t>(h) * 8 + 8;
+    if (zeros.size() < need) zeros.assign(need, 0);
+    data = zeros.data();
+  }
   glTexImage2D(target, static_cast<GLint>(lvl), static_cast<GLint>(ifmt),
                static_cast<GLsizei>(w), static_cast<GLsizei>(h), static_cast<GLint>(border),
-               fmt, type, pixP ? wasmPtr(pixP) : nullptr);
+               fmt, type, data);
 }
 void w2c_env_glTexParameteri(struct w2c_env*, u32 t, u32 p, u32 v) { glTexParameteri(t, p, static_cast<GLint>(v)); }
 void w2c_env_glTexSubImage2D(struct w2c_env*, u32 target, u32 lvl, u32 xo, u32 yo,
@@ -3542,12 +3552,15 @@ int main(int argc, char* argv[]) {
   g_logFile = fopen((g_launcherDir + "/log/wolf.log").c_str(), "wb");
   {
     // Basic / Advanced log, before anything else is written
+    // the game's own setting, else the launcher-wide one (X menu "Log (All Games)": <launcherDir>/sw2rpgmgl.json)
     sw2json::JVal settings;
     std::string source;
-    if (readGameSettings(g_gameDir, settings, source)) {
-      const sw2json::JVal* lv = sw2json::jsonGet(settings, "log");
-      g_logAdvanced = lv && lv->type == sw2json::JVal::Str && lv->s == "advanced";
-    }
+    const sw2json::JVal* lv = nullptr;
+    if (readGameSettings(g_gameDir, settings, source)) lv = sw2json::jsonGet(settings, "log");
+    sw2json::JVal all;
+    std::string allSource;
+    if (!lv && readGameSettings(g_launcherDir, all, allSource)) lv = sw2json::jsonGet(all, "log");
+    g_logAdvanced = lv && lv->type == sw2json::JVal::Str && lv->s == "advanced";
   }
   logMsg("=== SW2RPGMGL v" SW2RPGMGL_VERSION " — WOLF RPG Editor Engine (wolf.log) ===");
   if (g_logAdvanced) logMsg("[log] advanced log on");

@@ -1210,6 +1210,7 @@ export function installNodeCompat(
   logFn?: (s: string) => void,
   gameDir?: string,
   gameTitle = 'RPG Maker MV',
+  exeName = 'Game.exe',
 ): void {
   const cleanWww = wwwRoot.replace(/\/+$/, '');
   const appRoot = (gameDir || cleanWww.replace(/\/www$/i, '')).replace(/\/+$/, '');
@@ -2265,7 +2266,7 @@ export function installNodeCompat(
   const proc = {
     platform: 'switch2',
     arch: 'arm64',
-    execPath: `${appRoot}/Game.exe`,
+    execPath: `${appRoot}/${exeName}`,
     env: {
       APPDATA: cleanSaveDir,
       LOCALAPPDATA: cleanSaveDir,

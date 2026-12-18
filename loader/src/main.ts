@@ -11,6 +11,13 @@ import { createInputBridge } from './input';
 import { installButtonMap } from './button-map';
 import { stopLoadingCancel, watchLoadingCancel } from './loading-cancel';
 import { installHiResText } from './hires-text';
+import { installMapRefreshThrottle } from './map-refresh';
+import { installWindowSizeSkip } from './window-size';
+import { installFadeInWait } from './fade-wait';
+import { installPictureSwapKeep } from './picture-swap';
+import { installSpineHalfRate } from './spine-rate';
+import { installMvImageKeep } from './mv-image-keep';
+import { installMvPreloadPace } from './mv-preload-pace';
 import { installNameKeyboard } from './name-keyboard';
 import { configureStickMouse, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse, stickMouseHooks } from './stick-mouse';
 import {
@@ -362,6 +369,7 @@ async function launchGame(
     log,
     game.gameDir,
     title,
+    game.config.exe,
   );
 
   // Load core scripts in exact DOM order (pixi, rpg_core..rpg_windows, plugins.js, main.js)
@@ -394,6 +402,13 @@ async function launchGame(
   logRuntimeDiagnostics(runtime, { skippedScripts: host.getSkippedScripts?.() });
   installButtonMap(runtime, game.config.buttons, log, game.config.keys);
   if (game.config.sharpText !== false) installHiResText(runtime, log);
+  installMapRefreshThrottle(runtime, log);
+  installWindowSizeSkip(runtime, log);
+  installFadeInWait(runtime, log);
+  installPictureSwapKeep(runtime, log);
+  installSpineHalfRate(runtime, log);
+  installMvImageKeep(runtime, log);
+  installMvPreloadPace(runtime, log);
   installNameKeyboard(runtime, log);
   configureStickMouse(game.config.input, game.config.pointer);
   stickMouseHooks.saveSettings = () => { saveStickMouseSettings(game.gameDir, stickMouse, log); };

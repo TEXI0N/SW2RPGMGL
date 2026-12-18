@@ -1,6 +1,7 @@
 // Text drawing caches for canvas.cc. RPG Maker draws every text twice (outline, then body), and nx.js shaped it up
 // to four times for that and stroked all outlines again. Included by canvas.cc only; everything runs on one thread.
 #pragma once
+#include <algorithm>
 #include <harfbuzz/hb.h>
 #include <math.h>
 #include <optional>
@@ -14,6 +15,8 @@
 
 #include "include/core/SkCanvas.h"
 #include "include/core/SkFont.h"
+#include "include/core/SkImage.h"
+#include "include/core/SkImageInfo.h"
 #include "include/core/SkPath.h"
 #include "include/core/SkPathBuilder.h"
 #include "include/core/SkPathUtils.h"
@@ -25,6 +28,7 @@ namespace nx_text {
 struct Stats {
 	uint64_t fill_n, fill_t, stroke_n, stroke_t, shape_n, shape_t, shape_hit, outline_n, outline_t, outline_hit;
 	uint64_t checked, check_max, off;
+	uint64_t mask_hit, mask_made; // outlined texts drawn from a ready mask / masks made
 };
 inline Stats stats = {};
 
@@ -158,7 +162,7 @@ inline const Run &shape(hb_font_t *font, const char *text) {
 // ---- outlines ----
 
 struct OutlineKey {
-	uint32_t typeface, size, width, miter;
+	uint32_t typeface, size, width, miter, res; // res: the canvas scale the outline is made for
 	uint16_t glyph;
 	uint8_t join, cap;
 	bool operator==(const OutlineKey &o) const { return memcmp(this, &o, sizeof o) == 0; }
@@ -173,12 +177,69 @@ struct OutlineHash {
 };
 inline std::unordered_map<OutlineKey, SkPath, OutlineHash> outlines, outlines_old; // two generations, as runs
 
+struct MaskEntry {
+	uint32_t typeface, size, width, miter, fx, fy, sx, sy;
+	uint8_t join, cap;
+	std::vector<SkGlyphID> glyphs;
+	std::vector<SkPoint> pos;
+	sk_sp<SkImage> mask; // null: seen once
+	int dx, dy;          // mask origin relative to the whole-pixel part of the translation
+	size_t bytes;        // of the mask
+};
+// Two generations, as runs; at most 400 texts or 12 MB of masks in each.
+inline std::unordered_map<uint64_t, MaskEntry> masks, masks_old;
+inline size_t mask_bytes = 0, mask_bytes_old = 0;
+constexpr size_t kMaskGenBytes = 12u << 20;
+
+// Outlines of single glyphs on scaled canvases (2x text), at quarter-pixel positions: numbers that change every
+// frame are made of the same few glyphs. Drawn glyph by glyph, as browsers draw stroked text.
+struct GlyphMaskKey {
+	uint32_t typeface, size, width, miter, sx, sy;
+	uint16_t glyph;
+	uint8_t join, cap, qx, qy;
+	bool operator==(const GlyphMaskKey &o) const { return memcmp(this, &o, sizeof o) == 0; }
+};
+struct GlyphMaskHash {
+	size_t operator()(const GlyphMaskKey &k) const {
+		uint64_t h = 1469598103934665603ull;
+		const uint8_t *p = (const uint8_t *)&k;
+		for (size_t i = 0; i < sizeof k; i++) h = (h ^ p[i]) * 1099511628211ull;
+		return (size_t)h;
+	}
+};
+struct GlyphMask {
+	sk_sp<SkImage> img; // null: an empty glyph (space)
+	int x0, y0;         // mask origin relative to the glyph's whole-pixel device position
+	size_t bytes;
+};
+inline std::unordered_map<GlyphMaskKey, GlyphMask, GlyphMaskHash> gmasks, gmasks_old;
+inline size_t gmask_bytes = 0;
+
+inline void masks_clear() {
+	masks.clear();
+	masks_old.clear();
+	mask_bytes = mask_bytes_old = 0;
+	gmasks.clear();
+	gmasks_old.clear();
+	gmask_bytes = 0;
+}
+
+// Room for one more entry in the current generation (pointers into `masks` are invalid afterwards).
+inline void masks_room() {
+	if (masks.size() < 400 && mask_bytes < kMaskGenBytes) return;
+	masks_old.clear();
+	masks_old.swap(masks);
+	mask_bytes_old = mask_bytes;
+	mask_bytes = 0;
+}
+
 inline void font_gone(hb_font_t *hb = nullptr, uint32_t typeface_id = 0) {
 	if (!hb && typeface_id == 0) {
 		runs.clear();
 		runs_old.clear();
 		outlines.clear();
 		outlines_old.clear();
+		masks_clear();
 		return;
 	}
 	if (hb) {
@@ -188,6 +249,10 @@ inline void font_gone(hb_font_t *hb = nullptr, uint32_t typeface_id = 0) {
 	if (typeface_id != 0) {
 		std::erase_if(outlines, [typeface_id](const auto &kv) { return kv.first.typeface == typeface_id; });
 		std::erase_if(outlines_old, [typeface_id](const auto &kv) { return kv.first.typeface == typeface_id; });
+		std::erase_if(masks, [typeface_id](const auto &kv) { return kv.second.typeface == typeface_id; });
+		std::erase_if(masks_old, [typeface_id](const auto &kv) { return kv.second.typeface == typeface_id; });
+		std::erase_if(gmasks, [typeface_id](const auto &kv) { return kv.first.typeface == typeface_id; });
+		std::erase_if(gmasks_old, [typeface_id](const auto &kv) { return kv.first.typeface == typeface_id; });
 	}
 }
 
@@ -208,9 +273,10 @@ inline SkPath glyph_path(const SkFont &font, const std::vector<SkGlyphID> &glyph
 	return acc.snapshot();
 }
 
-// What Skia turns the stroked glyphs into before it fills them, put together from single glyphs.
+// What Skia turns the stroked glyphs into before it fills them, put together from single glyphs. `res` is the canvas
+// scale: Skia strokes text drawn at 2x (sharp window text) with twice the precision, so the outlines are made for it.
 inline SkPath outline_path(const SkFont &font, const std::vector<SkGlyphID> &glyphs, const std::vector<SkPoint> &pos,
-                           const SkPaint &paint) {
+                           const SkPaint &paint, float res) {
 	OutlineKey key;
 	memset(&key, 0, sizeof key);
 	key.typeface = font.getTypeface()->uniqueID();
@@ -219,6 +285,7 @@ inline SkPath outline_path(const SkFont &font, const std::vector<SkGlyphID> &gly
 	key.miter = bits(paint.getStrokeMiter());
 	key.join = (uint8_t)paint.getStrokeJoin();
 	key.cap = (uint8_t)paint.getStrokeCap();
+	key.res = bits(res);
 	SkPathBuilder acc;
 	for (size_t i = 0; i < glyphs.size(); i++) {
 		key.glyph = glyphs[i];
@@ -241,7 +308,10 @@ inline SkPath outline_path(const SkFont &font, const std::vector<SkGlyphID> &gly
 			std::optional<SkPath> gp = font.getPath(glyphs[i]);
 			if (gp && !gp->isEmpty()) {
 				SkPathBuilder b;
-				skpathutils::FillPathWithPaint(*gp, paint, &b);
+				if (res == 1.0f)
+					skpathutils::FillPathWithPaint(*gp, paint, &b);
+				else
+					skpathutils::FillPathWithPaint(*gp, paint, &b, nullptr, SkMatrix::Scale(res, res));
 				stroked = b.snapshot();
 			}
 			it = outlines.emplace(key, stroked).first;
@@ -293,18 +363,243 @@ inline uint64_t compare(const SkPath &stroke_me, const SkPath &fill_me, const Sk
 	return worst;
 }
 
-// Glyph outlines in the stroke style of `paint`. Software canvases without scaling use the cached outlines; the first
+// ---- outlined texts as ready masks ----
+// Filling the stroked outline path is the slow part of an outlined text on the Switch (~0.4 ms each), and games redraw
+// the same texts every frame (HUDs). A text drawn a second time at the same sub-pixel position gets its filled
+// outline rasterized once into an A8 mask, made by the same rasterizer at the same position, so the pixels are the
+// same; later draws copy the mask in the paint's colour.
+inline bool mask_matches(const MaskEntry &e, const MaskEntry &k) {
+	return e.typeface == k.typeface && e.size == k.size && e.width == k.width && e.miter == k.miter && e.fx == k.fx &&
+	       e.fy == k.fy && e.sx == k.sx && e.sy == k.sy && e.join == k.join && e.cap == k.cap && e.glyphs == k.glyphs &&
+	       e.pos.size() == k.pos.size() && (k.pos.empty() || memcmp(e.pos.data(), k.pos.data(), k.pos.size() * sizeof(SkPoint)) == 0);
+}
+
+inline uint64_t mask_hash(const MaskEntry &k) {
+	uint64_t h = 1469598103934665603ull;
+	auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+	mix(k.typeface); mix(k.size); mix(k.width); mix(k.miter); mix(k.fx); mix(k.fy); mix(k.sx); mix(k.sy); mix(k.join); mix(k.cap);
+	for (SkGlyphID g : k.glyphs) mix(g);
+	for (const SkPoint &p : k.pos) { mix(bits(p.x())); mix(bits(p.y())); }
+	return h;
+}
+
+// Draws the outline from a mask when there is one; returns false when the caller draws it (and makes the mask).
+inline MaskEntry *mask_find(const MaskEntry &key, uint64_t h) {
+	auto it = masks.find(h);
+	if (it != masks.end()) return mask_matches(it->second, key) ? &it->second : nullptr;
+	auto old = masks_old.find(h);
+	if (old == masks_old.end() || !mask_matches(old->second, key)) return nullptr;
+	MaskEntry moved = std::move(old->second);
+	masks_old.erase(old);
+	mask_bytes_old -= std::min(mask_bytes_old, moved.bytes);
+	masks_room();
+	mask_bytes += moved.bytes;
+	return &masks.emplace(h, std::move(moved)).first->second;
+}
+
+inline void mask_draw(SkCanvas *cr, const MaskEntry &e, const SkMatrix &ctm, const SkPaint &paint) {
+	SkPaint p(paint);
+	p.setStyle(SkPaint::kFill_Style);
+	cr->save();
+	cr->resetMatrix();
+	cr->drawImage(e.mask, (SkScalar)((int)floorf(ctm.getTranslateX()) + e.dx),
+	              (SkScalar)((int)floorf(ctm.getTranslateY()) + e.dy), SkSamplingOptions(), &p);
+	cr->restore();
+}
+
+// `stroke`: null when `path` is the filled outline; else `path` is the plain glyphs and Skia strokes them itself.
+inline bool mask_make(MaskEntry &e, const SkPath &path, const SkMatrix &ctm, bool aa, const SkPaint *stroke = nullptr) {
+	SkRect storage;
+	const SkRect &src = stroke ? stroke->computeFastStrokeBounds(path.getBounds(), &storage) : path.getBounds();
+	const SkRect b = ctm.mapRect(src);
+	if (b.isEmpty()) return false;
+	const int x0 = (int)floorf(b.left()) - 1, y0 = (int)floorf(b.top()) - 1;
+	const int w = (int)ceilf(b.right()) + 1 - x0, h = (int)ceilf(b.bottom()) + 1 - y0;
+	if (w < 1 || h < 1 || w > 2048 || h > 512 || mask_bytes + (size_t)w * h > kMaskGenBytes) return false;
+	sk_sp<SkSurface> s = SkSurfaces::Raster(SkImageInfo::MakeA8(w, h));
+	if (!s) return false;
+	SkCanvas *c = s->getCanvas();
+	c->clear(SK_ColorTRANSPARENT);
+	c->translate((SkScalar)-x0, (SkScalar)-y0);
+	c->concat(ctm);
+	SkPaint p;
+	if (stroke) {
+		p = *stroke;
+		p.setShader(nullptr);
+		p.setBlendMode(SkBlendMode::kSrcOver);
+		p.setAlphaf(1.0f);
+	} else {
+		p.setAntiAlias(aa);
+		p.setStyle(SkPaint::kFill_Style);
+	}
+	p.setColor(SK_ColorBLACK);
+	c->drawPath(path, p);
+	e.mask = s->makeImageSnapshot();
+	if (!e.mask) return false;
+	e.dx = x0 - (int)floorf(ctm.getTranslateX());
+	e.dy = y0 - (int)floorf(ctm.getTranslateY());
+	e.bytes = (size_t)w * h;
+	mask_bytes += e.bytes;
+	stats.mask_made++;
+	return true;
+}
+
+// The outline of one glyph at quarter-pixel position (qx, qy), stroked by Skia into an A8 mask. Null when it
+// cannot be made (then the caller draws the text the usual way).
+inline const GlyphMask *glyph_mask(const SkFont &font, SkGlyphID g, const SkMatrix &ctm, const SkPaint &paint,
+                                   const GlyphMaskKey &k) {
+	auto it = gmasks.find(k);
+	if (it != gmasks.end()) {
+		stats.mask_hit++;
+		return &it->second;
+	}
+	auto old = gmasks_old.find(k);
+	if (old != gmasks_old.end()) {
+		stats.mask_hit++;
+		GlyphMask moved = std::move(old->second);
+		gmasks_old.erase(old);
+		gmask_bytes += moved.bytes;
+		return &gmasks.emplace(k, std::move(moved)).first->second;
+	}
+	if (gmasks.size() >= 3000 || gmask_bytes >= kMaskGenBytes) {
+		gmasks_old.clear();
+		gmasks_old.swap(gmasks);
+		gmask_bytes = 0;
+	}
+	GlyphMask m {};
+	std::optional<SkPath> gp = font.getPath(g);
+	if (gp && !gp->isEmpty()) {
+		SkMatrix place = SkMatrix::Translate(k.qx * 0.25f, k.qy * 0.25f);
+		place.preScale(ctm.getScaleX(), ctm.getScaleY());
+		SkRect storage;
+		const SkRect b = place.mapRect(paint.computeFastStrokeBounds(gp->getBounds(), &storage));
+		const int x0 = (int)floorf(b.left()) - 1, y0 = (int)floorf(b.top()) - 1;
+		const int w = (int)ceilf(b.right()) + 1 - x0, h = (int)ceilf(b.bottom()) + 1 - y0;
+		if (w < 1 || h < 1 || w > 512 || h > 512)
+			return nullptr;
+		sk_sp<SkSurface> s = SkSurfaces::Raster(SkImageInfo::MakeA8(w, h));
+		if (!s)
+			return nullptr;
+		SkCanvas *c = s->getCanvas();
+		c->clear(SK_ColorTRANSPARENT);
+		c->translate((SkScalar)-x0, (SkScalar)-y0);
+		c->concat(place);
+		SkPaint p(paint);
+		p.setShader(nullptr);
+		p.setBlendMode(SkBlendMode::kSrcOver);
+		p.setColor(SK_ColorBLACK);
+		c->drawPath(*gp, p);
+		m.img = s->makeImageSnapshot();
+		if (!m.img)
+			return nullptr;
+		m.x0 = x0;
+		m.y0 = y0;
+		m.bytes = (size_t)w * h;
+		gmask_bytes += m.bytes;
+	}
+	stats.mask_made++;
+	return &gmasks.emplace(k, std::move(m)).first->second;
+}
+
+// Glyph outlines in the stroke style of `paint`. Scaled software canvases (2x text) use masks Skia strokes itself.
+// Software canvases without scaling use the cached outlines; the first
 // ones are drawn both ways and compared, and the cache is not used any more if they differ visibly.
 inline void draw_outlines(SkCanvas *cr, const SkFont &font, const std::vector<SkGlyphID> &glyphs,
                           const std::vector<SkPoint> &pos, const SkPaint &paint) {
 	const SkMatrix ctm = cr->getTotalMatrix();
-	const bool cached = !stats.off && font.getTypeface() && !cr->recordingContext() && !paint.getPathEffect() &&
-	                    paint.getStrokeWidth() > 1.5f && ctm.isTranslate() && glyphs.size() <= 200;
-	if (!cached) {
+	const bool usable = font.getTypeface() && !cr->recordingContext() && !paint.getPathEffect() &&
+	                    paint.getStrokeWidth() > 1.5f && glyphs.size() <= 200;
+	// scaled (sharp window text at 2x): no cached outlines, but one mask per glyph that Skia strokes itself
+	const bool scaled = usable && !ctm.isTranslate() && ctm.isScaleTranslate() && ctm.getScaleX() > 0 && ctm.getScaleY() > 0;
+	const bool cached = usable && !stats.off && ctm.isTranslate();
+	if (!cached && !scaled) {
 		cr->drawPath(glyph_path(font, glyphs, pos), paint);
 		return;
 	}
-	const SkPath path = outline_path(font, glyphs, pos, paint);
+	// a text drawn before at the same sub-pixel position: from its mask
+	const bool maskable = !paint.getShader() && !paint.getMaskFilter() && !paint.getImageFilter() &&
+	                      (scaled || stats.checked >= 6);
+	MaskEntry key {};
+	uint64_t h = 0;
+	MaskEntry *entry = nullptr;
+	if (maskable && !scaled) {
+		const float tx = ctm.getTranslateX(), ty = ctm.getTranslateY();
+		key.typeface = font.getTypeface()->uniqueID();
+		key.size = bits(font.getSize());
+		key.width = bits(paint.getStrokeWidth());
+		key.miter = bits(paint.getStrokeMiter());
+		key.join = (uint8_t)paint.getStrokeJoin();
+		key.cap = (uint8_t)paint.getStrokeCap();
+		key.fx = bits(tx - floorf(tx));
+		key.fy = bits(ty - floorf(ty));
+		key.sx = bits(ctm.getScaleX());
+		key.sy = bits(ctm.getScaleY());
+		key.glyphs = glyphs;
+		key.pos = pos;
+		h = mask_hash(key);
+		entry = mask_find(key, h);
+		if (entry && entry->mask) {
+			stats.mask_hit++;
+			mask_draw(cr, *entry, ctm, paint);
+			return;
+		}
+	}
+	if (scaled) {
+		if (maskable) {
+			GlyphMaskKey gk;
+			memset(&gk, 0, sizeof gk);
+			gk.typeface = font.getTypeface()->uniqueID();
+			gk.size = bits(font.getSize());
+			gk.width = bits(paint.getStrokeWidth());
+			gk.miter = bits(paint.getStrokeMiter());
+			gk.join = (uint8_t)paint.getStrokeJoin();
+			gk.cap = (uint8_t)paint.getStrokeCap();
+			gk.sx = bits(ctm.getScaleX());
+			gk.sy = bits(ctm.getScaleY());
+			struct Piece { sk_sp<SkImage> img; int x, y; }; // own references: the cache may move on meanwhile
+			std::vector<Piece> pieces;
+			pieces.reserve(glyphs.size());
+			bool ok = true;
+			for (size_t i = 0; i < glyphs.size() && ok; i++) {
+				const SkPoint d = ctm.mapPoint(pos[i]);
+				int ix = (int)floorf(d.x()), iy = (int)floorf(d.y());
+				int qx = (int)((d.x() - ix) * 4.0f + 0.5f), qy = (int)((d.y() - iy) * 4.0f + 0.5f);
+				if (qx >= 4) { ix++; qx = 0; }
+				if (qy >= 4) { iy++; qy = 0; }
+				gk.glyph = glyphs[i];
+				gk.qx = (uint8_t)qx;
+				gk.qy = (uint8_t)qy;
+				const GlyphMask *m = glyph_mask(font, glyphs[i], ctm, paint, gk);
+				if (!m) ok = false;
+				else if (m->img) pieces.push_back({m->img, ix + m->x0, iy + m->y0});
+			}
+			if (ok) {
+				SkPaint p(paint);
+				p.setStyle(SkPaint::kFill_Style);
+				cr->save();
+				cr->resetMatrix();
+				for (const Piece &pc : pieces)
+					cr->drawImage(pc.img, (SkScalar)pc.x, (SkScalar)pc.y, SkSamplingOptions(), &p);
+				cr->restore();
+				return;
+			}
+		}
+		cr->drawPath(glyph_path(font, glyphs, pos), paint);
+		return;
+	}
+	const SkPath path = outline_path(font, glyphs, pos, paint, 1.0f);
+	if (maskable) {
+		if (entry) { // second time: make the mask, draw from it
+			if (mask_make(*entry, path, ctm, paint.isAntiAlias())) {
+				mask_draw(cr, *entry, ctm, paint);
+				return;
+			}
+		} else { // first time: remembered
+			masks_room();
+			key.bytes = 0;
+			masks.emplace(h, std::move(key));
+		}
+	}
 	if (stats.checked < 6) {
 		const SkPath plain = glyph_path(font, glyphs, pos);
 		const uint64_t d = compare(plain, path, paint, ctm);
@@ -315,6 +610,7 @@ inline void draw_outlines(SkCanvas *cr, const SkFont &font, const std::vector<Sk
 			stats.off = 1;
 			outlines.clear();
 			outlines_old.clear();
+			masks_clear();
 			cr->drawPath(plain, paint);
 			return;
 		}

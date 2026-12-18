@@ -40,6 +40,9 @@ export interface GameConfig {
   buttons?: ButtonMap;
   /** Keyboard keys pressed by buttons, set in the game's Controls (see button-map.ts). */
   keys?: KeyMap;
+  /** The program name the game sees (process.execPath), e.g. "Game_E.exe" for games that pick their language by
+   *  the name of the exe they were started as. Set in the launcher ("Start As"); the default is Game.exe. */
+  exe?: string;
   /** Log detail for this game: 'advanced' writes everything (see log.ts); the default is basic. */
   log?: 'basic' | 'advanced';
   /** Window text drawn at 2x so it stays sharp when the game is scaled up (default true; see hires-text.ts). */
@@ -224,7 +227,35 @@ function countWolfSaveFiles(
   return count;
 }
 
+/** The launcher folder of a game in <launcher>/games/..., or null. */
+export function launcherDirOfGame(gameDir: string): string | null {
+  const i = gameDir.indexOf('/games/');
+  return i > 0 ? gameDir.slice(0, i) : null;
+}
+
+/**
+ * The game's settings; "log" comes from the launcher-wide sw2rpgmgl.json (X menu, "Log (All Games)") when the
+ * game's own file has none.
+ */
 function parseGameConfig(
+  sw: Pick<SwitchApi, 'readFileSync'>,
+  gameDir: string,
+): GameConfig {
+  const cfg = parseOwnGameConfig(sw, gameDir);
+  if (cfg.log === undefined) {
+    const dir = launcherDirOfGame(gameDir);
+    const raw = dir ? readTextSyncSafe(sw, `${dir}/sw2rpgmgl.json`) : null;
+    if (raw) {
+      try {
+        const all = JSON.parse(raw);
+        if (all?.log === 'advanced' || all?.log === 'basic') cfg.log = all.log;
+      } catch { /* not valid: the default */ }
+    }
+  }
+  return cfg;
+}
+
+function parseOwnGameConfig(
   sw: Pick<SwitchApi, 'readFileSync'>,
   gameDir: string,
 ): GameConfig {
@@ -276,6 +307,7 @@ function parseGameConfig(
     const keys = parseKeyMap(parsed.keys);
     if (keys) cfg.keys = keys;
     if (parsed.log === 'advanced' || parsed.log === 'basic') cfg.log = parsed.log;
+    if (typeof parsed.exe === 'string' && /^[^/\\:]+\.exe$/i.test(parsed.exe.trim())) cfg.exe = parsed.exe.trim();
     if (typeof parsed.sharpText === 'boolean') cfg.sharpText = parsed.sharpText;
     if (parsed.input === 'gamepad' || parsed.input === 'mouse' || parsed.input === 'mouse-left' ||
       parsed.input === 'mouse-joycon') cfg.input = parsed.input;

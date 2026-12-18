@@ -5,7 +5,7 @@
 import { FILTER_LABELS, type BrowserHost, type DisplayMode, type FilterMode } from './browser-host';
 import type { GameEntry } from './games';
 import type { InputBridge } from './input';
-import { getSwitch, log } from './log';
+import { getSwitch, isAdvancedLog, log } from './log';
 import { HUD_MODE_LABELS, nextHudMode, type HudMode } from './perf-hud';
 import { createControlsPage, drawQuickMenuPanel, edgeKeys, readMenuKeys } from './quick-menu-ui';
 import { nextStickMouseMode, releaseStickMouse, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse } from './stick-mouse';
@@ -53,9 +53,20 @@ export function createQuickMenu(o: QuickMenuOptions): QuickMenu {
   // keys held when the menu opened (or on the last frame) do nothing until released
   let prevKeys = allKeys(true);
 
+  let openedAt = 0;
   function setOpen(next: boolean): void {
     if (open === next) return;
     open = next;
+    // Advanced log: the game is paused meanwhile, so a long frame right after "closed" is this time (MV counts it
+    // as "other" in [mv-hitch]); MZ does not time the frames while it is open.
+    if (isAdvancedLog()) {
+      if (open) {
+        openedAt = Date.now();
+        log(`${tag} quick menu opened`);
+      } else {
+        log(`${tag} quick menu closed after ${((Date.now() - openedAt) / 1000).toFixed(1)} s`);
+      }
+    }
     input.setOverlayOpen(open);
     page = 'main';
     if (open) prevKeys = allKeys(true);

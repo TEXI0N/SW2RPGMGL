@@ -4,8 +4,10 @@
  * The Switch canvas draws a whole string with one font and shows a box for every character that font does
  * not have. On PC the browser quietly takes such characters from another font. Here every game font's
  * character table (cmap) is read when it is registered; when text is drawn or measured, runs of characters
- * the font lacks are drawn with the Switch system font ("system-ui", Latin + Japanese) instead. The rest of
- * the text keeps the game font, and alignment, maxWidth and measureText stay consistent.
+ * the font lacks are drawn with the Switch system font ("system-ui", Latin + Japanese) instead; characters that
+ * one lacks too (Korean, Chinese only in Simplified or Traditional) come from the Switch's other built-in fonts,
+ * loaded the first time such a character is drawn. The rest of the text keeps the game font, and alignment,
+ * maxWidth and measureText stay consistent.
  * Example: the full-width yen sign "￥" used as a currency in a game whose only font is Latin/Korean.
  */
 
@@ -18,6 +20,25 @@ interface Coverage {
 
 const coverageByFamily = new Map<string, Coverage>();
 const FALLBACK_FAMILY = 'system-ui';
+/** Families added to the font set (lower case): any other one is drawn with the system font. */
+const knownFamilies = new Set<string>();
+const SYSTEM_FAMILIES = new Set(['system-ui', 'sans-serif', 'serif', 'monospace', 'cursive', 'fantasy']);
+
+function familyKey(family: unknown): string {
+  return String(family ?? '').replace(/["']/g, '').trim().toLowerCase();
+}
+
+/**
+ * Characters the font `primary` has. A family the font set does not know (a PC font such as "Segoe UI Symbol")
+ * or a generic one is drawn with the Switch system font, so its characters are the system font's.
+ */
+function coverageOf(primary: string): Coverage | undefined {
+  const cov = coverageByFamily.get(primary);
+  if (cov) return cov;
+  if (!SYSTEM_FAMILIES.has(primary) && knownFamilies.has(primary)) return undefined;
+  if (!SYSTEM_FAMILIES.has(primary) && !systemFontSet) return undefined; // no font set (tests): unknown
+  return standardFontCoverage() ?? undefined;
+}
 
 function newCoverage(): Coverage {
   return { bmp: new Uint8Array(8192), astral: [] };
@@ -110,7 +131,8 @@ export function readFontCoverage(data: ArrayBuffer | ArrayBufferView): Coverage 
  * two fonts as 'rmmz-mainfont' draws with the first; merging both said "has everything" and boxes stayed.)
  */
 export function registerFontCoverage(family: string, data: ArrayBuffer | ArrayBufferView): void {
-  const key = String(family ?? '').replace(/["']/g, '').trim().toLowerCase();
+  const key = familyKey(family);
+  if (key) knownFamilies.add(key);
   if (!key || key === FALLBACK_FAMILY || key === 'sans-serif' || coverageByFamily.has(key)) return;
   const cov = readFontCoverage(data);
   if (cov) coverageByFamily.set(key, cov);
@@ -159,6 +181,10 @@ const LOOKALIKES: Record<number, number[]> = {
   0x2500: [0x2015, 0x2014, 0x2d], 0x301c: [0xff5e, 0x7e], 0xff5e: [0x301c, 0x7e],
   0x2764: [0x2665], 0x2665: [0x2764], 0x2661: [0x2665, 0x2764],
   0x2018: [0x27], 0x2019: [0x27], 0x201c: [0x22], 0x201d: [0x22], 0x30fb: [0xb7],
+  // small triangles -> the large ones (the Switch fonts have only those)
+  0x25be: [0x25bc], 0x25b4: [0x25b2], 0x25b8: [0x25b6], 0x25c2: [0x25c0],
+  0x25bf: [0x25bd], 0x25b5: [0x25b3], 0x25b9: [0x25b7], 0x25c3: [0x25c1],
+  0x2039: [0x3c], 0x203a: [0x3e],
 };
 
 /**
@@ -171,6 +197,102 @@ function systemFontChar(cp: number, ch: string): string {
   return ch;
 }
 
+/** The Switch's other built-in fonts (shared fonts), for characters the Standard font (system-ui) lacks. */
+const SYSTEM_EXTRA_FONTS: Array<{ type: number; family: string }> = [
+  { type: 4, family: 'sw2-system-ko' },  // Korean
+  { type: 1, family: 'sw2-system-sc' },  // Simplified Chinese
+  { type: 2, family: 'sw2-system-scx' }, // Simplified Chinese, extension
+  { type: 3, family: 'sw2-system-tc' },  // Traditional Chinese
+];
+let standardCoverage: Coverage | null | undefined; // undefined: not read yet
+const extraCoverage = new Map<number, Coverage | null>();
+const systemFamilyCache = new Map<number, string>();
+let systemFontFace: any = null; // the native FontFace and font set, set by installGlyphFallback
+let systemFontSet: any = null;
+let systemFontLog: LogFn | undefined;
+let missingLogged = 0;
+
+function readSystemFont(type: number): ArrayBuffer | null {
+  try {
+    const native = (globalThis as any).__drNative; // the runtime deletes `$` before game code runs
+    return typeof native?.getSystemFont === 'function' ? native.getSystemFont(type) : null;
+  } catch {
+    return null;
+  }
+}
+
+function standardFontCoverage(): Coverage | null {
+  if (standardCoverage === undefined) {
+    const data = readSystemFont(0);
+    standardCoverage = data ? readFontCoverage(data) : null;
+  }
+  return standardCoverage;
+}
+
+/** The family that draws `cp` when the game font lacks it: system-ui, or the first other built-in font that has it. */
+export function systemFamilyFor(cp: number): string {
+  const cached = systemFamilyCache.get(cp);
+  if (cached) return cached;
+  standardFontCoverage();
+  let family = FALLBACK_FAMILY;
+  if (standardCoverage && !covers(standardCoverage, cp) && systemFontFace && systemFontSet) {
+    for (const x of SYSTEM_EXTRA_FONTS) {
+      if (!extraCoverage.has(x.type)) {
+        let cov: Coverage | null = null;
+        const data = readSystemFont(x.type);
+        if (data) {
+          cov = readFontCoverage(data);
+          try {
+            if (cov) systemFontSet.add(new systemFontFace(x.family, data));
+          } catch {
+            cov = null;
+          }
+        }
+        extraCoverage.set(x.type, cov);
+        systemFontLog?.(`[fonts] Switch built-in font '${x.family}' ${cov ? `loaded (${Math.round(((data as ArrayBuffer).byteLength) / 1024)} KB)` : 'not available'}`);
+      }
+      const cov = extraCoverage.get(x.type);
+      if (cov && covers(cov, cp)) {
+        family = x.family;
+        break;
+      }
+    }
+    if (family === FALLBACK_FAMILY && missingLogged < 3 && !isBlank(cp)) {
+      missingLogged++;
+      systemFontLog?.(`[fonts] no Switch font has "${String.fromCodePoint(cp)}" (U+${cp.toString(16).toUpperCase()}): drawn as a box`);
+    }
+  }
+  if (systemFamilyCache.size >= 4096) systemFamilyCache.clear();
+  systemFamilyCache.set(cp, family);
+  return family;
+}
+
+/** For tests: forget the system font coverage. */
+export function resetSystemFonts(): void {
+  standardCoverage = undefined;
+  extraCoverage.clear();
+  systemFamilyCache.clear();
+}
+
+/** Runs ready to draw: the game font (null) or a system family for each run. */
+export function fontRunsFor(runs: Array<[string, boolean]>): Array<[string, string | null]> {
+  const out: Array<[string, string | null]> = [];
+  for (const [s, fb] of runs) {
+    if (!fb) {
+      out.push([s, null]);
+      continue;
+    }
+    for (const ch of s) {
+      const cp = ch.codePointAt(0)!;
+      const family = isBlank(cp) && out.length && out[out.length - 1][1] ? out[out.length - 1][1]! : systemFamilyFor(cp);
+      const last = out[out.length - 1];
+      if (last && last[1] === family) last[0] += ch;
+      else out.push([ch, family]);
+    }
+  }
+  return out;
+}
+
 function lookalikeFor(cov: Coverage, cp: number): number {
   const list = LOOKALIKES[cp];
   if (list) for (const alt of list) if (covers(cov, alt)) return alt;
@@ -181,7 +303,7 @@ function lookalikeFor(cov: Coverage, cp: number): number {
 
 /** Replaces characters the font lacks by look-alikes it has (￥ -> ¥). Returns `text` itself when nothing changed. */
 export function substituteLookalikes(text: string, primary: string): string {
-  const cov = coverageByFamily.get(primary);
+  const cov = coverageOf(primary);
   if (!cov || !text) return text;
   // Fast zero-allocation charCodeAt scan: 99%+ of strings have all characters covered.
   const len = text.length;
@@ -215,7 +337,7 @@ export function substituteLookalikes(text: string, primary: string): string {
 
 /** Splits `text` into runs: [text, usesFallback]. Null when the font has every character (the usual case). */
 export function splitByCoverage(text: string, primary: string): Array<[string, boolean]> | null {
-  const cov = coverageByFamily.get(primary);
+  const cov = coverageOf(primary);
   if (!cov || !text) return null;
   // Fast zero-allocation charCodeAt scan: avoids string iterator + 1-char string allocations on hit.
   const len = text.length;
@@ -267,6 +389,8 @@ export function installGlyphFallback(log?: LogFn): boolean {
       const origAdd = setProto.add;
       setProto.add = function (this: any, face: any) {
         if (face && face.__drStub) return this; // placeholder of a font still loading (see mz-compat)
+        const fam = familyKey(face?.family);
+        if (fam) knownFamilies.add(fam);
         const bytes = face && typeof face === 'object' ? (g.__drFaceBytes as WeakMap<object, any> | undefined)?.get(face) : null;
         if (bytes) {
           try { registerFontCoverage(face.family, bytes); } catch { /* ignore */ }
@@ -279,6 +403,9 @@ export function installGlyphFallback(log?: LogFn): boolean {
     addHooked = true;
   }
   if (!(g.__drFaceBytes instanceof WeakMap)) g.__drFaceBytes = faceBytes;
+  systemFontFace = NativeFontFace; // for the Switch's other built-in fonts (systemFamilyFor)
+  systemFontSet = fontSet ?? null;
+  systemFontLog = log;
 
   if (!NativeFontFace.__drCoverage) {
     const bytesOf = g.__drFaceBytes as WeakMap<object, any>;
@@ -325,19 +452,18 @@ export function installGlyphFallback(log?: LogFn): boolean {
       return runs || swapped !== text ? { text: swapped, runs, parsed } : null;
     };
 
-    const measureRuns = (ctx: any, runs: Array<[string, boolean]>, parsed: ParsedFont) => {
+    const measureRuns = (ctx: any, runs: Array<[string, string | null]>, parsed: ParsedFont) => {
       const font = ctx.font;
-      const fbFont = `${parsed.prefix}${FALLBACK_FAMILY}`;
       const widths: number[] = [];
       let total = 0;
-      for (const [s, fb] of runs) {
-        if (fb) ctx.font = fbFont;
+      for (const [s, family] of runs) {
+        if (family) ctx.font = `${parsed.prefix}${family}`;
         const w = origMeasure.call(ctx, s).width;
-        if (fb) ctx.font = font;
+        if (family) ctx.font = font;
         widths.push(w);
         total += w;
       }
-      return { widths, total, fbFont };
+      return { widths, total };
     };
 
     const drawRuns = (draw: (this: any, ...a: any[]) => any, ctx: any, text: string, x: number, y: number,
@@ -347,7 +473,8 @@ export function installGlyphFallback(log?: LogFn): boolean {
         const missing = split.runs.filter((r) => r[1]).map((r) => r[0]).join('').slice(0, 12);
         log?.(`[fonts] characters missing in '${split.parsed.primary}' (e.g. "${missing}") are drawn with the Switch system font`);
       }
-      const { widths, total, fbFont } = measureRuns(ctx, split.runs, split.parsed);
+      const runs = fontRunsFor(split.runs);
+      const { widths, total } = measureRuns(ctx, runs, split.parsed);
       const align = String(ctx.textAlign || 'start');
       let start = x;
       if (align === 'center') start = x - total / 2;
@@ -363,9 +490,9 @@ export function installGlyphFallback(log?: LogFn): boolean {
           start = 0;
         }
         let cx = start;
-        for (let i = 0; i < split.runs.length; i++) {
-          const [s, fb] = split.runs[i];
-          ctx.font = fb ? fbFont : font;
+        for (let i = 0; i < runs.length; i++) {
+          const [s, family] = runs[i];
+          ctx.font = family ? `${split.parsed.prefix}${family}` : font;
           draw.call(ctx, s, cx, y);
           cx += widths[i];
         }
@@ -397,7 +524,7 @@ export function installGlyphFallback(log?: LogFn): boolean {
       if (split && !split.runs) return origMeasure.call(this, split.text);
       const base = origMeasure.call(this, text);
       if (!split?.runs) return base;
-      const { total } = measureRuns(this, split.runs, split.parsed);
+      const { total } = measureRuns(this, fontRunsFor(split.runs), split.parsed);
       const out: any = {};
       for (const k of ['actualBoundingBoxLeft', 'actualBoundingBoxRight', 'actualBoundingBoxAscent',
         'actualBoundingBoxDescent', 'fontBoundingBoxAscent', 'fontBoundingBoxDescent', 'alphabeticBaseline',

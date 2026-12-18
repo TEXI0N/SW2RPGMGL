@@ -94,7 +94,12 @@ export function createScriptPreparer(extraSkipPlugins?: string[]): ScriptFilter 
   return (path: string, source: string, opts?: { nativeGlobal?: boolean }): string | null => {
     const rawBase = (path.split('/').pop() || path).toLowerCase();
     const base = rawBase.replace(/\.omori$/i, '.js');
-    if (skipped.has(base)) {
+    // A game's own 111_InputForm (xoForm: other plugins call its functions) runs: its <input> opens the Switch
+    // keyboard when focused (browser-host), and the form is confirmed below (_inputForm).
+    if (base === '111_inputform.js' && /\bxoForm\b/.test(source) && !(extraSkipPlugins ?? []).some(
+      (p) => /^111_inputform(\.js)?$/i.test(String(p).trim()))) {
+      log(`[script] ${path}: the game's own input form (xoForm) is kept; its text field opens the Switch keyboard`);
+    } else if (skipped.has(base)) {
       // The Coffin of Andy and Leyley appends its `_();` runtime decrypter bootstrap to the end
       // of `AudioStreaming.js`. Keep `stbvorbis` AudioStreaming skipped while still invoking `_()`!
       if (base === 'audiostreaming.js' && /\b_\(\)\s*;?\s*$/.test(source)) {
@@ -228,6 +233,10 @@ export function detectMvWebGLReason(
   }
   if (pluginsJsText && /"name"\s*:\s*"[^"]*(?:pixi-spine|PictureSpine|Spine)[^"]*"[^}]*"status"\s*:\s*true/i.test(pluginsJsText)) {
     return 'Spine';
+  }
+  // MV3D (Babylon.js) draws the map in 3D and stops with "MV3D requires WebGL" on the canvas renderer
+  if (pluginsJsText && /"name"\s*:\s*"mv3d[^"]*"[^}]*"status"\s*:\s*true/i.test(pluginsJsText)) {
+    return 'MV3D';
   }
   if (rpgCoreJsText && /\bnew\s+PIXI\.Renderer\s*\(/.test(rpgCoreJsText)) {
     return 'PixiJS v5';
@@ -970,7 +979,8 @@ export function installMvCompat(
     }
     const origCmd = Game_Interpreter.prototype.pluginCommand;
     Game_Interpreter.prototype.pluginCommand = function (command: string, args: string[]) {
-      if (command === 'InputForm') {
+      // a game's own form plugin (it defines _inputForm) handles its command itself
+      if (command === 'InputForm' && typeof (this as any)._inputForm !== 'function') {
         try {
           const form = parseInputForm((args || []).join(' '), runtime);
           // the event waits until the Switch keyboard answers (nx.js: inline keyboard, no prompt())
@@ -994,6 +1004,34 @@ export function installMvCompat(
         }
       }
       return origCmd.call(this, command, args);
+    };
+  }
+
+  // 4b. A game's own 111_InputForm (xoForm): its HTML OK button cannot be shown or clicked here. Focusing its first
+  //     field opened the Switch keyboard while the form was built; afterwards the form gets its own confirm key
+  //     (Ctrl+Enter), with the typed text or, when the keyboard was cancelled, the text it had.
+  const GIP = Game_Interpreter?.prototype;
+  if (GIP && typeof GIP._inputForm === 'function' && typeof runtime.xoForm !== 'undefined' && !GIP.__drFormConfirm) {
+    GIP.__drFormConfirm = true;
+    const origForm = GIP._inputForm;
+    GIP._inputForm = function (this: any) {
+      const g = globalThis as any;
+      g.__drFieldKeyboard = null;
+      const r = origForm.apply(this, arguments as any);
+      const el = g.__drFieldKeyboard?.el;
+      if (el && typeof el.dispatchEvent === 'function') {
+        try {
+          const ev: any = new Event('keydown');
+          for (const [k, v] of [['key', 'Enter'], ['code', 'Enter'], ['keyCode', 13], ['which', 13], ['ctrlKey', true]] as const) {
+            Object.defineProperty(ev, k, { value: v });
+          }
+          el.dispatchEvent(ev);
+          log('[inputform] the game\'s input form confirmed after the Switch keyboard');
+        } catch (err) {
+          log(`[inputform] could not confirm the form: ${String(err)}`);
+        }
+      }
+      return r;
     };
   }
 
@@ -2426,6 +2464,10 @@ export function installMvCompat(
       return origSpineUpdate.call(this);
     };
   }
+  // Live2D hooks. Some games load the Cubism framework later with a script tag (PictureLive2D loads
+  // live2dcubismframework*.js itself), so this runs again until the framework is there.
+  const installLive2dHooks = (): boolean => {
+  if (!runtime.Live2DCubismFramework) return false;
   // Live2D Cubism 4 (`enc_lv2d.js` / `live2dCubism4RuntimeForMV.js`):
   // Stock `CubismRenderer_WebGL` shares ONE `_bufferData` trio across all 50-160 drawables, calling
   // `gl.bufferData(..., DYNAMIC_DRAW)` 3 times per mesh (~165 `VkBuffer` re-allocations/frame in Zink!).
@@ -2571,6 +2613,17 @@ export function installMvCompat(
       };
       log(`[compat] Live2D profiler armed (${hooked.join(', ')})`);
     }
+  }
+  return true;
+  };
+  const live2dPlugin = Array.isArray(runtime.$plugins) &&
+    runtime.$plugins.some((p: any) => p?.status && /live2d/i.test(String(p.name || '')));
+  if (!installLive2dHooks() && live2dPlugin) {
+    let tries = 0;
+    const timer: any = setInterval(() => {
+      if (installLive2dHooks() || ++tries > 1200) clearInterval(timer);
+    }, 500);
+    timer?.unref?.();
   }
   if (!isWebGLMode) installCanvasGradientWipe(runtime);
   installFastPicText(runtime);

@@ -11,6 +11,8 @@
 #
 # The browser runtime MV / MZ games bring along for Windows (nw.dll and the files that belong to it,
 # 100-250 MB) is left out of the copy, unless --all is given. Such a copy does not start on a PC.
+# Files and folders whose names start with "." (.git, .gitignore, .DS_Store, ...) are always left out:
+# they are no game data, and the Switch has trouble with them too.
 # Needs bash, coreutils, findutils and iconv (all standard on Linux).
 
 export LC_ALL=C
@@ -189,8 +191,17 @@ remove_windows_runtime() {
     printf '%s' "$saved"
 }
 
+# Removes every file and folder whose name starts with "." from the copy; prints how many were removed
+remove_dot_entries() {
+    local root="$1" n=0 entry
+    while IFS= read -r -d '' entry; do
+        rm -rf -- "$entry" && n=$((n + 1))
+    done < <(find "$root" -mindepth 1 -name '.*' -prune -print0)
+    printf '%s' "$n"
+}
+
 make_switch_copy() {
-    local src name outroot outname dst converted title saved=0
+    local src name outroot outname dst converted title saved=0 dots=0
     if [ ! -d "$1" ]; then
         printf '[error] Not a folder: %s\n' "$1"
         return 1
@@ -212,6 +223,7 @@ make_switch_copy() {
         rm -rf -- "$dst"
         return 1
     fi
+    dots=$(remove_dot_entries "$dst")
     [ "$KEEP_ALL" = 1 ] || saved=$(remove_windows_runtime "$dst")
     if ! converted=$( { convert_folder "$dst" >&4; } 3>&1 ) || [ -z "$converted" ]; then
         printf '[error] renaming failed\n'
@@ -230,6 +242,7 @@ make_switch_copy() {
     echo "==================================================================="
     printf "  '%s': %s file(s) renamed\n" "$name" "$converted"
     [ "$saved" -gt 0 ] && printf '  Left out %s MB of files only Windows needs (this copy does not start on a PC)\n' "$((saved / 1048576))"
+    [ "$dots" -gt 0 ] && printf '  Left out %s file(s) / folder(s) whose names start with "." (no game data)\n' "$dots"
     printf '  Switch-safe copy: %s\n' "$dst"
     echo "  Copy this folder to sdmc:/switch/SW2RPGMGL/games/"
     echo "  (the original folder was not changed)"

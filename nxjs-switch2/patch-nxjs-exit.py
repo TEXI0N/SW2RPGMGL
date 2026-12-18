@@ -320,7 +320,7 @@ size_t nx_text_stats(double *out, size_t n) {
 	const double v[] = {(double)t.fill_n,    ms(t.fill_t),        (double)t.stroke_n,    ms(t.stroke_t),
 	                    (double)t.shape_n,   ms(t.shape_t),       (double)t.shape_hit,   (double)t.outline_n,
 	                    ms(t.outline_t),     (double)t.outline_hit, (double)t.checked,   (double)t.check_max,
-	                    (double)t.off};
+	                    (double)t.off,       (double)t.mask_hit,  (double)t.mask_made};
 	size_t i = 0;
 	for (; i < n && i < sizeof v / sizeof v[0]; i++)
 		out[i] = v[i];
@@ -977,6 +977,41 @@ void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info) {
             anchor,
             "void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info) {\n"
             "\tnx_canvas_context_2d_measure_text_width(info);\n"
+            "}\n\n" + anchor,
+        )
+        changed = True
+
+    if "void nx_canvas_hash(" not in s:
+        anchor = "size_t nx_text_stats(double *out, size_t n) {"
+        assert s.count(anchor) == 1, ("canvas.cc canvas_hash", s.count(anchor))
+        s = s.replace(
+            anchor,
+            "// A hash of a raster canvas's pixels (and size), for skipping the GPU upload of a bitmap drawn the same\n"
+            "// again. A whole number below 2^53, or null for a GPU-backed or not yet allocated canvas.\n"
+            "void nx_canvas_hash(const FunctionCallbackInfo<Value> &info) {\n"
+            "\tIsolate *iso = info.GetIsolate();\n"
+            "\tnx_canvas_t *c = nx_get_canvas(iso, info[0]);\n"
+            "\tinfo.GetReturnValue().SetNull();\n"
+            "\tif (!c || c->gpu || c->surface_dirty || !c->data || c->width == 0 || c->height == 0)\n"
+            "\t\treturn;\n"
+            "\tconst size_t n = (size_t)c->width * c->height * 4;\n"
+            "\tconst uint64_t k = 0x9E3779B97F4A7C15ull;\n"
+            "\tuint64_t h0 = 0x243F6A8885A308D3ull ^ ((uint64_t)c->width << 32 | c->height), h1 = 0x13198A2E03707344ull,\n"
+            "\t         h2 = 0xA4093822299F31D0ull, h3 = 0x082EFA98EC4E6C89ull;\n"
+            "\tconst uint8_t *p = c->data;\n"
+            "\tsize_t i = 0;\n"
+            "\tfor (; i + 32 <= n; i += 32) {\n"
+            "\t\tuint64_t a, b, d, e;\n"
+            "\t\tmemcpy(&a, p + i, 8); memcpy(&b, p + i + 8, 8); memcpy(&d, p + i + 16, 8); memcpy(&e, p + i + 24, 8);\n"
+            "\t\th0 = (h0 ^ a) * k; h0 ^= h0 >> 29;\n"
+            "\t\th1 = (h1 ^ b) * k; h1 ^= h1 >> 29;\n"
+            "\t\th2 = (h2 ^ d) * k; h2 ^= h2 >> 29;\n"
+            "\t\th3 = (h3 ^ e) * k; h3 ^= h3 >> 29;\n"
+            "\t}\n"
+            "\tfor (; i < n; i++) { h0 = (h0 ^ p[i]) * k; h0 ^= h0 >> 29; }\n"
+            "\tuint64_t h = h0 ^ (h1 * 31) ^ (h2 * 961) ^ (h3 * 29791) ^ n;\n"
+            "\th ^= h >> 33; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 33;\n"
+            "\tinfo.GetReturnValue().Set((double)(h >> 11));\n"
             "}\n\n" + anchor,
         )
         changed = True
@@ -1753,6 +1788,8 @@ void nx_canvas_fill_rect_rgba(const FunctionCallbackInfo<Value> &info) {
 ''',
         ),
         (
+# Only the blank line before nx_canvas_measure_text_width: what follows it (nx_canvas_hash, nx_text_stats) is
+# added by earlier steps and differs between a fresh clone and an already patched tree.
 r'''	}
 	info.GetReturnValue().Set(true);
 }
@@ -1760,9 +1797,6 @@ r'''	}
 void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info) {
 	nx_canvas_context_2d_measure_text_width(info);
 }
-size_t nx_text_stats(double *out, size_t n) {
-	const nx_text::Stats &t = nx_text::stats;
-	const auto ms = [](uint64_t ticks) { return (double)armTicksToNs(ticks) / 1e6; };
 ''',
 r'''	}
 	info.GetReturnValue().Set(true);
@@ -1770,10 +1804,6 @@ r'''	}
 void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info) {
 	nx_canvas_context_2d_measure_text_width(info);
 }
-
-size_t nx_text_stats(double *out, size_t n) {
-	const nx_text::Stats &t = nx_text::stats;
-	const auto ms = [](uint64_t ticks) { return (double)armTicksToNs(ticks) / 1e6; };
 ''',
         ),
     ], 'canvas details')

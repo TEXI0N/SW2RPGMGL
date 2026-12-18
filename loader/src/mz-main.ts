@@ -15,6 +15,17 @@ import { createInputBridge } from './input';
 import { installButtonMap } from './button-map';
 import { watchLoadingCancel } from './loading-cancel';
 import { installHiResText } from './hires-text';
+import { installMapRefreshThrottle } from './map-refresh';
+import { installRedrawSkip } from './redraw-skip';
+import { installWindowSizeSkip } from './window-size';
+import { relaxHeavyPluginSettings } from './plugin-params';
+import { installTorchLightGpu } from './torch-lights';
+import { installFadeInWait } from './fade-wait';
+import { installPictureSwapKeep } from './picture-swap';
+import { installSpineHalfRate } from './spine-rate';
+import { installHalfLightMask } from './light-mask-half';
+import { installColorMatrixBypass } from './filter-bypass';
+import { installHudRefreshSkip } from './hud-refresh-skip';
 import { installNameKeyboard } from './name-keyboard';
 import { configureStickMouse, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse, stickMouseHooks } from './stick-mouse';
 import {
@@ -115,6 +126,7 @@ async function launchMzGame(
     log,
     game.gameDir,
     game.title,
+    game.config.exe,
   );
   installEffekseerShim(runtime);
 
@@ -164,6 +176,7 @@ async function launchMzGame(
       `Loading ${enabledCount} RPG Maker MZ plugins...`,
       'Scanning & preparing game plugins from SD card',
     );
+    relaxHeavyPluginSettings(runtime.$plugins, log);
     runtime.PluginManager.setup(runtime.$plugins);
     await host.settled();
   }
@@ -175,6 +188,16 @@ async function launchMzGame(
   logRuntimeDiagnostics(runtime, { skippedScripts: host.getSkippedScripts?.() });
   installButtonMap(runtime, game.config.buttons, log, game.config.keys);
   if (game.config.sharpText !== false) installHiResText(runtime, log);
+  installMapRefreshThrottle(runtime, log);
+  installRedrawSkip(runtime, log);
+  installTorchLightGpu(runtime, assets, log);
+  installWindowSizeSkip(runtime, log);
+  installFadeInWait(runtime, log);
+  installPictureSwapKeep(runtime, log);
+  installSpineHalfRate(runtime, log);
+  installHalfLightMask(runtime, log);
+  installColorMatrixBypass(runtime, log);
+  installHudRefreshSkip(runtime, log);
   installNameKeyboard(runtime, log);
   configureStickMouse(game.config.input, game.config.pointer);
   stickMouseHooks.saveSettings = () => { saveStickMouseSettings(game.gameDir, stickMouse, log); };

@@ -3,7 +3,7 @@ import type { AssetReader } from './assets';
 import { declareFontFamily } from './browser-host';
 import { log } from './log';
 import { nativeInflate } from './native-zlib';
-import { decodeWoffToSfnt } from './woff';
+import { decodeWoff2, decodeWoffToSfnt, hasWoff2Decoder } from './woff';
 
 /**
  * Parse `@font-face` declarations from a CSS file (e.g. `www/fonts/gamefont.css`).
@@ -121,6 +121,14 @@ const registeredFontFamilies = new Set<string>();
 
 /** WOFF 1.0 font files as TTF/OTF (the text renderer draws boxes for WOFF); anything else unchanged. */
 export function unpackWoffFont(bytes: ArrayBuffer, file: string): ArrayBuffer {
+  if (bytes.byteLength >= 48 && new DataView(bytes).getUint32(0, false) === 0x774f4632) {
+    const t0 = Date.now();
+    const sfnt = decodeWoff2(bytes);
+    log(sfnt
+      ? `[fonts] WOFF2 unpacked: ${file} (${Math.round(bytes.byteLength / 1024)} KB -> ${Math.round(sfnt.byteLength / 1024)} KB in ${Date.now() - t0} ms)`
+      : `[fonts] WOFF2 '${file}' not unpacked${hasWoff2Decoder() ? '' : ' (no decoder in this runtime)'}`);
+    return sfnt ?? bytes;
+  }
   if (bytes.byteLength < 44 || new DataView(bytes).getUint32(0, false) !== 0x774f4646) return bytes;
   try {
     const sfnt = decodeWoffToSfnt(bytes, (data) => {

@@ -69,7 +69,7 @@ def patch_launcher_handoff() -> None:
                 "\t\t// EasyRPG's settings live in the game's sw2rpgmgl.json (\"easyrpg\"): src/game_config.cpp\n"
                 "\t\tsetenv(\"SW2RPGMGL_GAME_CFG\", (gameDir + \"/sw2rpgmgl.json\").c_str(), 1);\n"
                 "\t\targs = {args[0], \"--project-path\", gameDir, \"--save-path\", gameDir,\n"
-                "\t\t\t\"--config-path\", appDir + \"/easyrpg\", \"--log-file\", appDir + \"/log/easyrpg.log\"};\n"
+                "\t\t\t\"--config-path\", appDir, \"--log-file\", appDir + \"/log/easyrpg.log\"};\n"
                 "\t}\n"
                 "\n"
                 "\tromfsInit();\n",
@@ -287,9 +287,39 @@ def patch_rtp_folders() -> None:
     )
 
 
+def patch_no_empty_folders() -> None:
+    # The config path is switch/SW2RPGMGL itself (the settings live in sw2rpgmgl.json). The Font and Soundfont pages of
+    # the settings menu use SW2RPGMGL/Font and SW2RPGMGL/Soundfont only when the user made them, and never create
+    # them: without one they list the SW2RPGMGL folder, which holds no fonts. Needs sw2CfgPath() (json-config step).
+    guard = (
+        "#ifdef __SWITCH__\n"
+        "\t// [sw2rpgmgl-no-empty-folders] only an existing folder, never create one\n"
+        "\tif (!sw2CfgPath().empty() && {var}.empty() && !FileFinder::Root().IsDirectory(path, true))\n"
+        "\t\tpath = GetGlobalConfigFilesystem().GetFullPath();\n"
+        "#endif\n"
+    )
+    patch_file(
+        "src/game_config.cpp",
+        "// [sw2rpgmgl-no-empty-folders]",
+        [
+            (
+                "\t\tpath = FileFinder::MakePath(GetGlobalConfigFilesystem().GetFullPath(), \"Soundfont\");\n\t}\n",
+                "\t\tpath = FileFinder::MakePath(GetGlobalConfigFilesystem().GetFullPath(), \"Soundfont\");\n\t}\n"
+                + guard.format(var="soundfont_path"),
+            ),
+            (
+                "\t\tpath = FileFinder::MakePath(GetGlobalConfigFilesystem().GetFullPath(), \"Font\");\n\t}\n",
+                "\t\tpath = FileFinder::MakePath(GetGlobalConfigFilesystem().GetFullPath(), \"Font\");\n\t}\n"
+                + guard.format(var="font_path"),
+            ),
+        ],
+    )
+
+
 if __name__ == "__main__":
     patch_launcher_handoff()
     patch_full_screen()
     patch_minus_opens_menu()
     patch_settings_in_game_json()
+    patch_no_empty_folders()
     patch_rtp_folders()

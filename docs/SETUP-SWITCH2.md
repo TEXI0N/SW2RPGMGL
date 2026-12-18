@@ -68,7 +68,7 @@ The first start of a big game can take a little while; a loading screen shows th
 |---|---|
 | **D-Pad / Stick / Touch** | Browse |
 | **A** / tap | Start the game |
-| **X** | Menu: game settings, hide, hidden games, sort, rescan the SD card, check for updates, exit |
+| **X** | Menu: game settings, hide, hidden games, sort, log for all games, rescan the SD card, unpack packed games, check for updates, exit |
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
@@ -123,7 +123,8 @@ Press **ZR** in the launcher to change a game's settings. They apply from the ne
 - **Sharp Text** (MV / MZ, on by default): window text and text pictures are drawn at twice the resolution, so it stays sharp on the big screen
 - **Input** (MV / MZ / WOLF): gamepad (WOLF: keyboard or gamepad) or **Mouse (Right Stick)** / **Mouse (Left Stick)** / **Mouse (Joy-Con)**, see [Games made for the mouse](#games-made-for-the-mouse)
 - **Mouse Pointer**: Shown (default) or Hidden, for games that draw their own
-- **Log**: Basic (default) or Advanced
+- **Start As** (MV / MZ, only for games with several `Game*.exe` files): the exe the game thinks it was started with. Some games pick their language that way (for example `Game_E.exe` for English)
+- **Log**: Default (the menu's **Log (All Games)**, Basic unless changed), Basic or Advanced
 
 They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit on a PC:
 
@@ -142,7 +143,7 @@ They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit o
 }
 ```
 
-`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` (the default) or `advanced`. `input` is `mouse` (right stick), `mouse-left`, `mouse-joycon` or `gamepad`; WOLF games also take `keyboard` (their default).
+`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` or `advanced`; without it, the game uses **Log (All Games)** from the menu (**X**), kept as `log` in `switch/SW2RPGMGL/sw2rpgmgl.json`. `input` is `mouse` (right stick), `mouse-left`, `mouse-joycon` or `gamepad`; WOLF games also take `keyboard` (their default).
 
 A few rarely needed MV / MZ options are only in `sw2rpgmgl.json`, not in the launcher: `audioFormat` (`auto`, `ogg` or `m4a`), `nativeScripts` (`false` loads the game's scripts the older, slower way, for a game that only works like that), and for MV `fastMenu` (`true` / `false`) and `live2dUpdateRate` (`auto`, `half` or `full`).
 
@@ -183,17 +184,21 @@ The Switch doesn't handle file or folder names with Japanese (or other non-ASCII
 
 Your original game folder isn't changed. The renamed files are listed in `_jp_map.txt` in the copy, so the game still finds them. To convert a game again, delete its copy in `switch-safe` first.
 
+**Faster copying (packed games):** a game with thousands of small files takes ages over FTP. Use the pack version for games over about 1 GB or with more than about 1,000 files. [`make-ftp-safe-pack.bat`](../make-ftp-safe-pack.bat) works like `make-ftp-safe.bat` (drag game folders onto it), but packs each Switch-safe copy into one file: `<Game>.sw2zip` (games over 3.5 GB as `<Game>.part1.sw2zip`, `.part2.sw2zip`, ...). Copy those files straight into `switch/SW2RPGMGL/games/` (next to the game folders, not into one). The launcher lists each packed game with a **PACKED** badge; **A** unpacks it into its own folder and starts it right after. To unpack all of them at once, choose **Unpack All Packed Games** in the menu (**X**). A game needs about twice its size on the SD card while it's unpacked; the archive is deleted afterwards. If unpacking is cancelled or fails, the archive stays and nothing is half done.
+
+**Hidden files:** files and folders whose names start with `.` (such as `.git`, `.gitignore` or `.DS_Store`) cause problems on the Switch too. They are never game data, so they're always left out of the copy. If you copy a game without converting it, delete them first.
+
 **Smaller copies:** MV and MZ games bring their own browser for Windows, usually 100-250 MB per game. The Switch doesn't use it, so it's left out of the copy. The copy therefore doesn't start on a PC; keep the original for that. To keep these files anyway, run `make-ftp-safe.bat /all "C:\path\to\My Game"` or `bash make-ftp-safe.sh --all "/path/to/My Game"`.
 
 ---
 
 ## Something's not working?
 
-- **A game doesn't show up:** make sure you copied the game's whole folder (not just the `.exe`) straight into `games/`, not inside an extra folder. Then choose **Rescan SD Card** in the menu (**X**).
+- **A game doesn't show up:** make sure you copied the game's whole folder (not just the `.exe`) straight into `games/`, not inside an extra folder. Then choose **Rescan SD Card** in the menu (**X**). A game with an **N/A** badge was found but can't run here (for example, an NW.js game whose code ships compiled in `game.bin`).
 - **The buttons do the wrong thing:** change them with **Controls** in the Quick Menu, or **ZR** on the game list.
 - **A game only works with a mouse:** set **Input** to one of the mouse modes (see above).
 - **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR** on the game list). This helps games that draw a lot; games that are slow because of their own scripts don't get faster.
-- **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor, `easyrpg.log` is 2000 / 2003 and `launcher.log` is the game list. Include the matching log when you report a problem. For a full log, set **Log** to **Advanced** in the game's settings and start the game again.
+- **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor, `easyrpg.log` is 2000 / 2003 and `launcher.log` is the game list. Include the matching log when you report a problem. For a full log, set **Log (All Games)** in the menu (**X**), or **Log** in one game's settings, to **Advanced** and start the game again.
 - **A WOLF game closes right away:** it probably uses newer WOLF 3.x encryption. Unpacking the game on PC often helps.
 
 Compatibility is still a work in progress, so some games may have glitches, run slowly, or not start at all.

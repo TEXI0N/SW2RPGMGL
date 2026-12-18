@@ -26,3 +26,6 @@ scripts/.*.rf.sh
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# local notes
+COMPATIBILITY.md

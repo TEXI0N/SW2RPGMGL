@@ -25,6 +25,8 @@ const STOCK = {
   // MV
   'Game_Map.updateEvents': /^function\(\)\{this\.events\(\)\.forEach\(function\((\w+)\)\{\1\.update\(\);?\}\);this\._commonEvents\.forEach\(function\((\w+)\)\{\2\.update\(\);?\}\);?\}$/,
   'Scene_Base.fadeSpeed': /^function\(\)\{return24;?\}$/,
+  'Window.width.set': /^function\((\w+)\)\{this\._width=\1;this\._refreshAllParts\(\);?\}$/,
+  'Window.height.set': /^function\((\w+)\)\{this\._height=\1;this\._refreshAllParts\(\);?\}$/,
   'Tilemap._sortChildren': /^function\(\)\{this\.children\.sort\(this\._compareChildOrder\.bind\(this\)\);?\}$/,
   'Tilemap._compareChildOrder': /^function\(a,b\)\{(?:if\(a\.z!==b\.z\)\{returna\.z-b\.z;\}elseif\(a\.y!==b\.y\)\{returna\.y-b\.y;\}else\{returna\.spriteId-b\.spriteId;\}|if\(a\.z===b\.z\)\{if\(a\.y===b\.y\)\{returna\.spriteId-b\.spriteId;\}returna\.y-b\.y;\}returna\.z-b\.z;)\}$/,
   'Game_Interpreter.executeCommand': /^function\(\)\{command=this\.currentCommand\(\);if\(command\)\{this\._params=command\.parameters;this\._indent=command\.indent;methodName='command'\+command\.code;if\(typeofthis\[methodName\]==='function'\)\{if\(!this\[methodName\]\(\)\)\{returnfalse;\}\}this\._index\+\+;\}else\{this\.terminate\(\);\}returntrue;\}$/,

@@ -53,7 +53,11 @@ sdmc:/switch/SW2RPGMGL/
 
 ### Japanese file names
 
-The Switch doesn't handle file or folder names with Japanese (or other non-ASCII) characters well. **Convert those games first:** on Windows drag the game folder onto [`make-ftp-safe.bat`](make-ftp-safe.bat), on Linux run `bash` [`make-ftp-safe.sh`](make-ftp-safe.sh) `"/path/to/My Game"`, then copy the game from the new `switch-safe` folder. Details: [Japanese file names](docs/SETUP-SWITCH2.md#japanese-file-names) in the setup guide.
+The Switch doesn't handle file or folder names with Japanese (or other non-ASCII) characters well. **Convert those games first:** on Windows drag the game folder onto [`make-ftp-safe.bat`](make-ftp-safe.bat), on Linux run `bash` [`make-ftp-safe.sh`](make-ftp-safe.sh) `"/path/to/My Game"`, then copy the game from the new `switch-safe` folder. The copy also leaves out files and folders whose names start with `.` (`.git`, `.DS_Store`, ...), which cause problems on the Switch as well. Details: [Japanese file names](docs/SETUP-SWITCH2.md#japanese-file-names) in the setup guide.
+
+### Copying large games (FTP)
+
+Over FTP, every file costs time, so a game with thousands of small files copies slowly even when it isn't big. **For games over about 1 GB or with more than about 1,000 files, use [`make-ftp-safe-pack.bat`](make-ftp-safe-pack.bat):** it works like `make-ftp-safe.bat`, but packs the game into one `.sw2zip` file (several parts for games over 3.5 GB). Copy it straight into `games/`; the launcher lists it as **PACKED** and unpacks it when you start it (**A**), or all packed games at once from the menu (**X**). Unpacking on the Switch takes about 30 seconds per GB (longer for games with very many small files). Details: [Faster copying](docs/SETUP-SWITCH2.md#japanese-file-names) in the setup guide.
 
 ---
 
@@ -65,7 +69,7 @@ The Switch doesn't handle file or folder names with Japanese (or other non-ASCII
 |---|---|
 | **D-Pad / Stick / Touch** | Browse |
 | **A** / tap | Start the game |
-| **X** | Menu: game settings, hide, hidden games, sort, rescan the SD card, check for updates, exit |
+| **X** | Menu: game settings, hide, hidden games, sort, log for all games, rescan the SD card, unpack packed games, check for updates, exit |
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
@@ -97,7 +101,7 @@ Press **ZR** in the launcher to change a game's name, controls, display, input, 
 
 ## Problems?
 
-- **Something goes wrong in a game:** send the log from `switch/SW2RPGMGL/log/` (`mv.log`, `mz.log`, `mkxpz.log`, `wolf.log` or `easyrpg.log`). By default it only has the summary, problems and key events. For a full log, set **Log** to **Advanced** in the game's settings (**ZR**) and start the game again.
+- **Something goes wrong in a game:** send the log from `switch/SW2RPGMGL/log/` (`mv.log`, `mz.log`, `mkxpz.log`, `wolf.log` or `easyrpg.log`). By default it only has the summary, problems and key events. For a full log, set **Log (All Games)** in the menu (**X**), or **Log** in one game's settings (**ZR**), to **Advanced** and start the game again.
 - **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR**) and compare with the HUD. This helps games that draw a lot (big pictures, many effects); games that are slow because of their own scripts don't get faster.
 - **A WOLF game closes right away:** it probably uses newer WOLF 3.x encryption. Unpacking the game on PC often helps.
 
