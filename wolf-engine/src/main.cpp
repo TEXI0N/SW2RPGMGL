@@ -55,7 +55,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.4.1"
+#define SW2RPGMGL_VERSION "0.4.2"
 #endif
 
 namespace {

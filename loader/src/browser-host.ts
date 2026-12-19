@@ -1785,13 +1785,35 @@ export function createBrowserHost(
     fieldKeyboardClosedAt = Date.now();
     // the last field the keyboard was used for (a game's own form plugin is confirmed afterwards: mv-compat)
     (globalThis as any).__drFieldKeyboard = { el, typed: typeof typed === 'string' ? typed : null };
-    if (typeof typed !== 'string') return;
+    // OK on the Switch keyboard = Enter in the field, Cancel = Escape, as a player would press them in a browser:
+    // name panels made of HTML (IME_NameInput) wait for exactly that. Sent once the code that focused the field
+    // (often still building its panel) has returned.
+    const sendKey = (key: string, keyCode: number) => {
+      setTimeout(() => {
+        if (!el.parentNode) return; // the panel is gone already (confirmed another way)
+        for (const type of ['keydown', 'keyup']) {
+          try {
+            const ev: any = new Event(type);
+            for (const [k, v] of [['key', key], ['code', key], ['keyCode', keyCode], ['which', keyCode],
+              ['isComposing', false]] as const) {
+              try { Object.defineProperty(ev, k, { value: v }); } catch { /* ignore */ }
+            }
+            el.dispatchEvent(ev);
+          } catch { /* ignore */ }
+        }
+      }, 0);
+    };
+    if (typeof typed !== 'string') {
+      sendKey('Escape', 27);
+      return;
+    }
     const chars = Array.from(typed.replace(tag === 'INPUT' ? /[\r\n]/g : /\r/g, ''));
     el.value = (max > 0 ? chars.slice(0, max) : chars).join('');
     for (const name of ['input', 'change']) {
       try { el.dispatchEvent(new Event(name)); } catch { /* ignore */ }
       try { el[`on${name}`]?.({ type: name, target: el, currentTarget: el }); } catch { /* ignore */ }
     }
+    if (tag === 'INPUT') sendKey('Enter', 13); // in a multi-line field Enter is a new line, not OK
   };
 
   class DomNode extends EventTarget {

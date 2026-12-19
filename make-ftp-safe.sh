@@ -47,10 +47,11 @@ map_keys() {
     fi
 }
 
+# The folder name that goes over FTP: letters, digits, spaces and - _ . ( ) [ ] + , only. Anything else
+# (non-ASCII, and ASCII marks like ' & ! # that some FTP clients and servers mishandle) is left out.
 ascii_folder_name() {
     local name="$1" clean
-    if is_ascii "$name"; then printf '%s' "$name"; return; fi
-    clean=$(printf '%s' "$name" | tr -cd ' -~' | tr -d '<>:"/\\|?*' | tr -s ' ')
+    clean=$(printf '%s' "$name" | LC_ALL=C tr -cd 'A-Za-z0-9 _.()[]+,-' | tr -s ' ')
     clean=$(printf '%s' "$clean" | sed -e 's/^[ ._-]*//' -e 's/[ ._-]*$//')
     printf '%s' "${clean:-Game}"
 }

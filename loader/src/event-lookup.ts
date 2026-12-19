@@ -8,7 +8,8 @@
 import { isStock } from './stock-source';
 
 interface Table {
-  cells: Map<number, number[]>; // tile -> indexes into list, in list order
+  cells: Map<number, number[]>; // tile (or half-tile) -> indexes into list, in list order
+  wide: number[]; // indexes of multi-tile events (_eventWidth > 1 || _eventHeight > 1), in list order
   list: any[];
   events: any[];
   length: number;
@@ -16,6 +17,17 @@ interface Table {
 }
 
 const cellKey = (x: number, y: number): number => ((x & 0xffff) << 16) | (y & 0xffff);
+const halfCellKey = (x: number, y: number): number =>
+  (((Math.round(x * 2)) & 0xffff) << 16) | ((Math.round(y * 2)) & 0xffff);
+
+function isHalfMovePos(fn: unknown): boolean {
+  if (typeof fn !== 'function') return false;
+  const s = Function.prototype.toString.call(fn).replace(/\s+/g, '');
+  return (
+    s.includes('this._eventWidth||this._eventHeight') &&
+    s.includes('_Game_CharacterBase_pos.apply(this,arguments)')
+  );
+}
 
 /** Returns what was replaced, for the log. */
 export function installFastEventLookup(runtime: any): string[] {
@@ -30,7 +42,10 @@ export function installFastEventLookup(runtime: any): string[] {
   const stockXy = isStock('Game_Map.eventsXy', Map_.eventsXy);
   const stockXyNt = isStock('Game_Map.eventsXyNt', Map_.eventsXyNt);
   const stockPos = Boolean(Base) && isStock('Game_CharacterBase.pos', Base.pos) && (!Ev || Ev.pos === Base.pos);
-  const stockPosNt = stockPos && isStock('Game_CharacterBase.posNt', Base.posNt) && (!Ev || Ev.posNt === Base.posNt);
+  const halfPos = !stockPos && Boolean(Base) && (!Ev || Ev.pos === Base.pos) && isHalfMovePos(Base.pos);
+  const tablePos = stockPos || halfPos;
+  const tablePosNt = tablePos && isStock('Game_CharacterBase.posNt', Base.posNt) && (!Ev || Ev.posNt === Base.posNt);
+  const keyFn = halfPos ? halfCellKey : cellKey;
 
   if (stockEvents) {
     done.push('events');
@@ -48,16 +63,23 @@ export function installFastEventLookup(runtime: any): string[] {
 
   // ---- position table (a WeakMap, never on $gameMap: that object is saved) ----
   const tables = new WeakMap<object, Table>();
+  const insertSorted = (arr: number[], index: number): void => {
+    let at = arr.length;
+    while (at > 0 && arr[at - 1] > index) at--;
+    if (at === 0 || arr[at - 1] !== index) arr.splice(at, 0, index);
+  };
   const place = (t: Table, ev: any, index: number): void => {
-    const key = cellKey(ev._x, ev._y);
+    if (halfPos && (ev._eventWidth || ev._eventHeight || ev._triggerExpansion)) {
+      insertSorted(t.wide, index);
+      return;
+    }
+    const key = keyFn(ev._x, ev._y);
     const cell = t.cells.get(key);
     if (!cell) {
       t.cells.set(key, [index]);
       return;
     }
-    let at = cell.length;
-    while (at > 0 && cell[at - 1] > index) at--;
-    if (at === 0 || cell[at - 1] !== index) cell.splice(at, 0, index);
+    insertSorted(cell, index);
   };
   const isCurrent = (t: Table, gm: any): boolean =>
     t.frame === (runtime.Graphics?.frameCount ?? 0) && t.events === gm._events && t.length === gm._events.length;
@@ -65,10 +87,11 @@ export function installFastEventLookup(runtime: any): string[] {
     let t = tables.get(gm);
     if (t && isCurrent(t, gm)) return t;
     if (!t) {
-      t = { cells: new Map(), list: [], events: [], length: 0, frame: -1 };
+      t = { cells: new Map(), wide: [], list: [], events: [], length: 0, frame: -1 };
       tables.set(gm, t);
     }
     t.cells.clear();
+    t.wide.length = 0;
     t.events = gm._events;
     t.length = gm._events.length;
     t.list = listOf(gm);
@@ -80,7 +103,7 @@ export function installFastEventLookup(runtime: any): string[] {
     return t;
   };
 
-  if (stockPos && (stockXy || stockXyNt)) {
+  if (tablePos && (stockXy || stockXyNt)) {
     // An event that moves is added at its new tile at once, so a second one can't step there in the same frame.
     // (It stays listed at the old tile too; lookups compare the real position.)
     for (const name of ['setPosition', 'copyPosition', 'locate', 'moveStraight', 'moveDiagonally', 'jump']) {
@@ -103,11 +126,30 @@ export function installFastEventLookup(runtime: any): string[] {
     const out: any[] = [];
     if (useTable && this._events.length >= 16) {
       const t = tableOf(this);
-      const cell = t.cells.get(cellKey(x, y));
-      if (cell) {
-        for (let i = 0; i < cell.length; i++) {
-          const ev = t.list[cell[i]];
+      const cell = t.cells.get(keyFn(x, y));
+      const wide = t.wide;
+      if (wide.length === 0) {
+        if (cell) {
+          for (let i = 0; i < cell.length; i++) {
+            const ev = t.list[cell[i]];
+            if (ev && ev._x === x && ev._y === y && (through || !ev.isThrough())) out.push(ev);
+          }
+        }
+        return out;
+      }
+      // Merge cell + wide in list-index order to match stock events().filter(...) order exactly.
+      let ci = 0;
+      let wi = 0;
+      const clen = cell ? cell.length : 0;
+      const wlen = wide.length;
+      while (ci < clen || wi < wlen) {
+        const takeCell = wi >= wlen || (ci < clen && cell![ci] < wide[wi]);
+        if (takeCell) {
+          const ev = t.list[cell![ci++]];
           if (ev && ev._x === x && ev._y === y && (through || !ev.isThrough())) out.push(ev);
+        } else {
+          const ev = t.list[wide[wi++]];
+          if (ev && (through ? ev.pos(x, y) : ev.posNt(x, y))) out.push(ev);
         }
       }
       return out;
@@ -120,12 +162,54 @@ export function installFastEventLookup(runtime: any): string[] {
     return out;
   };
   if (stockXy) {
-    done.push(stockPos ? 'eventsXy (table)' : 'eventsXy');
-    Map_.eventsXy = lookup(stockPos, true);
+    done.push(tablePos ? (halfPos ? 'eventsXy (half-table)' : 'eventsXy (table)') : 'eventsXy');
+    Map_.eventsXy = lookup(tablePos, true);
   }
   if (stockXyNt) {
-    done.push(stockPosNt ? 'eventsXyNt (table)' : 'eventsXyNt');
-    Map_.eventsXyNt = lookup(stockPosNt, false);
+    done.push(tablePosNt ? (halfPos ? 'eventsXyNt (half-table)' : 'eventsXyNt (table)') : 'eventsXyNt');
+    Map_.eventsXyNt = lookup(tablePosNt, false);
+  }
+  // HalfMove.js: Game_Map.prototype.eventsXyUnitNt scans every event with event.posExpansionNt(x, y).
+  // Use the half-tile spatial table (3x3 half-tile neighborhood = |dx|,|dy| < 1) + wide/expanded events.
+  if (halfPos && typeof Map_.eventsXyUnitNt === 'function') {
+    const unitSrc = Function.prototype.toString.call(Map_.eventsXyUnitNt).replace(/\s+/g, '');
+    if (unitSrc.includes('posExpansionNt(x,y)') && unitSrc.includes('this.events().filter')) {
+      done.push('eventsXyUnitNt (half-table)');
+      Map_.eventsXyUnitNt = function (this: any, x: number, y: number): any[] {
+        const out: any[] = [];
+        if (this._events.length < 16) {
+          const list = listOf(this);
+          for (let i = 0, len = list.length; i < len; i++) {
+            const ev = list[i];
+            if (ev && ev.posExpansionNt(x, y)) out.push(ev);
+          }
+          return out;
+        }
+        const t = tableOf(this);
+        const hx = Math.round(x * 2);
+        const hy = Math.round(y * 2);
+        const idxs: number[] = [];
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const cell = t.cells.get((((hx + dx) & 0xffff) << 16) | ((hy + dy) & 0xffff));
+            if (cell) {
+              for (let i = 0; i < cell.length; i++) idxs.push(cell[i]);
+            }
+          }
+        }
+        for (let i = 0; i < t.wide.length; i++) idxs.push(t.wide[i]);
+        if (idxs.length > 1) idxs.sort((a, b) => a - b);
+        let prev = -1;
+        for (let i = 0; i < idxs.length; i++) {
+          const idx = idxs[i];
+          if (idx === prev) continue;
+          prev = idx;
+          const ev = t.list[idx];
+          if (ev && ev.posExpansionNt(x, y)) out.push(ev);
+        }
+        return out;
+      };
+    }
   }
 
   if (isStock('Game_Map.tileEventsXy', Map_.tileEventsXy)) {

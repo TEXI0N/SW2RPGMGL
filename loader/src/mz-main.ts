@@ -26,6 +26,7 @@ import { installSpineHalfRate } from './spine-rate';
 import { installHalfLightMask } from './light-mask-half';
 import { installColorMatrixBypass } from './filter-bypass';
 import { installHudRefreshSkip } from './hud-refresh-skip';
+import { installFastPlayerEventChecker } from './player-checker';
 import { installNameKeyboard } from './name-keyboard';
 import { configureStickMouse, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse, stickMouseHooks } from './stick-mouse';
 import {
@@ -198,6 +199,7 @@ async function launchMzGame(
   installHalfLightMask(runtime, log);
   installColorMatrixBypass(runtime, log);
   installHudRefreshSkip(runtime, log);
+  installFastPlayerEventChecker(runtime, log);
   installNameKeyboard(runtime, log);
   configureStickMouse(game.config.input, game.config.pointer);
   stickMouseHooks.saveSettings = () => { saveStickMouseSettings(game.gameDir, stickMouse, log); };

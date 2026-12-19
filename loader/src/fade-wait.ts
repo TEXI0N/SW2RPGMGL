@@ -21,7 +21,9 @@ export function installFadeInWait(runtime: Record<string, any>, log?: LogFn): bo
   const picturesLoading = (screen: any): boolean => {
     for (const pic of screen._pictures || []) {
       const name = pic?._name;
-      if (!name) continue;
+      // Only names that are picture files: text pictures get made-up names ("__dtext:...", from our DTextPicture
+      // memo) that the picture sprite draws itself; loading those as files failed with a fatal 404.
+      if (!name || typeof name !== 'string' || name.startsWith('__') || /[:|<>*?"]/.test(name)) continue;
       const bmp = IM.loadPicture(name);
       if (bmp && !bmp.isReady() && !(typeof bmp.isError === 'function' && bmp.isError())) return true;
     }

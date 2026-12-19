@@ -68,7 +68,7 @@ The first start of a big game can take a little while; a loading screen shows th
 |---|---|
 | **D-Pad / Stick / Touch** | Browse |
 | **A** / tap | Start the game |
-| **X** | Menu: game settings, hide, hidden games, sort, log for all games, rescan the SD card, unpack packed games, check for updates, exit |
+| **X** | Menu: game settings, hide, delete a game, hidden games, sort, log for all games, rescan the SD card, unpack packed games, check for updates, exit |
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
@@ -182,9 +182,9 @@ The Switch doesn't handle file or folder names with Japanese (or other non-ASCII
 2. Run `bash make-ftp-safe.sh "/path/to/My Game"` (several folders work too).
 3. Copy the game folder from the new `switch-safe` folder into `switch/SW2RPGMGL/games/`.
 
-Your original game folder isn't changed. The renamed files are listed in `_jp_map.txt` in the copy, so the game still finds them. To convert a game again, delete its copy in `switch-safe` first.
+Your original game folder isn't changed. The renamed files are listed in `_jp_map.txt` in the copy, so the game still finds them. The copy's folder (and archive) name keeps only letters, digits, spaces and `- _ . ( ) [ ] + ,`: other marks such as `'` or `&` are left out, since some FTP programs mishandle them (`Mia's Game` becomes `Mias Game`). To convert a game again, delete its copy in `switch-safe` first.
 
-**Faster copying (packed games):** a game with thousands of small files takes ages over FTP. Use the pack version for games over about 1 GB or with more than about 1,000 files. [`make-ftp-safe-pack.bat`](../make-ftp-safe-pack.bat) works like `make-ftp-safe.bat` (drag game folders onto it), but packs each Switch-safe copy into one file: `<Game>.sw2zip` (games over 3.5 GB as `<Game>.part1.sw2zip`, `.part2.sw2zip`, ...). Copy those files straight into `switch/SW2RPGMGL/games/` (next to the game folders, not into one). The launcher lists each packed game with a **PACKED** badge; **A** unpacks it into its own folder and starts it right after. To unpack all of them at once, choose **Unpack All Packed Games** in the menu (**X**). A game needs about twice its size on the SD card while it's unpacked; the archive is deleted afterwards. If unpacking is cancelled or fails, the archive stays and nothing is half done.
+**Faster copying (packed games):** a game with thousands of small files takes ages over FTP. Use the pack version for games over about 1 GB or with more than about 1,000 files. [`make-ftp-safe-pack.bat`](../make-ftp-safe-pack.bat) works like `make-ftp-safe.bat` (drag game folders onto it), but packs each Switch-safe copy into one file: `<Game>.sw2zip` (games over 3.5 GB as `<Game>.part1.sw2zip`, `.part2.sw2zip`, ...). Copy those files straight into `switch/SW2RPGMGL/games/` (next to the game folders, not into one). The launcher lists each packed game with a **PACKED** badge; **A** unpacks it into its own folder (the game stays selected: **A** again starts it). To unpack all of them at once, choose **Unpack All Packed Games** in the menu (**X**). A game needs about twice its size on the SD card while it's unpacked (more for games with very many small files: each file takes up at least one storage block); its archive is deleted as soon as that game is unpacked. The launcher checks the free space before each game and stops when less than 256 MB would be left, so the SD card never fills up completely. If unpacking is cancelled, fails or stops for lack of space, the archive stays and nothing is half done.
 
 **Hidden files:** files and folders whose names start with `.` (such as `.git`, `.gitignore` or `.DS_Store`) cause problems on the Switch too. They are never game data, so they're always left out of the copy. If you copy a game without converting it, delete them first.
 

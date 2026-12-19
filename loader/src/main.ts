@@ -14,6 +14,7 @@ import { installHiResText } from './hires-text';
 import { installMapRefreshThrottle } from './map-refresh';
 import { installWindowSizeSkip } from './window-size';
 import { installFadeInWait } from './fade-wait';
+import { installMapGenPickelSkip } from './map-gen-skip';
 import { installPictureSwapKeep } from './picture-swap';
 import { installSpineHalfRate } from './spine-rate';
 import { installMvImageKeep } from './mv-image-keep';
@@ -405,6 +406,7 @@ async function launchGame(
   installMapRefreshThrottle(runtime, log);
   installWindowSizeSkip(runtime, log);
   installFadeInWait(runtime, log);
+  installMapGenPickelSkip(runtime, log);
   installPictureSwapKeep(runtime, log);
   installSpineHalfRate(runtime, log);
   installMvImageKeep(runtime, log);

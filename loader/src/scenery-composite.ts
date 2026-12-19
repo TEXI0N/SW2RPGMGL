@@ -7,6 +7,8 @@
  * plugin's helper code is exactly the known version (hash of the text from `const mix` to `function prepare`).
  */
 const START = '    const mix = (a, b, t)';
+const PERIMETER = '    function perimeter(bitmap, clean = false) {';
+const EXTENSION = '    function extension(raw, soft, fraction, distance) {';
 const COMPOSITE = '    function composite(bitmap, edges, placement) {';
 const END = '    function prepare(scene) {';
 const KNOWN_HASH = 0xc3ddb16c;
@@ -19,6 +21,63 @@ function fnv1a(text: string): number {
   }
   return h >>> 0;
 }
+
+// Fast perimeter(): reads only the four 1 px border strips (20 KB vs 6.3 MB full getImageData),
+// computes the 97-wide box smooth with O(N) prefix sums instead of O(N*97), and caches per bitmap URL.
+const FAST_PERIMETER = `    function perimeter(bitmap, clean = false) {
+        const w = bitmap.width, h = bitmap.height;
+        const url = bitmap._url || bitmap.url || "";
+        const pCache = window.__drPerimeterCache || (window.__drPerimeterCache = new Map());
+        const pKey = url ? url + "|" + w + "|" + h + "|" + (clean ? 1 : 0) : "";
+        if (pKey && pCache.has(pKey)) return pCache.get(pKey);
+        const ctx = bitmap.context;
+        const topD = ctx.getImageData(0, 0, w, 1).data;
+        const botD = h > 1 ? ctx.getImageData(0, h - 1, w, 1).data : topD;
+        const leftD = ctx.getImageData(0, 0, 1, h).data;
+        const rightD = w > 1 ? ctx.getImageData(w - 1, 0, 1, h).data : leftD;
+        const top = new Array(w), bottom = new Array(w);
+        for (let x = 0, o = 0; x < w; x++, o += 4) {
+            top[x] = [topD[o], topD[o + 1], topD[o + 2]];
+            bottom[x] = [botD[o], botD[o + 1], botD[o + 2]];
+        }
+        const left = new Array(h), right = new Array(h);
+        for (let y = 0, o = 0; y < h; y++, o += 4) {
+            left[y] = [leftD[o], leftD[o + 1], leftD[o + 2]];
+            right[y] = [rightD[o], rightD[o + 1], rightD[o + 2]];
+        }
+        const result = {top, bottom, left, right};
+        if (clean) for (const side of Object.keys(result)) result[side] = cleanBackdropEdge(result[side]);
+        const smooth = edge => {
+            const n = edge.length;
+            const pr = new Float64Array(n + 1), pg = new Float64Array(n + 1), pb = new Float64Array(n + 1);
+            for (let i = 0; i < n; i++) {
+                const e = edge[i];
+                pr[i + 1] = pr[i] + e[0];
+                pg[i + 1] = pg[i] + e[1];
+                pb[i + 1] = pb[i] + e[2];
+            }
+            const out = new Array(n);
+            for (let i = 0; i < n; i++) {
+                const low = i > 48 ? i - 48 : 0;
+                const high = i + 48 < n ? i + 48 : n - 1;
+                const inv = 1 / (high - low + 1);
+                out[i] = [(pr[high + 1] - pr[low]) * inv, (pg[high + 1] - pg[low]) * inv, (pb[high + 1] - pb[low]) * inv];
+            }
+            return out;
+        };
+        result.soft = {
+            top: smooth(result.top),
+            bottom: smooth(result.bottom),
+            left: smooth(result.left),
+            right: smooth(result.right)
+        };
+        if (pKey) {
+            if (pCache.size >= 16) pCache.delete(pCache.keys().next().value);
+            pCache.set(pKey, result);
+        }
+        return result;
+    }
+`;
 
 // Runs inside the plugin's closure: mix, clamp and interpolate are the plugin's own.
 const FAST_COMPOSITE = `    function composite(bitmap, edges, placement) {
@@ -58,14 +117,25 @@ const FAST_COMPOSITE = `    function composite(bitmap, edges, placement) {
             return {b, d1, d2};
         };
         let topRows = null, bottomRows = null;
+        // columns[x] is monotonically increasing: split each middle row into [0..xLeft), [xLeft..xMid), [xMid..xRight), [xRight..width)
+        // so the ~80% interior uses two native C++ TypedArray.fill() calls instead of a million JS loop iterations.
+        let xLeft = 0;
+        while (xLeft < width && columns[xLeft] < 0) xLeft++;
+        let xMid = xLeft;
+        while (xMid < width && columns[xMid] < 0.5) xMid++;
+        let xRight = xMid;
+        while (xRight < width && columns[xRight] <= 1) xRight++;
         // extension() for columns left / right of the artwork: the fades depend on the column only.
         const far70 = new Float64Array(width), far5 = new Float64Array(width);
-        for (let x = 0; x < width; x++) {
-            if (columns[x] < 0 || columns[x] > 1) {
-                const distance = Math.abs(columns[x] < 0 ? columns[x] : columns[x] - 1) * bitmap.width;
-                far70[x] = Math.exp(-distance / 70);
-                far5[x] = Math.exp(-distance / 5);
-            }
+        for (let x = 0; x < xLeft; x++) {
+            const distance = -columns[x] * bitmap.width;
+            far70[x] = Math.exp(-distance / 70);
+            far5[x] = Math.exp(-distance / 5);
+        }
+        for (let x = xRight; x < width; x++) {
+            const distance = (columns[x] - 1) * bitmap.width;
+            far70[x] = Math.exp(-distance / 70);
+            far5[x] = Math.exp(-distance / 5);
         }
         const sideAt = (side, ny) => {
             const raw = edges[side], soft = edges.soft[side];
@@ -99,25 +169,39 @@ const FAST_COMPOSITE = `    function composite(bitmap, edges, placement) {
             const leftWord = packWord[0];
             pack[0] = right[0]; pack[1] = right[1]; pack[2] = right[2];
             const rightWord = packWord[0];
-            let sl = null, sr = null;
-            let word = index >> 2;
-            for (let x = 0; x < width; x++, index += 4, word++) {
-                const nx = columns[x];
-                if (nx < 0 || nx > 1) {
-                    const s = nx < 0 ? (sl || (sl = sideAt("left", ny))) : (sr || (sr = sideAt("right", ny)));
+            const rowWord = index >> 2;
+            if (xLeft > 0) {
+                const s = sideAt("left", ny);
+                const sb0 = s.base[0], sb1 = s.base[1], sb2 = s.base[2];
+                const d10 = s.gentle[0] - sb0, d11 = s.gentle[1] - sb1, d12 = s.gentle[2] - sb2;
+                const d20 = s.exact[0] - s.gentle[0], d21 = s.exact[1] - s.gentle[1], d22 = s.exact[2] - s.gentle[2];
+                for (let x = 0, o = index; x < xLeft; x++, o += 4) {
                     const f70 = far70[x], f5 = far5[x];
-                    for (let c = 0; c < 3; c++) {
-                        data[index + c] = s.base[c] + (s.gentle[c] - s.base[c]) * f70 + (s.exact[c] - s.gentle[c]) * f5;
-                    }
-                    data[index + 3] = 255;
-                } else {
-                    words[word] = nx < 0.5 ? leftWord : rightWord;
+                    data[o] = sb0 + d10 * f70 + d20 * f5;
+                    data[o + 1] = sb1 + d11 * f70 + d21 * f5;
+                    data[o + 2] = sb2 + d12 * f70 + d22 * f5;
+                    data[o + 3] = 255;
+                }
+            }
+            if (xMid > xLeft) words.fill(leftWord, rowWord + xLeft, rowWord + xMid);
+            if (xRight > xMid) words.fill(rightWord, rowWord + xMid, rowWord + xRight);
+            if (xRight < width) {
+                const s = sideAt("right", ny);
+                const sb0 = s.base[0], sb1 = s.base[1], sb2 = s.base[2];
+                const d10 = s.gentle[0] - sb0, d11 = s.gentle[1] - sb1, d12 = s.gentle[2] - sb2;
+                const d20 = s.exact[0] - s.gentle[0], d21 = s.exact[1] - s.gentle[1], d22 = s.exact[2] - s.gentle[2];
+                for (let x = xRight, o = index + (xRight << 2); x < width; x++, o += 4) {
+                    const f70 = far70[x], f5 = far5[x];
+                    data[o] = sb0 + d10 * f70 + d20 * f5;
+                    data[o + 1] = sb1 + d11 * f70 + d21 * f5;
+                    data[o + 2] = sb2 + d12 * f70 + d22 * f5;
+                    data[o + 3] = 255;
                 }
             }
         }
         if (cacheKey) {
             cache.unshift({key: cacheKey, data: data.slice()});
-            if (cache.length > 3) cache.length = 3;
+            if (cache.length > 4) cache.length = 4;
         }
         }
         context.putImageData(pixels, 0, 0);
@@ -136,10 +220,40 @@ export function fastSceneryComposite(source: string, path: string, log?: (m: str
   const crlf = source.includes('\r\n');
   const text = crlf ? source.replace(/\r\n/g, '\n') : source;
   const a = text.indexOf(START);
+  const p = text.indexOf(PERIMETER);
+  const e = text.indexOf(EXTENSION);
   const c = text.indexOf(COMPOSITE);
   const b = text.indexOf(END);
-  if (a < 0 || c < a || b < c || fnv1a(text.slice(a, b)) !== KNOWN_HASH) return source;
-  const out = text.slice(0, c) + FAST_COMPOSITE + text.slice(b);
+  if (a < 0 || p < a || e < p || c < e || b < c || fnv1a(text.slice(a, b)) !== KNOWN_HASH) return source;
+  const out = text.slice(0, p) + FAST_PERIMETER + text.slice(e, c) + FAST_COMPOSITE + text.slice(b);
   log?.(`[script] ${path}: backdrop pixels computed without per-pixel arrays (same picture)`);
+  return crlf ? out.replace(/\n/g, '\r\n') : out;
+}
+
+const SURROUND_CLASS = 'class SceneSurround {';
+const SURROUND_ID = 'canvas.id = "landlordSceneSurround";';
+const SURROUND_UPDATE = 'update(now) {\n            if (this.disabled || document.hidden || !Graphics._canvas || !this.ensure()) return;';
+
+/**
+ * LandlordExpertViewport.js appends an extra decorative DOM <canvas id="landlordSceneSurround">
+ * behind Graphics._canvas to fill browser letterbox bars, and runs a per-pixel JS paintPixels()
+ * loop (with per-pixel Array.map allocations, ~2.4 s and ~10 MiB garbage per frame on Switch 2)
+ * inside Graphics._onTick. On Switch 2 there is no DOM compositor outside the WebGL canvas, so
+ * that extra canvas is never visible. Skip SceneSurround.update() while keeping all viewport
+ * scaling, UI edge-anchoring, and backdrop fitting intact.
+ */
+export function skipOffscreenSurround(source: string, path: string, log?: (m: string) => void): string {
+  if (!/landlordexpertviewport\.js$/i.test(path.replace(/\\/g, '/'))) return source;
+  const crlf = source.includes('\r\n');
+  const text = crlf ? source.replace(/\r\n/g, '\n') : source;
+  const cls = text.indexOf(SURROUND_CLASS);
+  if (cls < 0 || text.indexOf(SURROUND_ID, cls) < 0) return source;
+  const upd = text.indexOf(SURROUND_UPDATE, cls);
+  if (upd < 0) return source;
+  const out =
+    text.slice(0, upd) +
+    'update(now) { return;\n            if (this.disabled || document.hidden || !Graphics._canvas || !this.ensure()) return;' +
+    text.slice(upd + SURROUND_UPDATE.length);
+  log?.(`[script] ${path}: offscreen letterbox surround skipped (not composited on Switch)`);
   return crlf ? out.replace(/\n/g, '\r\n') : out;
 }

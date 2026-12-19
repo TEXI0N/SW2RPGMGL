@@ -48,7 +48,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.4.1"
+#define SW2RPGMGL_VERSION "0.4.2"
 #endif
 
 namespace {
@@ -3103,6 +3103,23 @@ private:
 // One big file moves over FTP far faster than thousands of small ones. The launcher unpacks it into games/<Game>/:
 // first into games/<Game>.unpacking/, renamed to games/<Game>/ only when every part is unpacked, then the archives
 // are deleted. An interrupted run leaves the archives, so the next start does it again.
+// Free space on the SD card, from the file system itself (the same number the Switch's settings show); statvfs as
+// a fallback. -1 when neither answers.
+static int64_t sdFreeBytes() {
+    if (FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc")) {
+        s64 free = 0;
+        if (R_SUCCEEDED(fsFsGetFreeSpace(fs, "/", &free)) && free >= 0) return free;
+    }
+    struct statvfs vs {};
+    if (statvfs("sdmc:/", &vs) == 0) return static_cast<int64_t>(vs.f_bavail) * static_cast<int64_t>(vs.f_frsize);
+    return -1;
+}
+// What unpacking a game takes on the card: every file and folder fills whole clusters (exFAT on a big card: 128 KB),
+// so many small files need much more than their sizes add up to. Counted with a 128 KB cluster, plus a reserve the
+// card always keeps: a completely full SD card can hang the console.
+static constexpr uint64_t kUnpackReserve = 256ull << 20;
+static uint64_t unpackNeed(uint64_t bytes, uint64_t entries) { return bytes + entries * (128ull << 10) + kUnpackReserve; }
+
 class GameUnpacker {
 public:
     enum State { Idle, Running, Done };
@@ -3204,10 +3221,183 @@ private:
         errors_.push_back(e);
     }
 
+    // Files are written by kWorkers threads at once: most of the time per file goes into creating it on the card,
+    // not into its bytes, and these waits overlap. Every folder is made before the workers start; each worker reads
+    // the archive through its own handles.
+    static constexpr int kWorkers = 3;
+    struct Entry {
+        unz64_file_pos pos {};
+        std::string rel;
+    };
+
+    // One archive part into tmp. False on an error, a cancel, or when the SD card gets close to full.
+    bool unpackPart(const Pack& pack, const std::string& part, const std::string& tmp, std::atomic<uint64_t>& files,
+                    std::atomic<uint64_t>& bytes) {
+        const std::string partName = part.substr(part.rfind('/') + 1);
+        std::vector<Entry> entries;
+        {
+            unzFile z = unzOpen64(part.c_str());
+            if (!z) {
+                addError(pack.name + ": " + partName + " is not a zip file");
+                return false;
+            }
+            std::set<std::string> madeDirs;
+            char name[1024];
+            unz_file_info64 info {};
+            for (int r = unzGoToFirstFile(z); r == UNZ_OK && !cancel_; r = unzGoToNextFile(z)) {
+                if (unzGetCurrentFileInfo64(z, &info, name, sizeof(name), nullptr, 0, nullptr, 0) != UNZ_OK) {
+                    addError(pack.name + ": cannot read the archive");
+                    unzClose(z);
+                    return false;
+                }
+                std::string rel;
+                if (!relPathOf(name, &rel)) {
+                    const std::string nm = name;
+                    const size_t sl = nm.find('/');
+                    if (sl != std::string::npos && sl + 1 < nm.size()) logMsg("[unpack] skipped unsafe path %s", name);
+                    filesDone_ += 1;
+                    continue;
+                }
+                const bool isFolder = rel.back() == '/';
+                const std::string out = tmp + "/" + (isFolder ? rel.substr(0, rel.size() - 1) : rel);
+                const std::string parent = isFolder ? out : out.substr(0, out.rfind('/'));
+                if (madeDirs.insert(parent).second) mkdirs(parent);
+                if (isFolder) {
+                    filesDone_ += 1;
+                    continue;
+                }
+                Entry e;
+                unzGetFilePos64(z, &e.pos);
+                e.rel = std::move(rel);
+                entries.push_back(std::move(e));
+            }
+            unzClose(z);
+        }
+        if (cancel_) return false;
+
+        std::atomic<size_t> next{0};
+        std::atomic<bool> failed{false};
+        std::atomic<uint64_t> sinceCheck{0};
+        std::mutex checkMu;
+        auto worker = [&]() {
+            unzFile z = unzOpen64(part.c_str());
+            FsFile zin {};
+            bool zinOpen = false;
+            {
+                char zpath[FS_MAX_PATH];
+                FsFileSystem* zfs = nullptr;
+                if (fsdevTranslatePath(part.c_str(), &zfs, zpath) != -1 && zfs &&
+                    R_SUCCEEDED(fsFsOpenFile(zfs, zpath, FsOpenMode_Read, &zin))) {
+                    zinOpen = true;
+                }
+            }
+            if (!z) {
+                if (zinOpen) fsFileClose(&zin);
+                if (!failed.exchange(true)) addError(pack.name + ": " + partName + " is not a zip file");
+                return;
+            }
+            std::vector<char> buf(1 << 20);
+            unz_file_info64 info {};
+            for (;;) {
+                const size_t idx = next.fetch_add(1);
+                if (idx >= entries.size() || failed || cancel_) break;
+                Entry& e = entries[idx];
+                if (unzGoToFilePos64(z, &e.pos) != UNZ_OK ||
+                    unzGetCurrentFileInfo64(z, &info, nullptr, 0, nullptr, 0, nullptr, 0) != UNZ_OK) {
+                    if (!failed.exchange(true)) addError(pack.name + ": cannot read the archive");
+                    break;
+                }
+                const std::string& rel = e.rel;
+                const std::string out = tmp + "/" + rel;
+                // the file is created at its final size and written natively (no growing it write by write);
+                // stored entries are copied straight from the archive in big blocks, CRC checked here
+                if (unzOpenCurrentFile(z) != UNZ_OK) {
+                    if (!failed.exchange(true)) addError(pack.name + ": cannot read " + rel);
+                    break;
+                }
+                char opath[FS_MAX_PATH];
+                FsFileSystem* ofs = nullptr;
+                FsFile of {};
+                const s64 fileSize = static_cast<s64>(info.uncompressed_size);
+                bool created = fsdevTranslatePath(out.c_str(), &ofs, opath) != -1 && ofs &&
+                               R_SUCCEEDED(fsFsCreateFile(ofs, opath, fileSize, 0)) &&
+                               R_SUCCEEDED(fsFsOpenFile(ofs, opath, FsOpenMode_Write, &of));
+                if (!created) {
+                    unzCloseCurrentFile(z);
+                    if (!failed.exchange(true)) addError(pack.name + ": cannot write " + rel + " (SD card full?)");
+                    break;
+                }
+                bool writeOk = true, readOk = true, crcOk = true;
+                s64 pos = 0;
+                if (info.compression_method == 0 && zinOpen && info.compressed_size == info.uncompressed_size) {
+                    const s64 base = static_cast<s64>(unzGetCurrentFileZStreamPos64(z));
+                    uLong crc = crc32(0L, Z_NULL, 0);
+                    while (pos < fileSize && writeOk && readOk) {
+                        const u64 want = static_cast<u64>(std::min<s64>(fileSize - pos, static_cast<s64>(buf.size())));
+                        u64 got = 0;
+                        readOk = R_SUCCEEDED(fsFileRead(&zin, base + pos, buf.data(), want, FsReadOption_None, &got)) &&
+                                 got == want;
+                        if (!readOk) break;
+                        crc = crc32(crc, reinterpret_cast<const Bytef*>(buf.data()), static_cast<uInt>(got));
+                        writeOk = R_SUCCEEDED(fsFileWrite(&of, pos, buf.data(), got, FsWriteOption_None));
+                        pos += static_cast<s64>(got);
+                        bytes += got;
+                        bytesDone_ += got;
+                    }
+                    crcOk = crc == info.crc;
+                    unzCloseCurrentFile(z);  // nothing read through minizip: no CRC check there
+                } else {  // compressed (not from make-ftp-safe-pack): minizip inflates
+                    int n;
+                    while (writeOk && (n = unzReadCurrentFile(z, buf.data(), static_cast<unsigned>(buf.size()))) > 0) {
+                        if (R_FAILED(fsFileWrite(&of, pos, buf.data(), static_cast<u64>(n), FsWriteOption_None))) writeOk = false;
+                        pos += n;
+                        bytes += static_cast<uint64_t>(n);
+                        bytesDone_ += static_cast<uint64_t>(n);
+                    }
+                    if (writeOk && n < 0) readOk = false;
+                    const int closeRc = unzCloseCurrentFile(z);
+                    crcOk = !writeOk || closeRc != UNZ_CRCERROR;
+                }
+                fsFileClose(&of);
+                if (!readOk || !writeOk || !crcOk || pos != fileSize) {
+                    if (!failed.exchange(true)) {
+                        addError(pack.name + ": " + rel + (!crcOk || !readOk ? " is damaged (copy the archive again)"
+                                                                              : " could not be unpacked (SD card full?)"));
+                    }
+                    break;
+                }
+                files += 1;
+                filesDone_ += 1;
+                // Stop well before the card is full: every 64 MB, one worker asks for the free space
+                if (sinceCheck.fetch_add(static_cast<uint64_t>(fileSize) + (128ull << 10)) >= (64ull << 20) &&
+                    checkMu.try_lock()) {
+                    sinceCheck = 0;
+                    const int64_t freeNow = sdFreeBytes();
+                    checkMu.unlock();
+                    if (freeNow >= 0 && static_cast<uint64_t>(freeNow) < kUnpackReserve) {
+                        if (!failed.exchange(true)) {
+                            addError(pack.name + ": the SD card is almost full (" + std::to_string(freeNow >> 20) +
+                                     " MB free), stopped; make room and unpack it again");
+                        }
+                        break;
+                    }
+                }
+            }
+            unzClose(z);
+            if (zinOpen) fsFileClose(&zin);
+        };
+        const int n = static_cast<int>(std::min<size_t>(kWorkers, std::max<size_t>(1, entries.size())));
+        std::vector<std::thread> pool;
+        for (int t = 1; t < n; t++) pool.emplace_back(worker);
+        worker();
+        for (auto& t : pool) t.join();
+        return !failed && !cancel_;
+    }
+
     void run(const std::string& launcherDir) {
         const std::string gamesDir = launcherDir + "/games";
         // totals first (central directories only: quick), so one bar covers every game
-        std::vector<uint64_t> gameBytes(packs_.size(), 0);
+        std::vector<uint64_t> gameBytes(packs_.size(), 0), gameEntries(packs_.size(), 0);
         for (size_t i = 0; i < packs_.size(); i++) {
             for (const std::string& part : packs_[i].parts) {
                 unzFile z = unzOpen64(part.c_str());
@@ -3216,6 +3406,7 @@ private:
                 for (int r = unzGoToFirstFile(z); r == UNZ_OK; r = unzGoToNextFile(z)) {
                     if (unzGetCurrentFileInfo64(z, &info, nullptr, 0, nullptr, 0, nullptr, 0) != UNZ_OK) continue;
                     gameBytes[i] += info.uncompressed_size;
+                    gameEntries[i] += 1;
                     filesTotal_ += 1;
                 }
                 unzClose(z);
@@ -3223,7 +3414,6 @@ private:
             bytesTotal_ += gameBytes[i];
         }
 
-        std::vector<char> buf(4 << 20);
         for (size_t i = 0; i < packs_.size() && !cancel_; i++) {
             const Pack& pack = packs_[i];
             gameIndex_ = static_cast<int>(i);
@@ -3237,126 +3427,20 @@ private:
                 addError(pack.name + ": a folder with this name already exists (delete it first)");
                 continue;
             }
-            struct statvfs vs {};
-            if (statvfs("sdmc:/", &vs) == 0) {
-                const uint64_t freeBytes = static_cast<uint64_t>(vs.f_bavail) * vs.f_frsize;
-                const uint64_t need = gameBytes[i] + (64ull << 20);
-                if (freeBytes < need) {
-                    addError(pack.name + ": not enough free space (" + std::to_string(need >> 20) + " MB needed, " +
-                             std::to_string(freeBytes >> 20) + " MB free)");
-                    continue;
-                }
+            const int64_t freeNow = sdFreeBytes();
+            const uint64_t need = unpackNeed(gameBytes[i], gameEntries[i]);
+            if (freeNow >= 0 && static_cast<uint64_t>(freeNow) < need) {
+                addError(pack.name + ": not enough free space (" + std::to_string(need >> 20) + " MB needed, " +
+                         std::to_string(freeNow >> 20) + " MB free)");
+                continue;
             }
             removeTree(tmp);
             mkdirs(tmp);
             const uint64_t t0 = armGetSystemTick();
-            uint64_t files = 0, bytes = 0;
+            std::atomic<uint64_t> files{0}, bytes{0};
             bool ok = true;
-            std::set<std::string> madeDirs;
-            char name[1024];
-            unz_file_info64 info {};
             for (size_t p = 0; p < pack.parts.size() && ok && !cancel_; p++) {
-                unzFile z = unzOpen64(pack.parts[p].c_str());
-                FsFile zin {};
-                bool zinOpen = false;
-                {
-                    char zpath[FS_MAX_PATH];
-                    FsFileSystem* zfs = nullptr;
-                    if (fsdevTranslatePath(pack.parts[p].c_str(), &zfs, zpath) != -1 && zfs &&
-                        R_SUCCEEDED(fsFsOpenFile(zfs, zpath, FsOpenMode_Read, &zin))) {
-                        zinOpen = true;
-                    }
-                }
-                if (!z) {
-                    if (zinOpen) fsFileClose(&zin);
-                    addError(pack.name + ": " + pack.parts[p].substr(pack.parts[p].rfind('/') + 1) + " is not a zip file");
-                    ok = false;
-                    break;
-                }
-                for (int r = unzGoToFirstFile(z); r == UNZ_OK && !cancel_; r = unzGoToNextFile(z)) {
-                    if (unzGetCurrentFileInfo64(z, &info, name, sizeof(name), nullptr, 0, nullptr, 0) != UNZ_OK) {
-                        addError(pack.name + ": cannot read the archive");
-                        ok = false;
-                        break;
-                    }
-                    std::string rel;
-                    if (!relPathOf(name, &rel)) {
-                        const std::string nm = name;
-                        const size_t sl = nm.find('/');
-                        if (sl != std::string::npos && sl + 1 < nm.size()) logMsg("[unpack] skipped unsafe path %s", name);
-                        filesDone_ += 1;
-                        continue;
-                    }
-                    const bool isFolder = rel.back() == '/';
-                    const std::string out = tmp + "/" + (isFolder ? rel.substr(0, rel.size() - 1) : rel);
-                    const std::string parent = isFolder ? out : out.substr(0, out.rfind('/'));
-                    if (madeDirs.insert(parent).second) mkdirs(parent);
-                    if (isFolder) {
-                        filesDone_ += 1;
-                        continue;
-                    }
-                    // the file is created at its final size and written natively (no growing it write by write);
-                    // stored entries are copied straight from the archive in big blocks, CRC checked here
-                    if (unzOpenCurrentFile(z) != UNZ_OK) {
-                        addError(pack.name + ": cannot read " + rel);
-                        ok = false;
-                        break;
-                    }
-                    char opath[FS_MAX_PATH];
-                    FsFileSystem* ofs = nullptr;
-                    FsFile of {};
-                    const s64 fileSize = static_cast<s64>(info.uncompressed_size);
-                    bool created = fsdevTranslatePath(out.c_str(), &ofs, opath) != -1 && ofs &&
-                                   R_SUCCEEDED(fsFsCreateFile(ofs, opath, fileSize, 0)) &&
-                                   R_SUCCEEDED(fsFsOpenFile(ofs, opath, FsOpenMode_Write, &of));
-                    if (!created) {
-                        unzCloseCurrentFile(z);
-                        addError(pack.name + ": cannot write " + rel + " (SD card full?)");
-                        ok = false;
-                        break;
-                    }
-                    bool writeOk = true, readOk = true, crcOk = true;
-                    s64 pos = 0;
-                    if (info.compression_method == 0 && zinOpen && info.compressed_size == info.uncompressed_size) {
-                        const s64 base = static_cast<s64>(unzGetCurrentFileZStreamPos64(z));
-                        uLong crc = crc32(0L, Z_NULL, 0);
-                        while (pos < fileSize && writeOk && readOk) {
-                            const u64 want = static_cast<u64>(std::min<s64>(fileSize - pos, static_cast<s64>(buf.size())));
-                            u64 got = 0;
-                            readOk = R_SUCCEEDED(fsFileRead(&zin, base + pos, buf.data(), want, FsReadOption_None, &got)) &&
-                                     got == want;
-                            if (!readOk) break;
-                            crc = crc32(crc, reinterpret_cast<const Bytef*>(buf.data()), static_cast<uInt>(got));
-                            writeOk = R_SUCCEEDED(fsFileWrite(&of, pos, buf.data(), got, FsWriteOption_None));
-                            pos += static_cast<s64>(got);
-                            bytes += got;
-                            bytesDone_ += got;
-                        }
-                        crcOk = crc == info.crc;
-                        unzCloseCurrentFile(z);  // nothing read through minizip: no CRC check there
-                    } else {  // compressed (not from make-ftp-safe-pack): minizip inflates
-                        int n;
-                        while ((n = unzReadCurrentFile(z, buf.data(), static_cast<unsigned>(buf.size()))) > 0) {
-                            if (R_FAILED(fsFileWrite(&of, pos, buf.data(), static_cast<u64>(n), FsWriteOption_None))) writeOk = false;
-                            pos += n;
-                            bytes += static_cast<uint64_t>(n);
-                            bytesDone_ += static_cast<uint64_t>(n);
-                        }
-                        if (n < 0) readOk = false;
-                        crcOk = unzCloseCurrentFile(z) != UNZ_CRCERROR;
-                    }
-                    fsFileClose(&of);
-                    if (!readOk || !writeOk || !crcOk || pos != fileSize) {
-                        addError(pack.name + ": " + rel + (!crcOk || !readOk ? " is damaged (copy the archive again)"
-                                                                              : " could not be unpacked (SD card full?)"));
-                        ok = false;
-                        break;
-                    }
-                    files++;
-                    filesDone_ += 1;
-                }
-                unzClose(z);
-                if (zinOpen) fsFileClose(&zin);
+                ok = unpackPart(pack, pack.parts[p], tmp, files, bytes);
             }
             const double secs = static_cast<double>(armTicksToNs(armGetSystemTick() - t0)) / 1e9;
             if (cancel_ || !ok) {
@@ -3371,10 +3455,10 @@ private:
             }
             for (const std::string& part : pack.parts) remove(part.c_str());
             okCount_ += 1;
-            logMsg("[unpack] %s: %llu files, %.0f MB in %.1f s (%.0f files/s, %.1f MB/s)", pack.name.c_str(),
-                   (unsigned long long)files, static_cast<double>(bytes) / 1048576.0, secs,
-                   secs > 0 ? static_cast<double>(files) / secs : 0.0,
-                   secs > 0 ? static_cast<double>(bytes) / 1048576.0 / secs : 0.0);
+            logMsg("[unpack] %s: %llu files, %.0f MB in %.1f s (%.0f files/s, %.1f MB/s, %d at once)", pack.name.c_str(),
+                   (unsigned long long)files.load(), static_cast<double>(bytes.load()) / 1048576.0, secs,
+                   secs > 0 ? static_cast<double>(files.load()) / secs : 0.0,
+                   secs > 0 ? static_cast<double>(bytes.load()) / 1048576.0 / secs : 0.0, kWorkers);
         }
         {
             std::lock_guard<std::mutex> l(mu_);
@@ -3393,6 +3477,103 @@ private:
     std::atomic<int> gameIndex_{0};
     std::atomic<int> okCount_{0};
     std::atomic<uint64_t> filesDone_{0}, filesTotal_{0}, bytesDone_{0}, bytesTotal_{0};
+};
+
+// Deleting a game from the menu (X): its folder in games/ (with everything in it, its saves too) or, for a packed
+// game, its archive files. On its own thread: a big game has thousands of files. Only paths inside games/ are
+// accepted.
+class GameDeleter {
+public:
+    enum State { Idle, Running, Done };
+    bool start(const std::string& launcherDir, const std::vector<std::string>& paths, const std::string& title) {
+        if (state_ == Running) return false;
+        if (work_.joinable()) work_.join();
+        const std::string games = launcherDir + "/games/";
+        for (const std::string& p : paths) {
+            // inside games/, and no ".." part (names that only start with "." or ".." are fine)
+            bool inside = p.size() > games.size() && p.compare(0, games.size(), games) == 0;
+            for (size_t a = games.size(); inside && a < p.size();) {
+                size_t b = p.find('/', a);
+                if (b == std::string::npos) b = p.size();
+                const std::string part = p.substr(a, b - a);
+                if (part.empty() || part == "." || part == "..") inside = false;
+                a = b + 1;
+            }
+            if (!inside) {
+                logMsg("[delete] refused: %s is not inside %s", p.c_str(), games.c_str());
+                return false;
+            }
+        }
+        paths_ = paths;
+        title_ = title;
+        files_ = 0;
+        failed_ = 0;
+        state_ = Running;
+        work_ = std::thread([this]() {
+            const uint64_t t0 = armGetSystemTick();
+            for (const std::string& p : paths_) {
+                struct stat st {};
+                if (stat(p.c_str(), &st) != 0) continue;
+                if (S_ISDIR(st.st_mode)) removeTree(p);
+                else if (remove(p.c_str()) == 0) files_ += 1;
+                else failed_ += 1;
+            }
+            for (const std::string& p : paths_) {
+                struct stat st {};
+                if (stat(p.c_str(), &st) == 0) failed_ += 1;  // still there
+            }
+            logMsg("[delete] '%s': %llu files removed in %.1f s%s", title_.c_str(), (unsigned long long)files_.load(),
+                   static_cast<double>(armTicksToNs(armGetSystemTick() - t0)) / 1e9,
+                   failed_ ? " (some could not be removed)" : "");
+            state_ = Done;
+        });
+        return true;
+    }
+    void finish() {
+        if (work_.joinable()) work_.join();
+        state_ = Idle;
+    }
+    int state() const { return state_; }
+    uint64_t files() const { return files_; }
+    bool failed() const { return failed_ > 0; }
+    const std::string& title() const { return title_; }
+    ~GameDeleter() {
+        if (work_.joinable()) work_.join();
+    }
+
+private:
+    // The folder is listed first and changed afterwards (removing entries while reading a folder can skip some).
+    // Any name works the same way: UTF-8 (Japanese, accents, ...) and names starting with '.' (.git, .DS_Store).
+    // A name the card refuses is counted as failed, never fatal; the rest is still deleted.
+    void removeTree(const std::string& path, int depth = 0) {
+        std::vector<std::pair<std::string, bool>> entries;  // name, is a folder
+        if (DIR* d = opendir(path.c_str())) {
+            while (struct dirent* e = readdir(d)) {
+                const std::string name = e->d_name;
+                if (name.empty() || name == "." || name == "..") continue;
+                bool dir = e->d_type == DT_DIR;
+                if (e->d_type == DT_UNKNOWN) {
+                    struct stat st {};
+                    dir = stat((path + "/" + name).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+                }
+                entries.emplace_back(name, dir);
+            }
+            closedir(d);
+        }
+        for (const auto& [name, dir] : entries) {
+            const std::string p = path + "/" + name;
+            if (dir && depth < 64) removeTree(p, depth + 1);
+            else if (remove(p.c_str()) == 0) files_ += 1;
+            else if (rmdir(p.c_str()) != 0) failed_ += 1;  // a folder the listing did not mark as one
+        }
+        if (rmdir(path.c_str()) != 0) failed_ += 1;
+    }
+    std::vector<std::string> paths_;
+    std::string title_;
+    std::thread work_;
+    std::atomic<int> state_{Idle};
+    std::atomic<uint64_t> files_{0};
+    std::atomic<int> failed_{0};
 };
 
 int main(int argc, char* argv[]) {
@@ -3415,9 +3596,14 @@ int main(int argc, char* argv[]) {
     // Packed games (<Game>.sw2zip in games/): in the list, unpacked when first started (A) or all at once (X menu)
     GameUnpacker::removeLeftovers(launcherDir);
     GameUnpacker unpacker;
+    GameDeleter deleter;
+    bool delOpen = false;
+    std::string delId;               // the game asked about
+    std::vector<std::string> delPaths;
+    std::string delWhat;             // folder / archive names shown in the dialog
     std::vector<GameUnpacker::Pack> unpPacks;
     bool unpOpen = false;
-    std::string unpLaunchId;  // the game started once it is unpacked ("" when unpacking all)
+    std::string unpLaunchId;  // the one game unpacked with A (selected afterwards; "" when unpacking all)
 
     // Initialize Switch 2 input (controllers + touchscreen)
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -3560,7 +3746,7 @@ int main(int argc, char* argv[]) {
             showToast("Not supported: " + g.unsupportedWhy, 3500.0);
             return;
         }
-        if (g.engine == GameEngine::Packed) {  // unpacked first (asked), then started
+        if (g.engine == GameEngine::Packed) {  // unpacked (asked); A starts it afterwards
             if (unpacker.state() != GameUnpacker::Idle) return;
             PackedGame pg;
             pg.name = g.folderName;
@@ -3721,8 +3907,8 @@ int main(int argc, char* argv[]) {
     int updDragY = -1;
     int updDragAccum = 0;
     // Launcher menu (X): game settings, hide, hidden games, sort, rescan, update check, exit
-    enum MenuItem { MenuSettings, MenuHide, MenuShowHidden, MenuSort, MenuLog, MenuRescan, MenuUnpackAll, MenuUpdate,
-                    MenuExit, MenuCount };
+    enum MenuItem { MenuSettings, MenuHide, MenuDelete, MenuShowHidden, MenuSort, MenuLog, MenuRescan, MenuUnpackAll,
+                    MenuUpdate, MenuExit, MenuCount };
     // Log detail for all games (a game's own Log setting wins): "log" in <launcherDir>/sw2rpgmgl.json, read by
     // every engine when the game's sw2rpgmgl.json has none
     bool logAllAdvanced = false;
@@ -3777,7 +3963,7 @@ int main(int argc, char* argv[]) {
         GameEntry* g = findGame(allGames, id);
         if (!g) return;
         if (g->engine == GameEngine::Packed) {
-            showToast("Unpack the game first: A unpacks and starts it", 3000.0);
+            showToast("Unpack the game first: A unpacks it", 3000.0);
             return;
         }
         if (g->engine == GameEngine::Unsupported) {
@@ -4044,6 +4230,37 @@ int main(int argc, char* argv[]) {
         HidAnalogStickState stickL = padGetStickPos(&pad, 0);
 
         bool unpRescan = false;
+        if (delOpen) {
+            const int ds = deleter.state();
+            if (ds == GameDeleter::Idle) {
+                if (kDown & HidNpadButton_Y) {
+                    std::string title;
+                    for (const auto& g : allGames) if (g.id == delId) title = g.title;
+                    if (!deleter.start(launcherDir, delPaths, title)) {
+                        delOpen = false;
+                        showToast("This game's folder is not inside games/: not deleted", 3200.0);
+                    }
+                } else if (kDown & (HidNpadButton_B | HidNpadButton_A | HidNpadButton_Plus)) {
+                    delOpen = false;  // A does not delete: only Y does
+                }
+            } else if (ds == GameDeleter::Done) {
+                const bool failed = deleter.failed();
+                const std::string title = deleter.title();
+                deleter.finish();
+                delOpen = false;
+                // the next game in the list gets selected
+                std::string keep;
+                if (selected + 1 < static_cast<int>(games.size())) keep = games[selected + 1].id;
+                else if (selected > 0) keep = games[selected - 1].id;
+                rescan();
+                if (!keep.empty()) rebuildView(keep);
+                showToast(failed ? "Deleted " + title + " (some files could not be removed)" : "Deleted: " + title, 2600.0);
+            }
+            frameChanged = true;
+            kDown = 0;  // nothing else gets input while the dialog is open
+            kHeld = 0;
+            stickL = HidAnalogStickState {};
+        }
         if (unpOpen && !updOpen) {
             const int us = unpacker.state();
             if (us == GameUnpacker::Idle) {
@@ -4056,7 +4273,7 @@ int main(int argc, char* argv[]) {
             } else if (us == GameUnpacker::Running) {
                 if (kDown & HidNpadButton_B) unpacker.cancel();
             } else if (!unpLaunchId.empty() && unpacker.okCount() == 1 && unpacker.errors().empty()) {
-                // one game unpacked to be played: straight into it
+                // one game unpacked with A: closed right away, the game stays selected
                 unpacker.finish();
                 unpOpen = false;
                 unpRescan = true;
@@ -4075,7 +4292,7 @@ int main(int argc, char* argv[]) {
             rescan();  // keeps the selection: a packed game becomes the unpacked one (same id)
             if (!unpLaunchId.empty()) {
                 if (selectedId() == unpLaunchId && !games.empty() && games[selected].engine != GameEngine::Packed) {
-                    tryLaunchSelected();
+                    showToast("Unpacked: " + games[selected].title + "   (A starts it)", 3000.0);
                 } else {
                     showToast("The unpacked game was not found as a game in games/", 4000.0);
                 }
@@ -4175,7 +4392,7 @@ int main(int argc, char* argv[]) {
         const bool menuWasOpen = menuOpen;
         if (menuOpen) {
             const bool hasGame = !games.empty();
-            auto enabled = [&](int i) { return hasGame || (i != MenuSettings && i != MenuHide); };
+            auto enabled = [&](int i) { return hasGame || (i != MenuSettings && i != MenuHide && i != MenuDelete); };
             auto step = [&](int d) {
                 for (int k = 0; k < MenuCount; k++) {
                     menuSel = (menuSel + d + MenuCount) % MenuCount;
@@ -4200,6 +4417,24 @@ int main(int argc, char* argv[]) {
                 switch (menuSel) {
                     case MenuSettings: menuOpen = false; openSettings(); break;
                     case MenuHide: menuOpen = false; toggleHidden(); break;
+                    case MenuDelete: {
+                        const GameEntry& g = games[selected];
+                        delPaths.clear();
+                        delWhat.clear();
+                        if (g.engine == GameEngine::Packed) {
+                            delPaths = g.packParts;
+                            for (const auto& part : g.packParts) {
+                                delWhat += (delWhat.empty() ? "" : ", ") + part.substr(part.rfind('/') + 1);
+                            }
+                        } else {
+                            delPaths.push_back(g.gameDir);
+                            delWhat = "games/" + g.folderName + "/";
+                        }
+                        delId = g.id;
+                        menuOpen = false;
+                        delOpen = true;
+                        break;
+                    }
                     case MenuShowHidden:
                     case MenuLog:
                     case MenuSort: change(1); break;
@@ -4410,7 +4645,7 @@ int main(int argc, char* argv[]) {
         bool touchDown = false;
         int curTouchX = lastTouchX;
         int curTouchY = lastTouchY;
-        if (!settingsWasOpen && !updWasOpen && !menuWasOpen && !menuOpen &&
+        if (!settingsWasOpen && !updWasOpen && !menuWasOpen && !menuOpen && !delOpen && !unpOpen &&
             hidGetTouchScreenStates(&touchState, 1) > 0 && touchState.count > 0) {
             touchDown = true;
             curTouchX = static_cast<int>(touchState.touches[0].x);
@@ -4868,7 +5103,7 @@ int main(int argc, char* argv[]) {
                 playBtnRect = {detailX + dPad, contentY + contentH - 74, detailW - dPad * 2, 50};
                 canvas.drawRoundedRect(playBtnRect.x, playBtnRect.y, playBtnRect.w, playBtnRect.h,
                                        10, engineReady ? hexColor(0x4c6ef5) : hexColor(0x4a3040));
-                font.drawText(canvas, sel.engine == GameEngine::Packed ? "A   Unpack and Start"
+                font.drawText(canvas, sel.engine == GameEngine::Packed ? "A   Unpack"
                                      : sel.engine == GameEngine::Unsupported ? "Not Supported"
                                      : engineReady ? "A   Launch Game" : "Engine NRO Missing",
                               playBtnRect.x + playBtnRect.w / 2, playBtnRect.y + playBtnRect.h / 2,
@@ -4972,7 +5207,7 @@ int main(int argc, char* argv[]) {
                 const Rect rr {bx + 20, ry, boxW - 40, rowHM - 6};
                 menuRowRects.push_back(rr);
                 const bool on = k == menuSel;
-                const bool en = hasGame || (k != MenuSettings && k != MenuHide);
+                const bool en = hasGame || (k != MenuSettings && k != MenuHide && k != MenuDelete);
                 canvas.drawRoundedRect(rr.x, rr.y, rr.w, rr.h, 8, on ? hexColor(0x1f2942) : hexColor(0x171d2c),
                                        on ? 2 : 1, on ? hexColor(0x6c8cff) : hexColor(0x232c43));
                 std::string label, value;
@@ -4982,6 +5217,7 @@ int main(int argc, char* argv[]) {
                         label = hasGame && games[selected].hidden ? "Unhide This Game" : "Hide This Game";
                         value = "(-)";
                         break;
+                    case MenuDelete: label = "Delete This Game"; break;
                     case MenuShowHidden: label = "Show Hidden Games"; value = showHidden ? "On" : "Off"; break;
                     case MenuSort: label = "Sort By"; value = sortModeLabel(state.sort); break;
                     case MenuLog: label = "Log (All Games)"; value = logAllAdvanced ? "Advanced" : "Basic"; break;
@@ -5162,6 +5398,32 @@ int main(int argc, char* argv[]) {
         }
         updWasShown = updOpen;
 
+        if (delOpen) {
+            canvas.fillRect(0, 0, SCREEN_W, SCREEN_H, hexColor(0x05070c, 200));
+            const int boxW = 760, boxH = 260;
+            const int bx = (SCREEN_W - boxW) / 2, by = (SCREEN_H - boxH) / 2;
+            canvas.drawRoundedRect(bx, by, boxW, boxH, 16, hexColor(0x141926), 2, hexColor(0xe0566e));
+            std::string title, hint;
+            for (const auto& g : allGames) if (g.id == delId) title = g.title;
+            if (deleter.state() == GameDeleter::Idle) {
+                font.drawText(canvas, font.truncate("Delete " + title + "?", 24, boxW - 64), bx + 32, by + 26, 24,
+                              hexColor(0xffffff));
+                font.drawText(canvas, font.truncate(delWhat, 16, boxW - 64), bx + 32, by + 70, 16, hexColor(0x9db4ff));
+                font.drawText(canvas, "Everything in it is deleted from the SD card, its saves too.", bx + 32, by + 104, 15,
+                              hexColor(0xffb3c1));
+                font.drawText(canvas, "This cannot be undone.", bx + 32, by + 130, 15, hexColor(0xffb3c1));
+                hint = "Y: Delete   \xE2\x80\xA2   B: Cancel";
+            } else {
+                font.drawText(canvas, font.truncate("Deleting " + title + "\xE2\x80\xA6", 24, boxW - 64), bx + 32, by + 26, 24,
+                              hexColor(0xffffff));
+                char buf[96];
+                snprintf(buf, sizeof(buf), "%llu files removed", (unsigned long long)deleter.files());
+                font.drawText(canvas, buf, bx + 32, by + 70, 16, hexColor(0x9db4ff));
+                hint = "Please wait";
+            }
+            font.drawText(canvas, hint, SCREEN_W / 2, by + boxH - 30, 15, hexColor(0x9aa8c7), FontRenderer::Align::Center, true);
+        }
+
         if (unpOpen && !updOpen) {
             const int us = unpacker.state();
             canvas.fillRect(0, 0, SCREEN_W, SCREEN_H, hexColor(0x05070c, 200));
@@ -5170,6 +5432,7 @@ int main(int argc, char* argv[]) {
             canvas.drawRoundedRect(bx, by, boxW, boxH, 16, hexColor(0x141926), 2, hexColor(0x5c7cfa));
             const double MB = 1024.0 * 1024.0;
             std::string title, sub, sub2, hint;
+            bool sub2Warn = false;
             char buf[200];
             std::vector<std::string> errs;
             if (us == GameUnpacker::Idle) {
@@ -5181,9 +5444,9 @@ int main(int argc, char* argv[]) {
                 }
                 if (!unpLaunchId.empty()) {
                     title = "Unpack " + unpPacks.front().name + "?";
-                    snprintf(buf, sizeof(buf), "%.1f GB in %zu archive%s; the game starts right after.",
+                    snprintf(buf, sizeof(buf), "%.1f GB in %zu archive%s",
                              static_cast<double>(total) / (MB * 1024.0), parts, parts == 1 ? "" : "s");
-                    hint = "A: Unpack and start   \xE2\x80\xA2   B: Cancel";
+                    hint = "A: Unpack   \xE2\x80\xA2   B: Cancel";
                 } else {
                     snprintf(buf, sizeof(buf), "Unpack %zu packed game%s?", unpPacks.size(), unpPacks.size() == 1 ? "" : "s");
                     title = buf;
@@ -5192,7 +5455,24 @@ int main(int argc, char* argv[]) {
                     hint = "A: Unpack all   \xE2\x80\xA2   B: Cancel";
                 }
                 sub = buf;
-                sub2 = "Large games can take a few minutes. The archives are deleted once a game is unpacked.";
+                // Space: an archive is deleted only after its game is unpacked, so each game needs its full size free
+                // (plus cluster overhead, checked per game before it starts, and a reserve that is never used)
+                const int64_t freeNow = sdFreeBytes();
+                uint64_t largest = 0;
+                for (const auto& p : unpPacks) largest = std::max<uint64_t>(largest, p.archiveBytes);
+                if (freeNow >= 0 && static_cast<uint64_t>(freeNow) < largest + kUnpackReserve) {
+                    snprintf(buf, sizeof(buf), "Not enough free space: %.1f GB free on the SD card, at least %.1f GB needed.",
+                             static_cast<double>(freeNow) / (MB * 1024.0),
+                             static_cast<double>(largest + kUnpackReserve) / (MB * 1024.0));
+                    sub2 = buf;
+                    sub2Warn = true;
+                } else if (freeNow >= 0) {
+                    snprintf(buf, sizeof(buf), "%.1f GB free. Each archive is deleted as soon as its game is unpacked.",
+                             static_cast<double>(freeNow) / (MB * 1024.0));
+                    sub2 = buf;
+                } else {
+                    sub2 = "Large games can take a few minutes. Each archive is deleted as soon as its game is unpacked.";
+                }
             } else if (us == GameUnpacker::Running) {
                 snprintf(buf, sizeof(buf), "Unpacking %d / %d: ", unpacker.gameIndex() + 1, unpacker.gameCount());
                 title = buf + unpacker.current();
@@ -5211,7 +5491,10 @@ int main(int argc, char* argv[]) {
             }
             font.drawText(canvas, font.truncate(title, 24, boxW - 64), bx + 32, by + 26, 24, hexColor(0xffffff));
             if (!sub.empty()) font.drawText(canvas, font.truncate(sub, 16, boxW - 64), bx + 32, by + 66, 16, hexColor(0x9db4ff));
-            if (!sub2.empty()) font.drawText(canvas, font.truncate(sub2, 14, boxW - 64), bx + 32, by + 96, 14, hexColor(0x8b98b8));
+            if (!sub2.empty()) {
+                font.drawText(canvas, font.truncate(sub2, 14, boxW - 64), bx + 32, by + 96, 14,
+                              hexColor(sub2Warn ? 0xffb3c1 : 0x8b98b8));
+            }
             if (us == GameUnpacker::Running) {
                 const int bw = boxW - 96;
                 const double frac = unpacker.bytesTotal()

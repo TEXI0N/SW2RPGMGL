@@ -2,7 +2,7 @@
  * Universal RPG Maker MZ compatibility & hardware WebGL2 (OunceVK / GLES3) layer
  * for Nintendo Switch 2 (kaiHEN / nx.js).
  */
-import { fastSceneryComposite } from './scenery-composite';
+import { fastSceneryComposite, skipOffscreenSurround } from './scenery-composite';
 import { hasNativeZlib, nativeInflate } from './native-zlib';
 import { installNativeApng } from './apng-native';
 import { textStatsSinceLast } from './text-stats';
@@ -139,6 +139,7 @@ export function createMzScriptPreparer(extraSkipPlugins?: string[]): ScriptFilte
       out = wrapAsmFactory(foldObfuscatedStringTable(out, path));
       out = disableHtmlChoiceOverlay(out, path);
       out = fastSceneryComposite(out, path, log);
+      out = skipOffscreenSurround(out, path, log);
       if (!nativeGlobal) out = hoistTopLevelLexicals(out);
       return out;
     }
@@ -2063,14 +2064,25 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
     }
   }
 
-  // 7. Empty / transparent Sprite_Character (unused vehicles, followers, invisible trigger events)
+  // 7. Empty / transparent & static unchanged Sprite_Character fast-path
   const ScProto = Sprite_Character?.prototype;
   if (ScProto && !ScProto.__drMzFastChar) {
     ScProto.__drMzFastChar = true;
     const origCharUpdate = ScProto.update;
     if (typeof origCharUpdate === 'function') {
+      let staticLogged = false;
+      // Only for Forestia's plugin set (inazuma: Iz.Life + Iz.GlobalMap): skipping the whole update would also
+      // skip other games' per-frame sprite plugins (bobbing, shaking, layer changes).
+      let staticGame: boolean | null = null;
+      const isStaticGame = (): boolean => {
+        if (staticGame === null) staticGame = Boolean(runtime.Iz?.Life && runtime.Iz?.GlobalMap);
+        return staticGame;
+      };
       ScProto.update = function () {
         const ch = this._character;
+        const gm = runtime.$gameMap;
+        const gt = runtime.$gameTemp;
+        const noQueues = (gt?._animationQueue?.length || 0) === 0 && (gt?._balloonQueue?.length || 0) === 0;
         if (
           ch &&
           !this.visible &&
@@ -2078,15 +2090,95 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
           (ch._transparent || (ch._tileId === 0 && !ch._characterName)) &&
           this._tileId === ch._tileId &&
           this._characterName === ch._characterName &&
-          this._tilesetId === runtime.$gameMap?._tilesetId &&
+          this._tilesetId === gm?._tilesetId &&
           !ch._balloonPlaying &&
           !ch._animationPlaying &&
-          (runtime.$gameTemp?._animationQueue?.length || 0) === 0 &&
-          (runtime.$gameTemp?._balloonQueue?.length || 0) === 0
+          noQueues
         ) {
           return;
         }
+        const st = this.__drStaticChar;
+        if (
+          st &&
+          isStaticGame() &&
+          ch &&
+          gm &&
+          this.visible &&
+          noQueues &&
+          !ch._transparent &&
+          !ch._balloonPlaying &&
+          !ch._animationPlaying &&
+          !ch._updatedColorTone &&
+          !this._rotationStep &&
+          !ch._jumpCount &&
+          ch._bushDepth === 0 &&
+          !runtime.Iz?.Life?.parallaxLayerDisable &&
+          (!this.children || this.children.length === 0 || (this.children.length === 1 && this._collisionSprite && !this._collisionSprite.visible)) &&
+          this._tileId === ch._tileId &&
+          this._characterName === ch._characterName &&
+          this._characterIndex === ch._characterIndex &&
+          this._tilesetId === gm._tilesetId &&
+          st.rx === ch._realX &&
+          st.ry === ch._realY &&
+          st.dir === ch._direction &&
+          st.pat === ch._pattern &&
+          st.op === ch._opacity &&
+          st.bm === ch._blendMode &&
+          !(typeof this.isCharacterExtinct === 'function' && this.isCharacterExtinct())
+        ) {
+          const plantType = runtime.Iz?.Life?.EventType?.Plant;
+          if (plantType === undefined || ch.eventType?.() !== plantType) {
+            if (st.dx !== gm._displayX || st.dy !== gm._displayY) {
+              this.x = ch.screenX();
+              this.y = ch.screenY();
+              st.dx = gm._displayX;
+              st.dy = gm._displayY;
+            }
+            if (!staticLogged) {
+              staticLogged = true;
+              log('[mz-compat] static Sprite_Character fast-path active');
+            }
+            return;
+          }
+        }
         const res = origCharUpdate.call(this);
+        if (
+          isStaticGame() &&
+          ch &&
+          gm &&
+          this.visible &&
+          this.bitmap?.isReady?.() &&
+          (this._frame?.width > 0 || this._tileId > 0) &&
+          !ch._transparent &&
+          !ch._jumpCount &&
+          ch._bushDepth === 0 &&
+          !this._rotationStep &&
+          (!this.children || this.children.length === 0 || (this.children.length === 1 && this._collisionSprite && !this._collisionSprite.visible))
+        ) {
+          if (st) {
+            st.rx = ch._realX;
+            st.ry = ch._realY;
+            st.dir = ch._direction;
+            st.pat = ch._pattern;
+            st.op = ch._opacity;
+            st.bm = ch._blendMode;
+            st.dx = gm._displayX;
+            st.dy = gm._displayY;
+          } else {
+            this.__drStaticChar = {
+              rx: ch._realX,
+              ry: ch._realY,
+              dir: ch._direction,
+              pat: ch._pattern,
+              op: ch._opacity,
+              bm: ch._blendMode,
+              dx: gm._displayX,
+              dy: gm._displayY,
+            };
+          }
+        } else if (st) {
+          this.__drStaticChar = null;
+        }
         // TF_Shadow attaches a live PIXI.filters.BlurFilter to every character's static ellipse shadow,
         // forcing per-character render-target swaps and hundreds of WebGL draw calls per frame.
         // Pre-bake the soft shadow once into a shared Bitmap so all shadows batch into 1 draw call.

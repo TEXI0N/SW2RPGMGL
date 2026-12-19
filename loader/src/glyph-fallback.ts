@@ -132,7 +132,7 @@ export function readFontCoverage(data: ArrayBuffer | ArrayBufferView): Coverage 
  */
 export function registerFontCoverage(family: string, data: ArrayBuffer | ArrayBufferView): void {
   const key = familyKey(family);
-  if (key) knownFamilies.add(key);
+  if (key) addKnownFamily(key);
   if (!key || key === FALLBACK_FAMILY || key === 'sans-serif' || coverageByFamily.has(key)) return;
   const cov = readFontCoverage(data);
   if (cov) coverageByFamily.set(key, cov);
@@ -161,14 +161,33 @@ function isBlank(cp: number): boolean {
 interface ParsedFont { prefix: string; primary: string; }
 const parsedFontCache = new Map<string, ParsedFont | null>();
 
+/** A family is in the font set now: which family of a font list draws may have changed. */
+function addKnownFamily(key: string): void {
+  if (knownFamilies.has(key)) return;
+  knownFamilies.add(key);
+  parsedFontCache.clear();
+}
+
 /** "italic bold 28px "GameFont", sans-serif" -> prefix "italic bold 28px ", primary family "gamefont". */
 export function parseCanvasFont(font: string): ParsedFont | null {
   const cached = parsedFontCache.get(font);
   if (cached !== undefined) return cached;
   const m = /^(.*?\d+(?:\.\d+)?(?:px|pt|em|rem|%)(?:\s*\/\s*\S+)?\s+)(.+)$/.exec(String(font ?? '').trim());
-  const parsed = m
-    ? { prefix: m[1], primary: m[2].split(',')[0].replace(/["']/g, '').trim().toLowerCase() }
-    : null;
+  let parsed: ParsedFont | null = null;
+  if (m) {
+    // nx.js draws with the first family of the list that is in the font set (findFont): "Segoe UI, Verdana,
+    // rmmz-twfont, sans-serif" is drawn with rmmz-twfont, so that font's characters count, not the system font's.
+    const families = m[2].split(',').map((f) => f.replace(/["']/g, '').trim().toLowerCase()).filter(Boolean);
+    let inSet: Set<string> | null = null; // families in the font set itself (also ones added before our hook)
+    const fontSet = (globalThis as any).fonts ?? (globalThis as any).document?.fonts;
+    if (fontSet && typeof fontSet[Symbol.iterator] === 'function') {
+      inSet = new Set();
+      try { for (const face of fontSet) { const k = familyKey(face?.family); if (k) inSet.add(k); } } catch { /* ignore */ }
+    }
+    const loaded = families.find((f) => knownFamilies.has(f) || coverageByFamily.has(f) || SYSTEM_FAMILIES.has(f)
+      || Boolean(inSet && inSet.has(f)));
+    parsed = { prefix: m[1], primary: loaded ?? families[0] ?? '' };
+  }
   if (parsedFontCache.size >= 64) parsedFontCache.clear();
   parsedFontCache.set(font, parsed);
   return parsed;
@@ -390,7 +409,7 @@ export function installGlyphFallback(log?: LogFn): boolean {
       setProto.add = function (this: any, face: any) {
         if (face && face.__drStub) return this; // placeholder of a font still loading (see mz-compat)
         const fam = familyKey(face?.family);
-        if (fam) knownFamilies.add(fam);
+        if (fam) addKnownFamily(fam);
         const bytes = face && typeof face === 'object' ? (g.__drFaceBytes as WeakMap<object, any> | undefined)?.get(face) : null;
         if (bytes) {
           try { registerFontCoverage(face.family, bytes); } catch { /* ignore */ }

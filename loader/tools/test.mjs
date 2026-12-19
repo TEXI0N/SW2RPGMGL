@@ -60,6 +60,8 @@ const bundleRes = await build({
       export * from './src/mv-preload-pace.ts';
       export * from './src/filter-bypass.ts';
       export * from './src/hud-refresh-skip.ts';
+      export * from './src/player-checker.ts';
+      export * from './src/map-gen-skip.ts';
       export * from './src/name-keyboard.ts';
       export * from './src/stick-mouse.ts';
       export * from './src/apng-native.ts';
@@ -546,6 +548,10 @@ assert.equal(typeof globalThis.document.exitPointerLock, 'function', 'MV3D relea
     assert.deepEqual(asked[0].slice(0, 2), ['Isao', 8], 'opened with the text and the length');
     assert.equal(input.value, 'Takeshi ', 'typed text, cut to maxLength');
     assert.equal(inputs, 1, 'an input event like a browser');
+    const keys = [];
+    input.addEventListener('keydown', (e) => keys.push([e.key, e.keyCode]));
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(keys, [['Enter', 13]], 'OK on the Switch keyboard = Enter in the field (HTML name panels)');
     input.focus();
     assert.equal(asked.length, 1, 'focused again right after closing: not opened again');
     const file = globalThis.document.createElement('input');
@@ -553,6 +559,17 @@ assert.equal(typeof globalThis.document.exitPointerLock, 'function', 'MV3D relea
     globalThis.document.body.appendChild(file);
     file.focus();
     assert.equal(asked.length, 1, 'not a text field: nothing');
+    // Cancel on the Switch keyboard = Escape
+    globalThis.__drNative = { ...(prevNative || {}), swkbdPrompt: () => null };
+    await new Promise((r) => setTimeout(r, 650));
+    const other = globalThis.document.createElement('input');
+    other.type = 'text';
+    globalThis.document.body.appendChild(other);
+    const keys2 = [];
+    other.addEventListener('keydown', (e) => keys2.push(e.key));
+    other.focus();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(keys2, ['Escape'], 'cancel = Escape');
   } finally {
     globalThis.__drNative = prevNative;
   }
@@ -4435,7 +4452,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.4.1', 'SW2RPGMGL_VERSION must be bumped to 0.4.1');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.4.2', 'SW2RPGMGL_VERSION must be bumped to 0.4.2');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4525,7 +4542,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.4.1 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.4.2 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4564,7 +4581,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.4.1 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.4.2 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4573,7 +4590,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.4.1 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.4.2 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -6329,7 +6346,8 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   assert.ok(has(0x41) && has(0x5a) && has(0x20), 'mapped characters');
   assert.ok(!has(0x61) && !has(0xffe5), 'unmapped characters');
 
-  assert.deepEqual(mod.parseCanvasFont('italic bold 28px "TestLatin", sans-serif'), { prefix: 'italic bold 28px ', primary: 'testlatin' });
+  assert.deepEqual(mod.parseCanvasFont('italic bold 28px "TestLatin"'), { prefix: 'italic bold 28px ', primary: 'testlatin' });
+  assert.equal(mod.parseCanvasFont('italic bold 28px "TestLatin", sans-serif').primary, 'sans-serif', 'not loaded yet: nx.js draws with sans-serif');
 
   // fake canvas: every character is 10px wide; fillText records (text, x, font)
   const drawn = [];
@@ -6356,6 +6374,9 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     const ctx = new FakeCtx();
     ctx.fillText('ABC', 5, 0);
     assert.deepEqual(drawn.pop(), ['ABC', 5, '20px TestLatin'], 'covered text is drawn as before');
+    // nx.js draws a font list with its first loaded family: PC fonts before it do not count
+    assert.equal(mod.parseCanvasFont('20px "Segoe UI", Verdana, TestLatin, sans-serif').primary, 'testlatin');
+    assert.equal(mod.parseCanvasFont('20px "Segoe UI", Verdana').primary, 'segoe ui', 'nothing loaded: the first name');
     ctx.fillText('AB 100￥', 0, 0);
     assert.deepEqual(drawn.splice(0), [['AB ', 0, '20px TestLatin'], ['100￥', 30, '20px system-ui']],
       'missing characters are drawn with the system font, right after the rest');
@@ -8180,6 +8201,15 @@ console.log('[PASS] Hearts the Switch font lacks are drawn as ♥');
   s3.startFadeIn(10); s3.updateFadeIn();
   assert.ok(s3._brightness > 0, 'a failed picture does not hold the fade');
   assert.equal(Object.keys(s).some((k) => k.startsWith('__dr')), false, 'nothing added to the saved screen');
+  // made-up text-picture names (DTextPicture memo) are never loaded as files
+  const asked = [];
+  const IM2 = { loadPicture: (n) => { asked.push(n); return { isReady: () => false }; } };
+  function GS2() { this._brightness = 0; this._fadeInDuration = 0; this._pictures = [{ _name: '__dtext:1|200|0|||0|0' }, { _name: 'a|b' }]; }
+  GS2.prototype.updateFadeIn = Game_Screen.prototype.updateFadeIn;
+  mod.installFadeInWait({ Game_Screen: GS2, ImageManager: IM2 });
+  const s4 = new GS2();
+  s4._fadeInDuration = 10; s4.updateFadeIn();
+  assert.deepEqual(asked, [], 'no file load for made-up picture names');
   console.log('[PASS] Fade-in waits for its pictures');
 }
 // --- A changed picture keeps the old one until loaded (picture-swap.ts)
@@ -8241,6 +8271,23 @@ console.log('[PASS] Hearts the Switch font lacks are drawn as ♥');
   assert.equal(mod.fastSceneryComposite(src, 'js/plugins/LandlordExpertScenery.js'), src, 'other text: unchanged');
   assert.equal(mod.fastSceneryComposite('x', 'js/plugins/Other.js'), 'x');
   console.log('[PASS] Scenery composite only for the known plugin text');
+}
+// --- LandlordExpertViewport offscreen SceneSurround skipped (scenery-composite.ts)
+{
+  const src =
+    'class SceneSurround {\n' +
+    '    ensure() { canvas.id = "landlordSceneSurround"; }\n' +
+    '    update(now) {\n' +
+    '            if (this.disabled || document.hidden || !Graphics._canvas || !this.ensure()) return;\n' +
+    '            paintPixels();\n' +
+    '    }\n' +
+    '}\n';
+  const logs = [];
+  const out = mod.skipOffscreenSurround(src, 'js/plugins/LandlordExpertViewport.js', (m) => logs.push(m));
+  assert.ok(out.includes('update(now) { return;'), 'SceneSurround.update short-circuited');
+  assert.equal(logs.length, 1, 'logged skip once');
+  assert.equal(mod.skipOffscreenSurround(src, 'js/plugins/Other.js'), src, 'unrelated plugin untouched');
+  console.log('[PASS] Offscreen letterbox surround skipped on Switch');
 }
 // --- Community Lighting masks at half size (light-mask-half.ts)
 {
@@ -8707,6 +8754,181 @@ console.log('[PASS] Hearts the Switch font lacks are drawn as ♥');
   scene.drawDcpHud();
   assert.equal(draws, 5, 'keeps animating during arousal/depravity meter gain window');
   console.log('[PASS] MZ DCP_MapUI drawDcpHud unchanged redraw skip (hud-refresh-skip.ts)');
+}
+
+// --- HalfMove spatial table in event-lookup.ts
+{
+  function _Game_CharacterBase_pos(x, y) { return this._x === x && this._y === y; }
+  class Game_CharacterBase {
+    constructor(x, y, id, w = 0, h = 0) {
+      this._x = x; this._y = y; this._eventId = id; this._eventWidth = w; this._eventHeight = h; this._through = false;
+    }
+    isThrough() { return this._through; }
+    pos(x, y) {
+      if (this._eventWidth || this._eventHeight) {
+        return this._x <= x && this._x + (this._eventWidth || 1) - 1 >= x &&
+          this._y <= y && this._y + (this._eventHeight || 1) - 1 >= y;
+      } else {
+        return _Game_CharacterBase_pos.apply(this, arguments);
+      }
+    }
+    posNt(x, y) { return this.pos(x, y) && !this.isThrough(); }
+  }
+  class Game_Event extends Game_CharacterBase {}
+  class Game_Map {
+    constructor(evs) { this._events = evs; }
+  }
+  Game_Map.prototype.events = function() {
+    return this._events.filter(event => !!event);
+  };
+  Game_Map.prototype.eventsXy = function(x, y) {
+    return this.events().filter(event => event.pos(x, y));
+  };
+  Game_Map.prototype.eventsXyNt = function(x, y) {
+    return this.events().filter(event => event.posNt(x, y));
+  };
+  Game_CharacterBase.prototype.posNt = function(x, y) {
+    return this.pos(x, y) && !this.isThrough();
+  };
+  const rt = { Game_Map, Game_CharacterBase, Game_Event, Graphics: { frameCount: 1 } };
+  const done = mod.installFastEventLookup(rt);
+  assert.ok(done.includes('eventsXy (half-table)'), `expected half-table, got ${done}`);
+  assert.ok(done.includes('eventsXyNt (half-table)'), `expected half-table Nt, got ${done}`);
+  const evs = [null];
+  for (let i = 1; i <= 20; i++) evs.push(new Game_Event(i * 0.5, 2.5, i));
+  // Wide 2x2 event at (1.0, 2.0) covering x in [1,2], y in [2,3]
+  evs.push(new Game_Event(1.0, 2.0, 21, 2, 2));
+  const gm = new Game_Map(evs);
+  assert.deepEqual(gm.eventsXy(1.5, 2.5).map((e) => e._eventId), [3, 21], 'merges half-tile and wide events in list order');
+  assert.deepEqual(gm.eventsXy(2.5, 2.5).map((e) => e._eventId), [5], 'exact half-tile hit without wide');
+  console.log('[PASS] HalfMove spatial hash table (event-lookup.ts)');
+}
+
+// --- PlayerEventChecker fast pre-check (player-checker.ts)
+{
+  let npcCalls = 0;
+  class Game_Event {
+    constructor(id, x, y, npc = false) { this._id = id; this.x = x; this.y = y; this._npc = npc; this._canStart = false; }
+    start() { if (rt.$gameMap._canStartEventOnlyHere || rt.$gameMap._canStartEventOnlyThere) this._canStart = true; }
+  }
+  class Game_Player {
+    constructor() { this.x = 5; this.y = 5; this._dir = 6; }
+    direction() { return this._dir; }
+    checkEventTriggerHere() { rt.$gameMap._events[2].start(); }
+    checkEventTriggerThere() { rt.$gameMap._events[3].start(); }
+    checkEventTriggerHerePrev(triggers) { $gameMap._canStartEventOnlyHere = true; this.checkEventTriggerHere(triggers); return []; }
+    checkEventTriggerTherePrev(triggers) { $gameMap._canStartEventOnlyThere = true; this.checkEventTriggerThere(triggers); return []; }
+    checkEventTriggerTalkPrev() { return $gameMap.events().filter((e) => Iz.GlobalMap.IsNPC(e)); }
+  }
+  const evs = [null, new Game_Event(1, 20, 20, true), new Game_Event(2, 5, 5), new Game_Event(3, 6, 5, true)];
+  const rt = {
+    Game_Player, Game_Event,
+    $gameMap: { _events: evs },
+    $gamePlayer: new Game_Player(),
+    Iz: { GlobalMap: { IsNPC: (e) => { npcCalls++; return e._npc; } } },
+  };
+  const logs = [];
+  assert.ok(mod.installFastPlayerEventChecker(rt, (m) => logs.push(m)));
+  assert.deepEqual(rt.$gamePlayer.checkEventTriggerHerePrev([0]).map((e) => e._id), [2]);
+  assert.equal(evs[2]._canStart, false, '_canStart reset');
+  assert.deepEqual(rt.$gamePlayer.checkEventTriggerTherePrev([0]).map((e) => e._id), [3]);
+  const talk = rt.$gamePlayer.checkEventTriggerTalkPrev();
+  assert.deepEqual(talk.map((e) => e._id), [3]);
+  assert.equal(npcCalls, 2, 'distant NPC (20,20) rejected before calling Iz.GlobalMap.IsNPC');
+  console.log('[PASS] PlayerEventChecker fast zero-scan pre-check (player-checker.ts)');
+}
+
+// --- SAN_MapGenerator pickaxe: no whole-map rebuild when nothing changed (map-gen-skip.ts)
+{
+  /* eslint-disable */
+  function G() { this._symbolTable = {}; this._data = []; this._symbolMap = []; for (let x = 0; x < 6; x++) { this._symbolMap.push(['space', 'space', 'room', 'room', 'space', 'space']); } }
+  G.prototype.isGround = function (x, y) { return !!this._symbolMap[x] && (this._symbolMap[x][y] === 'room' || this._symbolMap[x][y] === 'pass'); };
+  G.prototype.notGroundToPass = function (x, y) { if (x < 1 || x > 4 || y < 1 || y > 4) return; if (!this.isGround(x, y)) this._symbolMap[x][y] = 'pass'; };
+  G.prototype.refreshWallAndRoofUpperSide = function () {};
+  G.prototype.refreshWallAndRoofUpper = function (x, y) { if (this._symbolMap[x] && this._symbolMap[x][y] === 'space') this._symbolMap[x][y] = 'wall'; };
+  G.prototype.refreshWallAndRoofSide = function () {};
+  G.prototype.refreshWallAndRoofDowner = function () {};
+  let tiles = 0;
+  G.prototype.autoTileId = function (x, y, z) { tiles++; return this._symbolMap[x][y].length * 10 + z; };
+  G.prototype.pickel = function() {
+    this.notGroundToPass(
+        $gameMap.xWithDirection($gamePlayer.x, $gamePlayer.direction()),
+        $gameMap.yWithDirection($gamePlayer.y, $gamePlayer.direction())
+    );
+    this.refreshWallAndRoof();
+    this.makeData();
+    if (Imported.SAN_AnalogMove) {
+        Game_CollideMap.setup();
+    }
+  };
+  G.prototype.makeData = function() {
+    var width = $dataMap.width;
+    var height = $dataMap.height;
+    for (var x = 0; x < this._symbolMap.length; x++) {
+        for (var y = 0; y < this._symbolMap[x].length; y++) {
+            for (var z = 0; z < 6; z++) {
+                this._data[(z * height + y) * width + x] = this.autoTileId(x, y, z);
+            }
+        }
+    }
+  };
+  G.prototype.refreshWallAndRoof = function() {
+    for (var x = 0; x < this._symbolMap.length; x++) {
+        for (var y = 0; y < this._symbolMap[x].length; y++) {
+            if (!this.isGround(x, y)) {
+                continue;
+            }
+            this.refreshWallAndRoofUpperSide(x - 1, y - 1);  // 左上
+            this.refreshWallAndRoofUpper(x, y - 1);          // 上
+            this.refreshWallAndRoofUpperSide(x + 1, y - 1);  // 右上
+            this.refreshWallAndRoofSide(x - 1, y);           // 左
+            this.refreshWallAndRoofSide(x + 1, y);           // 右
+            this.refreshWallAndRoofDowner(x - 1, y + 1);     // 左下
+            this.refreshWallAndRoofDowner(x, y + 1);         // 下
+            this.refreshWallAndRoofDowner(x + 1, y + 1);     // 右下
+        }
+    }
+    for (var x = this._symbolMap.length - 1; x >= 0; x--) {
+        for (var y = this._symbolMap[x].length - 1; y >= 0; y--) {
+            if (this._symbolMap[x][y] === 'roof' && this._symbolMap[x][y - 1] === 'wall') {
+                this._symbolMap[x][y - 1] = 'roof';
+            }
+        }
+    }
+  };
+  /* eslint-enable */
+  const player = { x: 2, y: 2, d: 6, direction() { return this.d; } };
+  const rt = {
+    Game_MapGenerator: G, Imported: {}, $dataMap: { width: 6, height: 6 }, $gamePlayer: player,
+    $gameMap: { xWithDirection: (x, d) => x + (d === 6 ? 1 : d === 4 ? -1 : 0), yWithDirection: (y, d) => y + (d === 2 ? 1 : d === 8 ? -1 : 0) },
+  };
+  const orig = G.prototype.pickel;
+  for (const k of ['$dataMap', '$gamePlayer', '$gameMap', 'Imported']) globalThis[k] = rt[k];
+  const ref = new G(); const refTiles = () => { const t = tiles; return t; };
+  const logs = [];
+  assert.equal(mod.installMapGenPickelSkip(rt), false, 'not the plugin\'s own tile code: left alone');
+  mod.replacePickel(rt, G.prototype, (m) => logs.push(m));
+  const fast = new G();
+  const steps = [[6, 2, 2], [6, 2, 2], [6, 2, 2], [4, 1, 2], [4, 1, 2], [2, 3, 3], [2, 3, 3], [6, 3, 3], [6, 3, 3]];
+  let fastTiles = 0;
+  for (const [d, x, y] of steps) {
+    Object.assign(player, { d, x, y });
+    tiles = 0; orig.call(ref);
+    tiles = 0; fast.pickel(); fastTiles += tiles;
+    assert.deepEqual(fast._symbolMap, ref._symbolMap, 'same symbols as the plugin');
+    assert.deepEqual(fast._data, ref._data, 'same tile data as the plugin');
+  }
+  assert.ok(fastTiles < steps.length * 36 * 6, 'repeated pickaxe on unchanged tiles skipped');
+  fast._symbolMap[1][1] = 'pass'; // bomb: symbols change without a rebuild
+  ref._symbolMap[1][1] = 'pass';
+  tiles = 0; orig.call(ref); fast.pickel();
+  assert.deepEqual(fast._data, ref._data, 'a changed tile rebuilds');
+  assert.equal(logs.length, 2, 'skip and column rebuild both used');
+  // a plugin's own pickel stays
+  function H() {} H.prototype = Object.create(G.prototype); H.prototype.pickel = function () { orig.call(this); };
+  assert.equal(mod.installMapGenPickelSkip({ ...rt, Game_MapGenerator: H }), false, 'changed pickel: left alone');
+  for (const k of ['$dataMap', '$gamePlayer', '$gameMap', 'Imported']) delete globalThis[k];
+  console.log('[PASS] SAN_MapGenerator pickaxe skips the unchanged-map rebuild (map-gen-skip.ts)');
 }
 
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

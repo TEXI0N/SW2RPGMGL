@@ -23,7 +23,7 @@ NXJS_COMMIT = "462203af39179fb630ae7fe981f3361b7147cdfb"
 THIRD_PARTY = {
     "brotli": ("https://github.com/google/brotli.git", "v1.2.1",
                ["c/common", "c/dec", "c/include/brotli", "LICENSE"]),
-    "woff2": ("https://github.com/google/woff2.git", "v1.0.2",
+    "woff2": ("https://github.com/google/woff2.git", "v1.0.3",
               ["src/buffer.h", "src/port.h", "src/round.h", "src/store_bytes.h", "src/table_tags.h",
                "src/table_tags.cc", "src/variable_length.h", "src/variable_length.cc", "src/woff2_common.h",
                "src/woff2_common.cc", "src/woff2_dec.cc", "src/woff2_out.cc", "include/woff2", "LICENSE"]),
@@ -57,6 +57,14 @@ def fetch_third_party():
             print(f"[prepare] cloning {name} {tag} -> {clone}")
             clone.parent.mkdir(parents=True, exist_ok=True)
             run("git", "clone", "--quiet", "--depth", "1", "--branch", tag, repo, str(clone))
+        else:
+            # a clone made for an older pin: move it to this tag first, or its old files would be copied
+            at = subprocess.run(["git", "-C", str(clone), "describe", "--tags", "--exact-match"],
+                                capture_output=True, text=True).stdout.strip()
+            if at != tag and not at.endswith("/" + tag):
+                print(f"[prepare] {name}: {at or '?'} -> {tag}")
+                run("git", "-C", str(clone), "fetch", "--quiet", "--depth", "1", "origin", "tag", tag)
+                run("git", "-C", str(clone), "checkout", "--quiet", "--force", tag)
         dest = NXJS / "source" / "third_party" / name
         if (dest / ".tag").is_file() and (dest / ".tag").read_text().strip() == tag:
             continue

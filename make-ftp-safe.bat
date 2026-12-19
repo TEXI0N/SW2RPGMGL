@@ -82,12 +82,15 @@ function Get-RecoveredNames([string]$s) {
     return ,$found.ToArray()
 }
 
+# The folder / archive name that goes over FTP: letters, digits, spaces and - _ . ( ) [ ] + , only. Anything else
+# (non-ASCII, and ASCII marks like ' & ! # that some FTP clients and servers mishandle) is left out:
+# "Ayako's Endeavors" -> "Ayakos Endeavors".
 function Get-AsciiFolderName([string]$name) {
-    if (Test-Ascii $name) { return $name }
     $sb = New-Object System.Text.StringBuilder
     foreach ($c in $name.ToCharArray()) {
-        $o = [int]$c
-        if ($o -ge 0x20 -and $o -lt 0x80 -and '<>:"/\|?*'.IndexOf($c) -lt 0) { [void]$sb.Append($c) }
+        if ('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 _.()[]+,-'.IndexOf($c) -ge 0) {
+            [void]$sb.Append($c)
+        }
     }
     $clean = ($sb.ToString() -replace '\s+', ' ').Trim(' ', '.', '_', '-')
     if ($clean) { return $clean }
@@ -297,7 +300,8 @@ function Copy-WithProgress([string]$src, [string]$dst, [string]$label) {
     $done = [long]0
     $doneBytes = [long]0
     $activity = "Copying '$label'"
-    & robocopy $src $dst /E /COPY:DAT /R:1 /W:1 /BYTES /NC /NDL /NJH /NJS /NP | ForEach-Object {
+    # /MT:8: 8 files at a time (much faster for games made of thousands of small files)
+    & robocopy $src $dst /E /COPY:DAT /MT:8 /R:1 /W:1 /BYTES /NC /NDL /NJH /NJS /NP | ForEach-Object {
         if ($_ -match '^\s*(\d+)\s+\S') {
             $done += 1
             $doneBytes += [long]$matches[1]
