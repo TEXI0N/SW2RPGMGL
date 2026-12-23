@@ -17,6 +17,7 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx);
 
 namespace {
 const char *const LOG_PATH = "/switch/SW2RPGMGL/log/crash.log";
+const char *const EXIT_LOG_PATH = "/switch/SW2RPGMGL/log/exit.log";
 constexpr s64 LOG_LIMIT = 64 * 1024;
 constexpr uintptr_t MAX_MODULE_SIZE = 0x10000000;
 const char *volatile g_stage = "boot";
@@ -133,7 +134,44 @@ extern "C" void nx_native_log_init(int argc, char **argv) {
 	snprintf(g_game, sizeof(g_game), "%s", game);
 }
 
-extern "C" void nx_native_stage(const char *stage) { g_stage = stage; }
+// The steps of the last exit, each flushed to the SD card at once: a crash after the console log is closed, or in the
+// loader, leaves nothing else behind. The last line is the step that did not finish.
+extern "C" void nx_exit_log(const char *text) {
+	static FsFile file;
+	static s64 at = -1; // not open yet
+	static u64 start;
+	FsFileSystem *fs = fsdevGetDeviceFileSystem("sdmc");
+	if (!fs)
+		return;
+	if (at < 0) {
+		start = armGetSystemTick();
+		fsFsCreateFile(fs, EXIT_LOG_PATH, 0, 0); // fails harmlessly when it exists
+	}
+	// Opened for each line: an open file would outlive the exit.
+	if (R_FAILED(fsFsOpenFile(fs, EXIT_LOG_PATH, FsOpenMode_Write | FsOpenMode_Append, &file)))
+		return;
+	char line[320];
+	int n = 0;
+	if (at < 0) {
+		fsFileSetSize(&file, 0);
+		at = 0;
+		n = snprintf(line, sizeof(line), "game=%s\n", g_game);
+	}
+	n += snprintf(line + n, sizeof(line) - n, "[%lums] %s\n", ms_since(start), text);
+	if (n >= (int)sizeof(line))
+		n = sizeof(line) - 1;
+	if (R_SUCCEEDED(fsFileWrite(&file, at, line, n, FsWriteOption_Flush)))
+		at += n;
+	fsFileClose(&file);
+}
+
+extern "C" void nx_native_stage(const char *stage) {
+	static bool exiting;
+	g_stage = stage;
+	exiting = exiting || !strcmp(stage, "begin"); // the first step of the exit
+	if (exiting)
+		nx_exit_log(stage);
+}
 
 extern "C" void nx_native_frame(void) {
 	const u64 now = armGetSystemTick();

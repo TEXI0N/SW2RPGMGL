@@ -6,6 +6,7 @@
 // a call to a stub in sw2_jit_stubs: original store, then sw2_jit_store_common -> sw2_jit_published(address, size).
 //
 // Without the JIT (jit = off, the default) jitCreate never runs, g_sw2_jit_size stays 0 and nothing is sent.
+#include "crash-switch.h"
 #include "jit-publish-switch2.h"
 #include <kaihen.h>
 #include <stdio.h>
@@ -24,10 +25,18 @@ static Sw2JitStats g_stats;
 
 static u64 g_next_report = 100;
 
+static bool g_closing;
+
 static void report(const char *when) {
-	fprintf(stderr, "[jit] %s: %llu stores, %llu publishes, %llu KiB, %llu us spent publishing\n", when,
-	        (unsigned long long)g_stats.stores, (unsigned long long)g_stats.publishes,
-	        (unsigned long long)g_stats.bytes >> 10, (unsigned long long)armTicksToNs(g_stats.ticks) / 1000);
+	char line[200];
+	snprintf(line, sizeof(line), "[jit] %s: %llu stores, %llu publishes, %llu KiB, %llu us spent publishing", when,
+	         (unsigned long long)g_stats.stores, (unsigned long long)g_stats.publishes,
+	         (unsigned long long)g_stats.bytes >> 10, (unsigned long long)armTicksToNs(g_stats.ticks) / 1000);
+	if (g_closing) { // stderr is closed by now
+		nx_exit_log(line);
+		return;
+	}
+	fprintf(stderr, "%s\n", line);
 	fflush(stderr);
 }
 
@@ -137,9 +146,15 @@ Result __wrap_jitCreate(Jit *j, size_t size) {
 Result __real_jitClose(Jit *j);
 Result __wrap_jitClose(Jit *j) {
 	if (j == g_jit) {
+		g_closing = true;
 		report("closing");
 		g_sw2_jit_size = 0;
 		g_jit = nullptr;
+		const Result rc = __real_jitClose(j);
+		char line[48];
+		snprintf(line, sizeof(line), "[jit] closed: rc=0x%x", rc);
+		nx_exit_log(line);
+		return rc;
 	}
 	return __real_jitClose(j);
 }
