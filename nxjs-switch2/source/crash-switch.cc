@@ -2,6 +2,7 @@
 // The handlers allocate nothing and use the file system service directly: the heap may be corrupt.
 #include "crash-switch.h"
 #include "jit-publish-switch2.h"
+#include "main-stack-switch2.h"
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -180,6 +181,8 @@ extern "C" void nx_exit_log(const char *text) {
 static void log_leftovers() {
 	char line[200];
 	snprintf(line, sizeof(line), "threads: %ld left", (long)(g_free_threads - free_threads()));
+	nx_exit_log(line);
+	snprintf(line, sizeof(line), "main stack: %lu KiB used at most", (unsigned long)(nx_main_stack_used() >> 10));
 	nx_exit_log(line);
 	const u64 base = module_base();
 	MemoryInfo mi;
