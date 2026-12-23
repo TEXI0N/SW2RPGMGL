@@ -1,6 +1,7 @@
 // Native crash log, written only when the runtime crashes: a crash in C++ code never reaches the JS log.
 // The handlers allocate nothing and use the file system service directly: the heap may be corrupt.
 #include "crash-switch.h"
+#include "jit-publish-switch2.h"
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 
 extern "C" {
 extern char _start[]; // module base
+extern char __bss_end__[];
 alignas(16) u8 __nx_exception_stack[0x8000];
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
 void __libnx_exception_handler(ThreadExceptionDump *ctx);
@@ -127,15 +129,23 @@ void report(const char *kind, uintptr_t pc, uintptr_t lr, uintptr_t fp, uintptr_
 }
 } // namespace
 
+static s64 g_free_threads = -1; // at the start of the program
+
+static s64 free_threads() {
+	u64 n = 0;
+	return R_SUCCEEDED(svcGetInfo(&n, InfoType_FreeThreadCount, CUR_PROCESS_HANDLE, 0)) ? (s64)n : -1;
+}
+
 extern "C" void nx_native_log_init(int argc, char **argv) {
 	g_start_tick = armGetSystemTick();
+	g_free_threads = free_threads();
 	// argv: [engine, engine, game directory, return NRO]
 	const char *game = argc > 2 && argv[2] ? argv[2] : (argc > 0 && argv[0] ? argv[0] : "?");
 	snprintf(g_game, sizeof(g_game), "%s", game);
 }
 
-// The steps of the last exit, each flushed to the SD card at once: a crash after the console log is closed, or in the
-// loader, leaves nothing else behind. The last line is the step that did not finish.
+// The steps of each exit, each flushed to the SD card at once: a crash after the console log is closed, or in the
+// loader, leaves nothing else behind. The last line of an exit is the step that did not finish.
 extern "C" void nx_exit_log(const char *text) {
 	static FsFile file;
 	static s64 at = -1; // not open yet
@@ -153,9 +163,9 @@ extern "C" void nx_exit_log(const char *text) {
 	char line[320];
 	int n = 0;
 	if (at < 0) {
-		fsFileSetSize(&file, 0);
-		at = 0;
-		n = snprintf(line, sizeof(line), "game=%s\n", g_game);
+		if (R_FAILED(fsFileGetSize(&file, &at)) || (at > LOG_LIMIT && R_SUCCEEDED(fsFileSetSize(&file, 0))))
+			at = 0;
+		n = snprintf(line, sizeof(line), "\n== exit, jit=%s game=%s\n", sw2_jit_active() ? "on" : "off", g_game);
 	}
 	n += snprintf(line + n, sizeof(line) - n, "[%lums] %s\n", ms_since(start), text);
 	if (n >= (int)sizeof(line))
@@ -163,6 +173,44 @@ extern "C" void nx_exit_log(const char *text) {
 	if (R_SUCCEEDED(fsFileWrite(&file, at, line, n, FsWriteOption_Flush)))
 		at += n;
 	fsFileClose(&file);
+}
+
+// What the loader finds when it takes the program out of memory. Pages of the program that something still holds
+// (attributes, IPC, a device) make that fail, and the loader then ends the process without a word.
+static void log_leftovers() {
+	char line[200];
+	snprintf(line, sizeof(line), "threads: %ld left", (long)(g_free_threads - free_threads()));
+	nx_exit_log(line);
+	const u64 base = module_base();
+	MemoryInfo mi;
+	u32 page;
+	int listed = 0, held = 0;
+	for (u64 a = 0; R_SUCCEEDED(svcQueryMemory(&mi, &page, a)); a = mi.addr + mi.size) {
+		const bool image = (mi.type & 0xff) != MemType_Unmapped && mi.addr >= base && mi.addr < base + (u64)(__bss_end__ - _start);
+		const bool locked = mi.attr || mi.ipc_refcount || mi.device_refcount;
+		held += locked;
+		if ((image || locked) && listed < 40) {
+			listed++;
+			snprintf(line, sizeof(line), "%s 0x%lx size=0x%lx type=0x%x attr=0x%x perm=0x%x ipc=%u dev=%u", image ? "image" : "held ",
+			         (unsigned long)mi.addr, (unsigned long)mi.size, mi.type, mi.attr, mi.perm, mi.ipc_refcount,
+			         mi.device_refcount);
+			nx_exit_log(line);
+		}
+		if (mi.addr + mi.size <= a)
+			break;
+	}
+	snprintf(line, sizeof(line), "held blocks: %d", held);
+	nx_exit_log(line);
+}
+
+// libnx's __appExit: first userAppExit, then the graphics, then this, then the last services.
+extern "C" void userAppExit(void) { nx_exit_log("static destructors done"); }
+extern "C" void __real_fsdevUnmountAll(void);
+extern "C" void __wrap_fsdevUnmountAll(void) {
+	nx_exit_log("graphics closed");
+	log_leftovers();
+	nx_exit_log("leaving (only the last services and the loader follow)");
+	__real_fsdevUnmountAll();
 }
 
 extern "C" void nx_native_stage(const char *stage) {
