@@ -173,9 +173,8 @@ using namespace v8;
 \t\t// - short builtin calls: V8 turns them on by itself with 4 GiB of memory or more (Switch 2, not Switch 1).
 \t\t//   They need the code range within 128 MiB of the program; jitCreate maps it anywhere.
 \t\t// - code space compaction moves code objects, with one publish per relocated slot.
-\t\t// - WebAssembly has its own code writer and stays off, as it is without the JIT.
 \t\tV8::SetFlagsFromString("--sparkplug --no-maglev --no-turbofan --no-short-builtin-calls "
-\t\t                       "--no-compact-code-space --no-expose-wasm");
+\t\t                       "--no-compact-code-space");
 """),
         ("""\t        can_jit ? "Ignition+Sparkplug+Maglev+TurboFan" : "Ignition only",
 """, """\t        can_jit ? "Ignition+Sparkplug, see [jit] lines" : "Ignition only",
@@ -192,6 +191,11 @@ using namespace v8;
 \t}
 """),
     ]
+    reps.append(("\t\tContext::Scope context_scope(context);\n", """\t\tContext::Scope context_scope(context);
+\t\t// [switch2-jit] No WebAssembly, as without the JIT (this V8 has no flag for it): it needs its own code space.
+\t\tif (can_jit)
+\t\t\tcontext->Global()->Delete(context, String::NewFromUtf8Literal(iso, "WebAssembly")).Check();
+"""))
     for old, new in reps:
         assert norm.count(old) == 1, ("main.cc jit", norm.count(old), old[:80])
         norm = norm.replace(old, new)

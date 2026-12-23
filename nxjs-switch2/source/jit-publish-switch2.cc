@@ -22,7 +22,17 @@ static bool g_defer;
 static u64 g_defer_lo, g_defer_hi;
 static Sw2JitStats g_stats;
 
+static u64 g_next_report = 100;
+
+static void report(const char *when) {
+	fprintf(stderr, "[jit] %s: %llu stores, %llu publishes, %llu KiB, %llu us spent publishing\n", when,
+	        (unsigned long long)g_stats.stores, (unsigned long long)g_stats.publishes,
+	        (unsigned long long)g_stats.bytes >> 10, (unsigned long long)armTicksToNs(g_stats.ticks) / 1000);
+	fflush(stderr);
+}
+
 static void publish(u64 off, u64 size) {
+	const u64 start = armGetSystemTick();
 	Result rc = kaihenPublishJitAlias(g_jit, off, (const void *)(g_sw2_jit_staging + off), size);
 	if (R_FAILED(rc)) {
 		// The executable view is now out of date: running on would crash somewhere unrelated.
@@ -33,6 +43,11 @@ static void publish(u64 off, u64 size) {
 	}
 	g_stats.publishes++;
 	g_stats.bytes += size;
+	g_stats.ticks += armGetSystemTick() - start;
+	if (g_stats.publishes == g_next_report) { // 100, 1000, 10000, ...: what publishing costs on the console
+		g_next_report *= 10;
+		report("so far");
+	}
 }
 
 extern "C" {
@@ -98,8 +113,7 @@ Result __wrap_jitCreate(Jit *j, size_t size) {
 Result __real_jitClose(Jit *j);
 Result __wrap_jitClose(Jit *j) {
 	if (j == g_jit) {
-		fprintf(stderr, "[jit] closing: %llu stores, %llu publishes, %llu KiB\n", (unsigned long long)g_stats.stores,
-		        (unsigned long long)g_stats.publishes, (unsigned long long)g_stats.bytes >> 10);
+		report("closing");
 		g_sw2_jit_size = 0;
 		g_jit = nullptr;
 	}

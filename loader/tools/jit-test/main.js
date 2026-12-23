@@ -26,7 +26,8 @@ setTimeout(() => {
     log(`FAILED: ${e && e.stack || e}`);
   }
   try {
-    const raw = Switch.readFileSync('nxjs-debug.log') || Switch.readFileSync(`${DIR}/nxjs-debug.log`);
+    let raw = null; // the runtime writes it to its start folder
+    for (const d of [DIR, 'sdmc:/switch', 'sdmc:']) if (!raw) try { raw = Switch.readFileSync(`${d}/nxjs-debug.log`); } catch {}
     if (raw) for (const l of new TextDecoder().decode(raw).split('\n')) if (/\[(jit|v8|boot|config)\]/.test(l)) log(l);
   } catch {}
   log('Done. Press + to exit.');

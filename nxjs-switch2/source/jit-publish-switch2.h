@@ -5,6 +5,7 @@ struct Sw2JitStats {
 	u64 stores;    // V8 writes into the code range
 	u64 publishes; // requests to kaiHEN's RO
 	u64 bytes;     // bytes sent
+	u64 ticks;     // system ticks spent in publishes
 };
 
 extern "C" {
