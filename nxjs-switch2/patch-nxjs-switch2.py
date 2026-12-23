@@ -151,7 +151,7 @@ def patch_main_boot_logs():
     print("[patched] main.cc boot milestones")
 
 def patch_main_jit():
-    """`jit = on`: baseline compiler only, and log lines that show what V8 really does with it."""
+    """`jit = on`: Sparkplug and Maglev, no TurboFan, and log lines that show what V8 really does with it."""
     p = ROOT / "source" / "main.cc"
     norm = p.read_text(encoding="utf-8").replace("\r\n", "\n")
     if "// [switch2-jit]" in norm:
@@ -168,16 +168,16 @@ using namespace v8;
 """, """\tif (can_jit) {
 \t\tV8::SetFlagsFromString("--single-threaded --single-threaded-gc "
 \t\t                       "--predictable");
-\t\t// [switch2-jit] First step: only Sparkplug (baseline) and compiled regular expressions. `flags =
-\t\t// --maglev --turbofan` in nxjs.ini turns the optimising compilers on for a test.
+\t\t// [switch2-jit] Sparkplug, Maglev and compiled regular expressions. TurboFan stays off: everything runs on
+\t\t// one thread, and its long compiles stopped games for 0.4 s (`flags = --turbofan` in nxjs.ini turns it on).
 \t\t// - short builtin calls: V8 turns them on by itself with 4 GiB of memory or more (Switch 2, not Switch 1).
 \t\t//   They need the code range within 128 MiB of the program; jitCreate maps it anywhere.
 \t\t// - code space compaction moves code objects, with one publish per relocated slot.
-\t\tV8::SetFlagsFromString("--sparkplug --no-maglev --no-turbofan --no-short-builtin-calls "
+\t\tV8::SetFlagsFromString("--sparkplug --maglev --no-turbofan --no-short-builtin-calls "
 \t\t                       "--no-compact-code-space");
 """),
         ("""\t        can_jit ? "Ignition+Sparkplug+Maglev+TurboFan" : "Ignition only",
-""", """\t        can_jit ? "Ignition+Sparkplug, see [jit] lines" : "Ignition only",
+""", """\t        can_jit ? "Ignition+Sparkplug+Maglev, see [jit] lines" : "Ignition only",
 """),
         ("""\tfprintf(stderr, "[boot] Isolate::New OK (%p)\\n", (void *)iso); fflush(stderr);
 """, """\tfprintf(stderr, "[boot] Isolate::New OK (%p)\\n", (void *)iso); fflush(stderr);

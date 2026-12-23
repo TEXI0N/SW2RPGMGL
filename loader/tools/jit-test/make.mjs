@@ -1,4 +1,4 @@
-// Packs the JIT test for the console: dist/jit-test/switch/SW2RPGMGL-jit-test/{1-jitless,2-baseline,3-optimising}.nro
+// Packs the JIT test for the console: dist/jit-test/switch/SW2RPGMGL-jit-test/{1-jitless,2-baseline,3-maglev,4-turbofan}.nro
 //   node loader/tools/jit-test/make.mjs [--base <nxjs-switch2.nro>]     (the default is upstream/nx.js/nxjs-switch2.nro)
 //   node loader/tools/jit-test/make.mjs --expected                      only prints the checksums
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -27,8 +27,9 @@ const ini = readFileSync(join(project, 'loader', 'romfs', 'nxjs.ini'), 'utf8');
 const flags = /^flags = (.*)$/m.exec(ini)[1].trim();
 const modes = {
   '1-jitless': ['off', flags],
-  '2-baseline': ['on', flags],
-  '3-optimising': ['on', `${flags} --maglev --turbofan`],
+  '2-baseline': ['on', `${flags} --no-maglev`],
+  '3-maglev': ['on', flags],
+  '4-turbofan': ['on', `${flags} --turbofan`],
 };
 const main = readFileSync(join(here, 'main.js'), 'utf8');
 const outDir = join(project, 'dist', 'jit-test', 'switch', 'SW2RPGMGL-jit-test');
