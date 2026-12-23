@@ -20,6 +20,7 @@ else
   echo "[info] Makefile.switch2 updated"
 fi
 
+cmp -s "$PROJECT_DIR/nxjs-switch2/patch-v8-jit-stores.py" "$NXJS_WORK/patch-v8-jit-stores.py" || cp -f "$PROJECT_DIR/nxjs-switch2/patch-v8-jit-stores.py" "$NXJS_WORK/"
 python3 "$PROJECT_DIR/nxjs-switch2/prepare-upstream.py"
 # Only changed sources (by content), so make rebuilds just those.
 rsync -rc --exclude runtime_js.c "$PROJECT_DIR/upstream/nx.js/source/" "$NXJS_WORK/source/"

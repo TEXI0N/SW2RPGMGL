@@ -150,6 +150,54 @@ def patch_main_boot_logs():
     p.write_text(norm, encoding="utf-8", newline="\n")
     print("[patched] main.cc boot milestones")
 
+def patch_main_jit():
+    """`jit = on`: baseline compiler only, and log lines that show what V8 really does with it."""
+    p = ROOT / "source" / "main.cc"
+    norm = p.read_text(encoding="utf-8").replace("\r\n", "\n")
+    if "// [switch2-jit]" in norm:
+        print("[ok] main.cc JIT settings already patched")
+        return
+
+    reps = [
+        ("using namespace v8;\n", """#include "jit-publish-switch2.h"
+using namespace v8;
+"""),
+        ("""\tif (can_jit) {
+\t\tV8::SetFlagsFromString("--single-threaded --single-threaded-gc "
+\t\t                       "--predictable");
+""", """\tif (can_jit) {
+\t\tV8::SetFlagsFromString("--single-threaded --single-threaded-gc "
+\t\t                       "--predictable");
+\t\t// [switch2-jit] First step: only Sparkplug (baseline) and compiled regular expressions. `flags =
+\t\t// --maglev --turbofan` in nxjs.ini turns the optimising compilers on for a test.
+\t\t// - short builtin calls: V8 turns them on by itself with 4 GiB of memory or more (Switch 2, not Switch 1).
+\t\t//   They need the code range within 128 MiB of the program; jitCreate maps it anywhere.
+\t\t// - code space compaction moves code objects, with one publish per relocated slot.
+\t\t// - WebAssembly has its own code writer and stays off, as it is without the JIT.
+\t\tV8::SetFlagsFromString("--sparkplug --no-maglev --no-turbofan --no-short-builtin-calls "
+\t\t                       "--no-compact-code-space --no-expose-wasm");
+"""),
+        ("""\t        can_jit ? "Ignition+Sparkplug+Maglev+TurboFan" : "Ignition only",
+""", """\t        can_jit ? "Ignition+Sparkplug, see [jit] lines" : "Ignition only",
+"""),
+        ("""\tfprintf(stderr, "[boot] Isolate::New OK (%p)\\n", (void *)iso); fflush(stderr);
+""", """\tfprintf(stderr, "[boot] Isolate::New OK (%p)\\n", (void *)iso); fflush(stderr);
+\tif (can_jit) {
+\t\tSw2JitStats js;
+\t\tsw2_jit_get_stats(&js);
+\t\tfprintf(stderr, "[jit] V8 JIT %s: %llu stores, %llu publishes, %llu KiB during Isolate::New\\n",
+\t\t        sw2_jit_active() ? "ACTIVE" : "NOT ACTIVE", (unsigned long long)js.stores,
+\t\t        (unsigned long long)js.publishes, (unsigned long long)js.bytes >> 10);
+\t\tfflush(stderr);
+\t}
+"""),
+    ]
+    for old, new in reps:
+        assert norm.count(old) == 1, ("main.cc jit", norm.count(old), old[:80])
+        norm = norm.replace(old, new)
+    p.write_text(norm, encoding="utf-8", newline="\n")
+    print("[patched] main.cc JIT settings")
+
 def patch_main_switch2_gsv():
     """
     On Switch 2 (libounce + OunceVK), the process GSV root only allows ONE
@@ -411,6 +459,7 @@ if __name__ == "__main__":
     patch_skia_gpu()
     patch_main_cc()
     patch_main_boot_logs()
+    patch_main_jit()
     patch_main_switch2_gsv()
     patch_webgl_cc()
     patch_image_cc()

@@ -62,8 +62,13 @@ CXXFLAGS	:=	$(CFLAGS) $(SKIA_CFLAGS) -fno-rtti -fno-exceptions -std=c++20 \
 			-Wno-comment -Wno-attributes -Wno-strict-aliasing
 
 ASFLAGS	:=	-g $(ARCH)
+# V8's JIT on kaiHEN: see source/jit-publish-switch2.cc
+JIT_WRAPS	:=	-Wl,--wrap=jitCreate -Wl,--wrap=jitClose \
+			-Wl,--wrap=_ZN2v88internal17InstructionStream16RelocateFromDescERNS0_21WritableJitAllocationEPNS0_4HeapERKNS0_8CodeDescEmRKNS0_25PerThreadAssertScopeEmptyILb0EJLNS0_19PerThreadAssertTypeE1ELSA_2EEEE
+# only patch-v8-jit-stores.py refers to these, after linking
+JIT_KEEP	:=	$(foreach s,stubs store_common memset memcpy memmove memory_chunk_ctor,-Wl,-u,sw2_jit_$(s))
 # --wrap=fopen: see __wrap_fopen in source/crash-switch.cc (drops V8's hello-v8-mman.log)
-LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=fopen
+LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=fopen $(JIT_WRAPS) $(JIT_KEEP)
 
 # Link our Switch 2 PAC-stripped v8_snapshot_nopac.o BEFORE -lv8_monolith so
 # Cortex-A78C does not PAC-tag LR inside V8 embedded builtins.
@@ -100,6 +105,8 @@ export TOPDIR	:=	$(CURDIR)
 
 export VPATH	:=	$(foreach dir,$(SOURCES) $(TP_SOURCES),$(CURDIR)/$(dir)) \
 			$(foreach dir,$(DATA),$(CURDIR)/$(dir))
+
+export JIT_STORES_PY	:=	$(firstword $(wildcard $(CURDIR)/patch-v8-jit-stores.py $(CURDIR)/../../nxjs-switch2/patch-v8-jit-stores.py))
 
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
@@ -194,10 +201,15 @@ DEPENDS	:=	$(OFILES:.o=.d)
 all	: $(OUTPUT).nro
 
 ifeq ($(strip $(NO_NACP)),)
-$(OUTPUT).nro	:	$(OUTPUT).elf $(OUTPUT).nacp
+$(OUTPUT).nro	:	$(OUTPUT).elf jit-stores.txt $(OUTPUT).nacp
 else
-$(OUTPUT).nro	:	$(OUTPUT).elf
+$(OUTPUT).nro	:	$(OUTPUT).elf jit-stores.txt
 endif
+
+# Rewrites V8's writes to JIT code in the linked program; the report lists every patched store.
+jit-stores.txt	:	$(OUTPUT).elf $(JIT_STORES_PY)
+	python3 $(JIT_STORES_PY) $< $@.tmp
+	@touch $@.tmp && mv -f $@.tmp $@
 
 $(OUTPUT).elf	:	$(OFILES)
 

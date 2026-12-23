@@ -74,6 +74,7 @@ python3 "$PROJECT_DIR/nxjs-switch2/prepare-upstream.py"
 mkdir -p "$(dirname "$NXJS_WORK")"
 rsync -a --delete --exclude node_modules --exclude build --exclude build-switch2 --exclude .git "$NXJS_SRC/" "$NXJS_WORK/"
 cp -f "$PROJECT_DIR/nxjs-switch2/Makefile.switch2" "$NXJS_WORK/Makefile.switch2"
+cp -f "$PROJECT_DIR/nxjs-switch2/patch-v8-jit-stores.py" "$NXJS_WORK/"
 sed -i 's|$(CURDIR)/../../nxjs-switch2/Makefile.switch2|$(CURDIR)/Makefile.switch2|g' "$NXJS_WORK/Makefile.switch2"
 
 cd "$NXJS_WORK"
