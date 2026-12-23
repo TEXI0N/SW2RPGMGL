@@ -9,7 +9,11 @@ import vm from 'node:vm';
 const here = dirname(fileURLToPath(import.meta.url));
 const project = resolve(here, '..', '..', '..');
 const bench = readFileSync(join(here, 'bench.js'), 'utf8');
-const expected = vm.runInThisContext(`(() => { ${bench}\nreturn runAll(() => performance.now(), (n, f, b, s) => console.log(n.padEnd(11), b.toFixed(1), 'ms', s)); })()`);
+const expected = {};
+await vm.runInThisContext(`(report => { ${bench}\nreturn runAll(() => performance.now(), report); })`)((n, f, b, s) => {
+  expected[n] = s;
+  console.log(n.padEnd(11), b.toFixed(1), 'ms', s);
+});
 if (process.argv.includes('--expected')) process.exit(0);
 
 const baseArg = process.argv.indexOf('--base');
@@ -40,7 +44,7 @@ for (const [name, [jit, v8flags]] of Object.entries(modes)) {
   romfs['main.js'] = new Blob([main.replace('/* BENCH */', () => bench)
     .replace("{}; /* EXPECTED */", () => `${JSON.stringify(expected)};`)
     .replace("''; /* MODE */", () => `${JSON.stringify(name)};`)]);
-  romfs['nxjs.ini'] = new Blob([`[v8]\njit = ${jit}\nwasm = off\nflags = ${v8flags}\n\n[memory]\nheap_limit = 512MiB\n\n[renderer]\nmode = cpu\n`]);
+  romfs['nxjs.ini'] = new Blob([`[v8]\njit = ${jit}\nwasm = off\nflags = ${v8flags}\n\n[memory]\nheap_limit = 512MiB\n\n[renderer]\nmode = auto\n`]);
   const out = await NRO.encode({ ...decoded, nacp: new Blob([new Uint8Array(nacp.buffer)]), romfs: await RomFS.encode(romfs) });
   writeFileSync(join(outDir, `${name}.nro`), Buffer.from(await out.arrayBuffer()));
   console.log(`wrote ${join(outDir, `${name}.nro`)}`);

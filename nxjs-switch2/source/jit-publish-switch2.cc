@@ -18,8 +18,8 @@ __attribute__((visibility("hidden"))) u64 g_sw2_jit_staging, g_sw2_jit_size;
 }
 
 static Jit *g_jit;
-static bool g_defer;
-static u64 g_defer_lo, g_defer_hi;
+static bool g_relocating;
+static u64 g_pending_lo = ~0ull, g_pending_hi; // written, not published yet (staging always holds the newest bytes)
 static Sw2JitStats g_stats;
 
 static u64 g_next_report = 100;
@@ -50,39 +50,63 @@ static void publish(u64 off, u64 size) {
 	}
 }
 
-extern "C" {
+static void flush_pending();
 
-// `address` is where V8 just stored `size` bytes. Addresses outside staging are ordinary heap pages (delta 0).
-__attribute__((used, visibility("hidden"))) void sw2_jit_published(u64 address, u64 size) {
-	u64 off = address - g_sw2_jit_staging;
+static void add_pending(u64 address, u64 size) {
+	const u64 off = address - g_sw2_jit_staging;
 	if (!size || off >= g_sw2_jit_size)
 		return;
 	g_stats.stores++;
-	if (g_defer) {
-		if (off < g_defer_lo)
-			g_defer_lo = off;
-		if (off + size > g_defer_hi)
-			g_defer_hi = off + size;
+	if (g_pending_hi > g_pending_lo && (off > g_pending_hi + 0x10000 || g_pending_lo > off + size + 0x10000))
+		flush_pending(); // another object: do not send what lies between
+	if (off < g_pending_lo)
+		g_pending_lo = off;
+	if (off + size > g_pending_hi)
+		g_pending_hi = off + size;
+}
+
+static void flush_pending() {
+	if (g_pending_hi <= g_pending_lo)
 		return;
+	const u64 lo = g_pending_lo, hi = g_pending_hi;
+	g_pending_lo = ~0ull;
+	g_pending_hi = 0;
+	publish(lo, hi - lo);
+}
+
+extern "C" {
+
+// `address` is where V8 just stored `size` bytes. Addresses outside staging are ordinary heap pages (delta 0).
+// Bit 8 of `size` (GROUPED in the script): another publish follows for certain before anyone reads this.
+__attribute__((used, visibility("hidden"))) void sw2_jit_published(u64 address, u64 size) {
+	bool wait = g_relocating;
+	if (size & 0x100) {
+		size &= 0xff;
+		wait = true;
 	}
-	publish(off, size);
+	add_pending(address, size);
+	if (!wait)
+		flush_pending();
 }
 
 __attribute__((used)) void *sw2_jit_memset(void *dst, int c, size_t n) {
 	memset(dst, c, n);
-	sw2_jit_published((u64)dst, n);
+	add_pending((u64)dst, n);
+	flush_pending();
 	return dst;
 }
 
 __attribute__((used)) void *sw2_jit_memcpy(void *dst, const void *src, size_t n) {
 	memcpy(dst, src, n);
-	sw2_jit_published((u64)dst, n);
+	add_pending((u64)dst, n);
+	flush_pending();
 	return dst;
 }
 
 __attribute__((used)) void *sw2_jit_memmove(void *dst, const void *src, size_t n) {
 	memmove(dst, src, n);
-	sw2_jit_published((u64)dst, n);
+	add_pending((u64)dst, n);
+	flush_pending();
 	return dst;
 }
 
@@ -121,20 +145,17 @@ Result __wrap_jitClose(Jit *j) {
 }
 
 // InstructionStream::RelocateFromDesc patches up to hundreds of slots of a code object that nobody runs yet. It reads
-// each slot only before writing it, so one publish of the touched range at the end is enough.
+// each slot only before writing it, so one publish of the touched range afterwards is enough.
 #define RELOCATE_FROM_DESC                                                                                             \
 	_ZN2v88internal17InstructionStream16RelocateFromDescERNS0_21WritableJitAllocationEPNS0_4HeapERKNS0_8CodeDescEmRKNS0_25PerThreadAssertScopeEmptyILb0EJLNS0_19PerThreadAssertTypeE1ELSA_2EEEE
 #define CAT2(a, b) a##b
 #define CAT(a, b) CAT2(a, b)
 void CAT(__real_, RELOCATE_FROM_DESC)(void *, void *, void *, void *, u64, void *);
 void CAT(__wrap_, RELOCATE_FROM_DESC)(void *a, void *b, void *c, void *d, u64 e, void *f) {
-	g_defer_lo = ~0ull;
-	g_defer_hi = 0;
-	g_defer = true;
+	flush_pending(); // it reads the instructions its caller just copied
+	g_relocating = true;
 	CAT(__real_, RELOCATE_FROM_DESC)(a, b, c, d, e, f);
-	g_defer = false;
-	if (g_defer_hi > g_defer_lo)
-		publish(g_defer_lo, g_defer_hi - g_defer_lo);
+	g_relocating = false; // the caller's next store publishes all of it (checked by the script)
 }
 
 bool sw2_jit_active(void) { return g_sw2_jit_size != 0; }

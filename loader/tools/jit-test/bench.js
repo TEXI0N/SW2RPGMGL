@@ -67,16 +67,16 @@ function codeChurn(round) {
 }
 const CHURN_ROUNDS = 25;
 
-function runAll(now, report) {
-  const sums = {};
+// `pause` runs between the parts (the console test draws a frame there); it is not timed.
+async function runAll(now, report, pause = () => {}) {
   for (const name in PARTS) {
-    const times = [];
-    for (let k = 0; k < 4; k++) { const t = now(); sums[name] = PARTS[name](); times.push(now() - t); }
-    report(name, times[0], Math.min(...times), sums[name]);
+    await pause(name);
+    const times = []; let sum;
+    for (let k = 0; k < 4; k++) { const t = now(); sum = PARTS[name](); times.push(now() - t); }
+    report(name, times[0], Math.min(...times), sum);
   }
+  await pause('codeChurn');
   const t = now(); let c = 0;
   for (let r = 0; r < CHURN_ROUNDS; r++) c = (c * 7 + codeChurn(r)) % 1000003;
-  sums.codeChurn = c;
   report('codeChurn', now() - t, now() - t, c);
-  return sums;
 }

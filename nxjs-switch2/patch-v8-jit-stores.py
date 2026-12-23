@@ -10,7 +10,8 @@ This script follows each `bl horizon_jit_rw_delta` result through its function a
 writes through it. Each such store is replaced by `bl <stub>`; the stub (in the space reserved by
 source/jit-publish-switch2.cc) does the original store and then publishes those bytes. memset / memcpy /
 CopyBytes / MemoryChunk constructor calls on such an address go to publishing versions instead. So the executable
-view is up to date after every single write, as on Switch 1.
+view is up to date before every read, as on Switch 1. A publish costs about 22 us however small it is, so stores that
+are certain to be followed by another publish before anything can read them wait for that one (find_grouped).
 
 Anything the script cannot follow (a spilled pointer, an unknown callee, an unknown store) stops the build.
 Running it again on a patched file does nothing. Without the JIT the stubs only do the store.
@@ -77,7 +78,7 @@ def main():
     for name in CALLS:
         if name in syms:
             by_va.setdefault(syms[name], name)
-    need = ["horizon_jit_rw_delta", "sw2_jit_stubs", "sw2_jit_stubs_end", "sw2_jit_store_common"] + sorted(set(CALLS.values()))
+    need = [RELOCATE, "horizon_jit_rw_delta", "sw2_jit_stubs", "sw2_jit_stubs_end", "sw2_jit_store_common"] + sorted(set(CALLS.values()))
     missing = [n for n in need if n not in syms]
     if missing:
         raise Fail(f"symbols missing: {missing}")
@@ -89,18 +90,23 @@ def main():
 
     # Every direct call to horizon_jit_rw_delta
     words = array("I", bytes(data[p_off:p_off + (p_filesz & ~3)]))
-    calls = []
+    calls, relocates = [], 0
     for i, w in enumerate(words):
-        if w >> 26 == 0x25:
+        if w >> 26 in (0x25, 0x05):
             imm = w & 0x3ffffff
             if imm & 0x2000000:
                 imm -= 0x4000000
-            if p_va + (i + imm) * 4 == delta_va:
+            target = p_va + (i + imm) * 4
+            if target == delta_va:
                 calls.append(p_va + i * 4)
+            relocates += target == syms[RELOCATE]
     # The analysis below was checked by hand for this exact library: a different count means a different V8.
     lib = "/opt/devkitpro/portlibs/switch/lib/libv8_monolith.a"
     if len(calls) != EXPECTED_CALLS:
         raise Fail(f"{len(calls)} calls to horizon_jit_rw_delta, expected {EXPECTED_CALLS}: {lib} changed, check it again")
+
+    if relocates != 1:
+        raise Fail(f"{relocates} calls to RelocateFromDesc, expected 1")
 
     import bisect
     funcs = {}
@@ -115,6 +121,10 @@ def main():
     code = disassemble(data, funcs, to_off)
     for start, end in funcs.items():
         analyse(names.get(start, hex(start)), names, code, start, end, delta_va, by_va, sites, redirects, report)
+
+    grouped = find_grouped(names, code, funcs, delta_va, syms[RELOCATE], sites, redirects)
+    for va in grouped:
+        report.append(f"{va:#x} grouped with the next publish")
 
     if len(sites) * STUB_SIZE > stubs_end - stubs_va:
         raise Fail(f"{len(sites)} stubs do not fit")
@@ -133,7 +143,7 @@ def main():
         put(s, orig)
         put(s + 4, 0xa9bf47f0)                     # stp x16, x17, [sp, #-16]!
         put(s + 8, add_word)                       # add x16, <address>
-        put(s + 12, 0xd2800000 | size << 5 | 17)   # mov x17, #size
+        put(s + 12, 0xd2800000 | (size | (GROUPED if va in grouped else 0)) << 5 | 17)   # mov x17, #size
         put(s + 16, branch(s + 16, common, False))
         put(va, branch(va, s, True))
     if not sites:
@@ -145,8 +155,88 @@ def main():
     if len(sys.argv) == 3:
         Path(sys.argv[2]).write_text("\n".join(report) + "\n")
     print(f"[jit-stores] {len(calls)} delta calls in {len(funcs)} functions: "
-          f"{len(sites)} stores and {len(redirects)} calls now publish")
+          f"{len(sites)} stores and {len(redirects)} calls now publish, {len(grouped)} of the stores grouped")
     return 0
+
+
+GROUPED = 0x100   # flag in the size given to sw2_jit_published
+RELOCATE = ("__wrap__ZN2v88internal17InstructionStream16RelocateFromDescERNS0_21WritableJitAllocationEPNS0_4HeapERKNS0_8"
+            "CodeDescEmRKNS0_25PerThreadAssertScopeEmptyILb0EJLNS0_19PerThreadAssertTypeE1ELSA_2EEEE")
+# Functions whose stores may wait for the next publish. Checked by hand: between such a store and that publish they load
+# only from the stack, the code description and their arguments, never from the object being written.
+GROUP_IN = {
+    "_ZN2v88internal7Factory11CodeBuilder13BuildInternalEb",
+    "_ZN2v88internal4Heap30CreateFillerObjectAtBackgroundERKNS0_17WritableFreeSpaceE",
+}
+
+
+def find_grouped(names, code, funcs, delta_va, relocate_va, sites, redirects):
+    """Stores after which every path reaches another publish before any return or unknown call.
+
+    The wrapped RelocateFromDesc publishes what is pending first, and leaves its own writes pending: the same must hold
+    for the code after each call to it."""
+    ends = {}
+
+    def always_publishes(va, start, end, waiting):
+        seen, work = set(), [va + 4]
+        while work:
+            va = work.pop()
+            if va in seen:
+                continue
+            seen.add(va)
+            if not start <= va < end or va not in code:
+                return False
+            mn, ops = code[va]
+            if va in redirects:
+                continue
+            if va in sites:
+                if va in waiting:       # grouped itself: keep looking for the publish after it
+                    work.append(va + 4)
+                continue
+            if mn in ("ret", "br", "blr", "brk", "udf"):
+                return False
+            if mn in ("b", "bl"):
+                target = int(ops[0], 16)
+                if target == relocate_va and mn == "bl":
+                    continue
+                if mn == "bl":
+                    if names.get(target) in NO_RETURN:
+                        continue
+                    if target != delta_va:
+                        return False
+                    work.append(va + 4)
+                elif start <= target < end:
+                    work.append(target)
+                else:
+                    return False
+                continue
+            if mn.startswith("b.") or mn in ("cbz", "cbnz", "tbz", "tbnz"):
+                work.append(int(ops[-1], 16))
+            work.append(va + 4)
+        return True
+
+    grouped = set()
+    for start, end in funcs.items():
+        # Everything that calls the wrapped RelocateFromDesc must publish after it.
+        for va in range(start, end, 4):
+            mn, ops = code.get(va, ("", []))
+            if mn in ("b", "bl") and int(ops[0], 16) == relocate_va:
+                if mn == "b" or not always_publishes(va, start, end, set()):
+                    raise Fail(f"{names.get(start)}: no publish after RelocateFromDesc at {va:#x}")
+                ends[va] = True
+        if names.get(start) not in GROUP_IN:
+            continue
+        # Without the stores that nothing follows: those publish at once, which then serves the ones before them.
+        waiting = {va for va in sites if start <= va < end and always_publishes(va, start, end, set())}
+        while True:
+            bad = {va for va in waiting if not always_publishes(va, start, end, waiting)}
+            if not bad:
+                break
+            waiting -= bad
+        grouped |= waiting
+    if len(ends) != 1:
+        raise Fail(f"{len(ends)} calls to RelocateFromDesc, expected 1")
+    return grouped
 
 
 EXPECTED_CALLS = 94  # 100 in the library, 6 in functions the linker leaves out (wasm tests, unused helpers)

@@ -211,7 +211,8 @@ jit-stores.txt	:	$(OUTPUT).elf $(JIT_STORES_PY)
 	python3 $(JIT_STORES_PY) $< $@.tmp
 	@touch $@.tmp && mv -f $@.tmp $@
 
-$(OUTPUT).elf	:	$(OFILES)
+# A linked program can be patched only once: link again when the script changes.
+$(OUTPUT).elf	:	$(OFILES) $(JIT_STORES_PY)
 
 $(OFILES_SRC)	: $(HFILES_BIN)
 
