@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 NXJS_REPO = "https://github.com/TooTallNate/nx.js.git"
-NXJS_COMMIT = "462203af39179fb630ae7fe981f3361b7147cdfb"
+NXJS_COMMIT = "1f0e898b79550433ab9761f141a44943e571da54"
 
 # Decoders for .woff2 fonts (both MIT licensed).
 THIRD_PARTY = {

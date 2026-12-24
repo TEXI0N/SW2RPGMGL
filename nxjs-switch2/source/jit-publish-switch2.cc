@@ -5,7 +5,7 @@
 // write has to reach it before the next read. patch-v8-jit-stores.py turns every such store in the linked program into
 // a call to a stub in sw2_jit_stubs: original store, then sw2_jit_store_common -> sw2_jit_published(address, size).
 //
-// Without the JIT (jit = off, the default) jitCreate never runs, g_sw2_jit_size stays 0 and nothing is sent.
+// Without the JIT (jit = off) jitCreate never runs, g_sw2_jit_size stays 0 and nothing is sent.
 #include "crash-switch.h"
 #include "jit-publish-switch2.h"
 #include <kaihen.h>
@@ -19,6 +19,7 @@ __attribute__((visibility("hidden"))) u64 g_sw2_jit_staging, g_sw2_jit_size;
 }
 
 static Jit *g_jit;
+static u64 g_rx; // the executable address of the code range
 static bool g_relocating;
 static u64 g_pending_lo = ~0ull, g_pending_hi; // written, not published yet (staging always holds the newest bytes)
 static Sw2JitStats g_stats;
@@ -119,9 +120,20 @@ __attribute__((used)) void *sw2_jit_memmove(void *dst, const void *src, size_t n
 	return dst;
 }
 
-// v8::internal::MemoryChunk::MemoryChunk(flags, metadata): the 16-byte header of a page.
+// v8::internal::MemoryChunk::MemoryChunk(flags, metadata): the 16-byte header of a page. MemoryAllocator::
+// AllocateLargePage (code objects over 128 KiB) calls it with the executable address: switch-v8 forgot the delta there,
+// and the write ended the program at once.
 void _ZN2v88internal11MemoryChunkC1ENS_4base5FlagsINS1_4FlagEmmEEPNS0_8BasePageE(void *self, u64 flags, void *page);
 __attribute__((used)) void sw2_jit_memory_chunk_ctor(void *self, u64 flags, void *page) {
+	if ((u64)self - g_rx < g_sw2_jit_size) {
+		self = (void *)((u64)self - g_rx + g_sw2_jit_staging);
+		static bool said;
+		if (!said) {
+			said = true;
+			fprintf(stderr, "[jit] first code object with a page of its own (over 128 KiB)\n");
+			fflush(stderr);
+		}
+	}
 	_ZN2v88internal11MemoryChunkC1ENS_4base5FlagsINS1_4FlagEmmEEPNS0_8BasePageE(self, flags, page);
 	sw2_jit_published((u64)self, 16);
 }
@@ -133,6 +145,7 @@ Result __wrap_jitCreate(Jit *j, size_t size) {
 	const bool staging = R_SUCCEEDED(rc) && j->rw_addr != j->src_addr;
 	if (staging) {
 		g_jit = j;
+		g_rx = (u64)jitGetRxAddr(j);
 		g_sw2_jit_staging = (u64)jitGetRwAddr(j);
 		g_sw2_jit_size = j->size;
 	}
@@ -144,6 +157,42 @@ Result __wrap_jitCreate(Jit *j, size_t size) {
 }
 
 Result __real_jitClose(Jit *j);
+
+// V8 cannot start when its code range fails, so the JIT is tried first with a function of two instructions. A kaiHEN
+// without the publish call (or no JIT at all) gives false, and games then run without the JIT.
+bool sw2_jit_usable(void) {
+	Jit j = {};
+	const char *failed = nullptr;
+	int answer = 0;
+	Result rc = __real_jitCreate(&j, 0x10000);
+	if (R_FAILED(rc)) {
+		fprintf(stderr, "[jit] not usable here, games run without it: jitCreate rc=0x%x\n", rc);
+		fflush(stderr);
+		return false;
+	}
+	static const u32 code[2] = {0x52800540, 0xd65f03c0}; // mov w0, #42; ret
+	if (j.rw_addr == j.src_addr)
+		failed = "no staging buffer";
+	else if (R_FAILED(rc = jitTransitionToExecutable(&j)))
+		failed = "jitTransitionToExecutable";
+	else {
+		memcpy(jitGetRwAddr(&j), code, sizeof(code));
+		if (R_FAILED(rc = kaihenPublishJitAlias(&j, 0, jitGetRwAddr(&j), sizeof(code))))
+			failed = "publish";
+		else if (armICacheInvalidate(jitGetRxAddr(&j), sizeof(code)), memcmp(jitGetRxAddr(&j), code, sizeof(code)) != 0)
+			failed = "published code not visible";
+		else if ((answer = ((int (*)(void))jitGetRxAddr(&j))()) != 42)
+			failed = "wrong result";
+	}
+	__real_jitClose(&j);
+	if (failed)
+		fprintf(stderr, "[jit] not usable here, games run without it: %s rc=0x%x\n", failed, rc);
+	else
+		fprintf(stderr, "[jit] test code ran\n");
+	fflush(stderr);
+	return !failed;
+}
+
 Result __wrap_jitClose(Jit *j) {
 	if (j == g_jit) {
 		g_closing = true;

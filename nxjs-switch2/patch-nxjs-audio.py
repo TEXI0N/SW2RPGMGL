@@ -296,3 +296,155 @@ if "[switch2-audio-prune]" not in s_ag:
     print("[patched] audio-graph.cc (prune)")
 else:
     print("[ok] audio-graph.cc (prune) already patched")
+
+# [switch2-alpha] WebM movies with a see-through background (VP8 / VP9 with AlphaMode 1) carry the transparency as a
+# second video in each packet's side data. FFmpeg's own decoders ignore it, so the background was black. It is decoded
+# by a second decoder of the same kind; its brightness is the transparency of the frame with the same time.
+p = SRC / "media-decoder.cc"
+s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+if "[switch2-alpha]" not in s:
+    for old, new in [
+        ("#include <atomic>\n#include <chrono>\n",
+         "#if defined(__aarch64__)\n#include <arm_neon.h>\n#endif\n#include <atomic>\n#include <chrono>\n#include <deque>\n"),
+        ("	AVCodecContext *actx = nullptr;\n	int vstream = -1;\n",
+         "	AVCodecContext *actx = nullptr;\n"
+         "	// [switch2-alpha] transparency track (null: the video has none); decode thread only\n"
+         "	AVCodecContext *alpha_ctx = nullptr;\n"
+         "	std::deque<AVFrame *> alpha_frames;\n"
+         "	int vstream = -1;\n"),
+        ("// Blocks until a ring slot is free, then converts `frame` to BGRA into it.\n",
+         """// [switch2-alpha] begin
+void alpha_clear(nx_media *m) {
+	for (AVFrame *f : m->alpha_frames)
+		av_frame_free(&f);
+	m->alpha_frames.clear();
+}
+
+// Decode the transparency picture of a video packet (8 bytes block id, then the coded picture).
+void alpha_decode(nx_media *m, const AVPacket *pkt) {
+	size_t size = 0;
+	const uint8_t *side = av_packet_get_side_data(
+	    pkt, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL, &size);
+	if (!side || size <= 8 || side[7] != 1)
+		return;
+	AVPacket *ap = av_packet_alloc();
+	if (!ap)
+		return;
+	if (av_new_packet(ap, (int)(size - 8)) == 0) {
+		memcpy(ap->data, side + 8, size - 8);
+		ap->pts = pkt->pts;
+		ap->dts = pkt->dts;
+		ap->flags = pkt->flags;
+		if (avcodec_send_packet(m->alpha_ctx, ap) == 0) {
+			AVFrame *f = av_frame_alloc();
+			while (f && avcodec_receive_frame(m->alpha_ctx, f) == 0) {
+				m->alpha_frames.push_back(f);
+				f = av_frame_alloc();
+			}
+			av_frame_free(&f);
+			// The picture decoder is a few frames behind at most.
+			while (m->alpha_frames.size() > 16) {
+				av_frame_free(&m->alpha_frames.front());
+				m->alpha_frames.pop_front();
+			}
+		}
+	}
+	av_packet_free(&ap);
+}
+
+// Put `alpha` (one byte per pixel) into BGRA pixels; the colors are multiplied with it.
+void alpha_apply(uint8_t *bgra, const uint8_t *alpha, int width) {
+	int x = 0;
+#if defined(__aarch64__)
+	for (; x + 8 <= width; x += 8) {
+		uint8x8_t a = vld1_u8(alpha + x);
+		uint8x8x4_t px = vld4_u8(bgra + x * 4);
+		for (int c = 0; c < 3; c++) {
+			uint16x8_t v = vaddq_u16(vmull_u8(px.val[c], a), vdupq_n_u16(128));
+			px.val[c] = vshrn_n_u16(vsraq_n_u16(v, v, 8), 8);
+		}
+		px.val[3] = a;
+		vst4_u8(bgra + x * 4, px);
+	}
+#endif
+	for (; x < width; x++) {
+		uint8_t *q = bgra + x * 4;
+		unsigned a = alpha[x];
+		for (int c = 0; c < 3; c++) {
+			unsigned v = q[c] * a + 128;
+			q[c] = (uint8_t)((v + (v >> 8)) >> 8);
+		}
+		q[3] = (uint8_t)a;
+	}
+}
+
+// The transparency that belongs to `frame`; older ones are dropped. Without one the frame stays opaque.
+void alpha_merge(nx_media *m, const AVFrame *frame, uint8_t *bgra) {
+	while (!m->alpha_frames.empty() && m->alpha_frames.front()->pts < frame->pts) {
+		av_frame_free(&m->alpha_frames.front());
+		m->alpha_frames.pop_front();
+	}
+	if (m->alpha_frames.empty())
+		return;
+	AVFrame *f = m->alpha_frames.front();
+	if (f->pts != frame->pts || f->width != m->width || f->height != m->height)
+		return;
+	for (int y = 0; y < m->height; y++)
+		alpha_apply(bgra + (size_t)y * m->width * 4,
+		            f->data[0] + (ptrdiff_t)y * f->linesize[0], m->width);
+}
+// [switch2-alpha] end
+
+// Blocks until a ring slot is free, then converts `frame` to BGRA into it.
+"""),
+        ("	          dst_stride);\n	slot->pts = pts;\n",
+         "	          dst_stride);\n	if (m->alpha_ctx)\n		alpha_merge(m, frame, slot->bgra);\n	slot->pts = pts;\n"),
+        ("	if (m->vctx)\n		avcodec_flush_buffers(m->vctx);\n",
+         "	if (m->vctx)\n		avcodec_flush_buffers(m->vctx);\n	if (m->alpha_ctx) {\n"
+         "		avcodec_flush_buffers(m->alpha_ctx);\n		alpha_clear(m);\n	}\n"),
+        ("			ret = avcodec_send_packet(m->vctx, pkt);\n",
+         "			if (m->alpha_ctx)\n				alpha_decode(m, pkt);\n			ret = avcodec_send_packet(m->vctx, pkt);\n"),
+        ("		m->width = par->width;\n		m->height = par->height;\n",
+         """		m->width = par->width;
+		m->height = par->height;
+		{
+			// [switch2-alpha] not fatal: without it the background is black
+			AVDictionaryEntry *am = av_dict_get(
+			    m->fmt->streams[m->vstream]->metadata, "alpha_mode", NULL, 0);
+			if (am && am->value && am->value[0] == '1' &&
+			    (par->codec_id == AV_CODEC_ID_VP8 ||
+			     par->codec_id == AV_CODEC_ID_VP9)) {
+				m->alpha_ctx = avcodec_alloc_context3(vcodec);
+				if (m->alpha_ctx) {
+					m->alpha_ctx->width = par->width;
+					m->alpha_ctx->height = par->height;
+					m->alpha_ctx->thread_count = 1; // no delay: a picture per packet
+					if (avcodec_open2(m->alpha_ctx, vcodec, NULL) < 0)
+						avcodec_free_context(&m->alpha_ctx);
+				}
+			}
+		}
+"""),
+        ("	if (m->actx)\n		avcodec_free_context(&m->actx);\n	if (m->fmt)\n",
+         "	if (m->actx)\n		avcodec_free_context(&m->actx);\n	alpha_clear(m);\n	if (m->alpha_ctx)\n"
+         "		avcodec_free_context(&m->alpha_ctx);\n	if (m->fmt)\n"),
+        ("bool nx_media_has_video(nx_media_t *m) { return m->vstream >= 0; }\n",
+         "bool nx_media_has_video(nx_media_t *m) { return m->vstream >= 0; }\n"
+         "bool nx_media_has_alpha(nx_media_t *m) { return m->alpha_ctx != nullptr; }\n"),
+    ]:
+        assert s.count(old) == 1, (s.count(old), old[:100])
+        s = s.replace(old, new)
+    p.write_text(s, encoding="utf-8", newline="\n")
+    print("[patched] media-decoder.cc (transparent movies)")
+    for name, old, new in [
+        ("media-decoder.h", "bool nx_media_has_video(nx_media_t *m);\n",
+         "bool nx_media_has_video(nx_media_t *m);\nbool nx_media_has_alpha(nx_media_t *m); // [switch2-alpha]\n"),
+        ("video.cc", "		// Opaque black until the first frame presents.\n		for (size_t i = 3; ",
+         "		// Opaque black until the first frame presents; [switch2-alpha] nothing for a see-through movie.\n"
+         "		for (size_t i = nx_media_has_alpha(media) ? SIZE_MAX - 3 : 3; "),
+    ]:
+        q = SRC / name
+        t = q.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        assert t.count(old) == 1, (name, t.count(old))
+        q.write_text(t.replace(old, new), encoding="utf-8", newline="\n")
+        print(f"[patched] {name} (transparent movies)")

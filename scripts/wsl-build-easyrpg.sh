@@ -16,9 +16,9 @@ W=/var/tmp/easyrpg-sw2
 DEPS="$W/buildscripts/switch"
 CMAKE="$DEVKITPRO/portlibs/switch2/bin/aarch64-none-elf-cmake"
 
-PLAYER_COMMIT=79bf7b00b9a7dc1d349f220b017f868f6f718375
-LIBLCF_COMMIT=98460e4ff509fd0cc29cc2e60d6c6fd92cbb4c77
-BUILDSCRIPTS_COMMIT=84cf2f449a0d1c09f17d2bbf3d28f4f573aa718a
+PLAYER_COMMIT=63a773fa5ac5de9138e4d592c0267e8bc34ac8a4
+LIBLCF_COMMIT=c63e590a602bef251c3f186541ff8c0254b54af1
+BUILDSCRIPTS_COMMIT=5b0a7bc1e16c5eb3c06ff14c63b6aef9293df3fb
 
 # A repository at a given commit (a short hash works for repositories that are already there)
 checkout() {  # dir url commit
@@ -35,10 +35,13 @@ mkdir -p "$W"
 checkout "$W/player" https://github.com/EasyRPG/Player.git "$PLAYER_COMMIT"
 checkout "$W/liblcf" https://github.com/EasyRPG/liblcf.git "$LIBLCF_COMMIT"
 
-if [ ! -f "$DEPS/lib/libicuuc.a" ]; then
-  echo "=== Building EasyRPG's libraries (once) ==="
+if [ ! -f "$DEPS/lib/libicuuc.a" ] || [ "$(cat "$W/libs.built" 2>/dev/null)" != "$BUILDSCRIPTS_COMMIT" ]; then
+  echo "=== Building EasyRPG's libraries (once per pinned version) ==="
+  # from scratch: libraries of two versions must not mix
+  rm -rf "$W/buildscripts" "$W/build-player" "$W/liblcf.built"
   checkout "$W/buildscripts" https://github.com/EasyRPG/buildscripts.git "$BUILDSCRIPTS_COMMIT"
   (cd "$DEPS" && rm -f .patches-applied && bash 0_build_everything.sh)
+  echo "$BUILDSCRIPTS_COMMIT" > "$W/libs.built"
 fi
 
 echo "=== liblcf ==="

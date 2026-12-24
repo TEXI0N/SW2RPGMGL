@@ -26,7 +26,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 NXJS_SRC="$PROJECT_DIR/upstream/nx.js"
 OUNCE_DIR="$PROJECT_DIR/upstream/ounce-devkit"
 OUNCE_REPO="https://github.com/ouncebrew/ounce-devkit.git"
-OUNCE_COMMIT="5e957599bd498643d82e5470aec80da67a12685d"
+OUNCE_COMMIT="707bcc9f2ce4042bd34eff03b6d3f7eb2670aa2b"
 NXJS_WORK="/var/tmp/sw2-main-build/nx.js"
 
 echo "=== [1/5] Installing Ubuntu host prerequisites ==="

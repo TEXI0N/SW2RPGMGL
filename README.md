@@ -10,7 +10,7 @@
 
 > **Work in Progress:** This project is under active development. Compatibility varies by game and plugin set. Some games may experience graphical/audio glitches, lower performance, or crashes.
 >
-> **Game support is still limited:** about 100 games have been tested and work, but many games that haven't been tried yet still need small compatibility fixes.
+> **Game support is still limited:** about 130 games are tested and working. Many untested games may still need small compatibility fixes.
 
 > **New to this?** Follow the short step-by-step guide: **[Setting up SW2RPGMGL on your Switch 2](docs/SETUP-SWITCH2.md)**.
 
@@ -21,6 +21,7 @@
 - One launcher for all your games, with icons, sorting, hiding and per-game settings.
 - Runs games in **1080p**, with saves that work on PC and Switch alike.
 - Opens game files directly; nothing in your game folders needs changing (only non-ASCII file names need converting, see [Japanese file names](#japanese-file-names)).
+- MV / MZ games now use a **JIT**: their scripts run as compiled code, so games with heavy scripts run clearly faster, see [JIT for MV / MZ](#jit-for-mv--mz).
 - A **Quick Menu** in every game: display options, button mapping, performance HUD, soft reset and more (2000 / 2003 games use EasyRPG's own menu).
 
 ---
@@ -69,7 +70,7 @@ Over FTP, every file costs time, so a game with thousands of small files copies 
 |---|---|
 | **D-Pad / Stick / Touch** | Browse |
 | **A** / tap | Start the game |
-| **X** | Menu: game settings, hide, delete a game, hidden games, sort, log for all games, rescan the SD card, unpack packed games, check for updates, exit |
+| **X** | Menu: game settings, hide, delete a game, hidden games, sort, JIT for MV / MZ, log for all games, rescan the SD card, unpack packed games, check for updates, exit |
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
@@ -97,12 +98,19 @@ The Quick Menu has:
 
 Press **ZR** in the launcher to change a game's name, controls, display, input, output (MV / MZ: 1080p or 720p), **Sharp Text** (MV / MZ) and log. They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit on a PC. 2000 / 2003 games keep their settings from EasyRPG's menu in the same file. All options: [Game settings](docs/SETUP-SWITCH2.md#game-settings) in the setup guide.
 
+### JIT for MV / MZ
+
+**MV and MZ games now use a JIT**: it runs their scripts as compiled code, which can make games with heavy scripts clearly faster.
+
+It is **on by default**. It is still new. If an MV / MZ game crashes or misbehaves, turn it off in the launcher menu (**X**) with **JIT (All MV / MZ Games)** and start the game again. The setting stays after updates. Loading and map changes can still stutter.
+
 ---
 
 ## Problems?
 
 - **Something goes wrong in a game:** send the log from `switch/SW2RPGMGL/log/` (`mv.log`, `mz.log`, `mkxpz.log`, `wolf.log` or `easyrpg.log`). By default it only has the summary, problems and key events. For a full log, set **Log (All Games)** in the menu (**X**), or **Log** in one game's settings (**ZR**), to **Advanced** and start the game again.
-- **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR**) and compare with the HUD. This helps games that draw a lot (big pictures, many effects); games that are slow because of their own scripts don't get faster.
+- **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR**) and compare with the HUD. This helps games that draw a lot (big pictures, many effects); for games that are slow because of their own scripts, check that the [JIT](#jit-for-mv--mz) is on.
+- **An MV / MZ game crashes or misbehaves:** turn the [JIT](#jit-for-mv--mz) off and try again.
 - **A WOLF game closes right away:** it probably uses newer WOLF 3.x encryption. Unpacking the game on PC often helps.
 
 ---

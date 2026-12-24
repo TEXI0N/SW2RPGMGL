@@ -191,6 +191,16 @@ using namespace v8;
 \t}
 """),
     ]
+    # The JIT is on by default (loader/romfs/nxjs.ini): applet mode has too little memory for it next to the GPU, and a
+    # kaiHEN that cannot run published code would stop every game at V8's start.
+    reps.append(("\tnx_ctx->config.effective_jit = can_jit;\n", """\tif (can_jit && tight_memory) {
+\t\tfprintf(stderr, "[jit] off in applet mode (too little memory)\\n");
+\t\tcan_jit = false;
+\t}
+\tif (can_jit && !sw2_jit_usable())
+\t\tcan_jit = false;
+\tnx_ctx->config.effective_jit = can_jit;
+"""))
     reps.append(("\t\tContext::Scope context_scope(context);\n", """\t\tContext::Scope context_scope(context);
 \t\t// [switch2-jit] No WebAssembly, as without the JIT (this V8 has no flag for it): it needs its own code space.
 \t\tif (can_jit)

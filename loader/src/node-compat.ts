@@ -1392,7 +1392,8 @@ export function installNodeCompat(
       return `${appRoot}/screenshots/${base}`;
     }
     // Never allow arbitrary writes outside appRoot or cleanSaveDir
-    if (!low.startsWith(appRoot.toLowerCase()) && !low.startsWith(lowSave)) {
+    const lowApp = appRoot.toLowerCase();
+    if (low !== lowApp && !low.startsWith(`${lowApp}/`)) {
       return `${appRoot}/userdata/${resolved.split('/').pop() || 'file.dat'}`;
     }
     return resolved;
@@ -1436,8 +1437,14 @@ export function installNodeCompat(
       if (!joined) return prefix || '.';
       return trailingSlash && !joined.endsWith('/') ? `${joined}/` : joined;
     },
+    // As in Node: the last full path wins, and a relative one starts at the current folder
     resolve(...parts: string[]): string {
-      return pathMod.join(...parts).replace(/\/+$/, '') || '/';
+      const list = parts.map((p) => String(p ?? '').replace(/\\/g, '/')).filter(Boolean);
+      let from = 0;
+      for (let i = 0; i < list.length; i++) if (/^(?:sdmc:|[a-zA-Z]:)\//i.test(list[i])) from = i;
+      const used = list.slice(from);
+      if (used.length === 0 || !pathMod.isAbsolute(used[0])) used.unshift(appRoot);
+      return pathMod.join(...used).replace(/\/+$/, '') || '/';
     },
     relative(from: string, to: string): string {
       const f = pathMod.resolve(from).replace(/^sdmc:/i, '').split('/').filter(Boolean);
@@ -1490,8 +1497,72 @@ export function installNodeCompat(
   const existsCache = new Map<string, boolean>();
   const invalidateExistsCache = () => { if (existsCache.size > 0) existsCache.clear(); };
 
+  const viaCallback = (work: () => void, cb?: (err: Error | null) => void): void => {
+    let err: Error | null = null;
+    try { work(); } catch (e) { err = e as Error; }
+    if (typeof cb === 'function') setTimeout(() => cb(err), 0);
+  };
+
+  // sw.removeSync deletes a folder with everything in it: only inside the game's own folders, never those
+  // folders themselves, and only with { recursive: true } when something is in it.
+  function removeEntry(raw: string, recursive: boolean, force: boolean, folderOnly = false): void {
+    if (!sw) return;
+    const mapped = mapWritePath(raw);
+    const p = mapped ? resolveExistingSdPath(mapped)?.replace(/\/+$/, '') : null;
+    const st = p ? sw.statSync(p) : null;
+    if (!p || !st) {
+      if (force) return;
+      throw enoent(raw);
+    }
+    const fail = (code: string): Error => Object.assign(new Error(`${code}: ${raw}`), { code, path: String(raw) });
+    const low = p.toLowerCase();
+    for (const keep of [appRoot, cleanWww, cleanSaveDir]) {
+      const k = keep.toLowerCase();
+      if (low === k || k.startsWith(`${low}/`)) throw fail('EPERM');
+    }
+    const isDir = ((st.mode ?? S_IFREG) & 0o170000) === S_IFDIR;
+    if (folderOnly && !isDir) throw fail('ENOTDIR');
+    if (isDir && !recursive) {
+      if (!folderOnly) throw fail('ERR_FS_EISDIR');
+      if ((sw.readDirSync(`${p}/`) ?? []).length > 0) throw fail('ENOTEMPTY');
+    }
+    sw.removeSync(p);
+    dirCache.clear();
+    invalidateExistsCache();
+  }
+
+  interface OpenFlags { read: boolean; write: boolean; append: boolean; create: boolean; truncate: boolean; exclusive: boolean }
+  const openFiles = new Map<number, OpenFlags & { raw: string; pos: number }>();
+  let nextFd = 3;
+  const badFd = (): Error => Object.assign(new Error('EBADF: bad file descriptor'), { code: 'EBADF' });
+  const openFile = (fd: number) => {
+    const file = openFiles.get(fd);
+    if (!file) throw badFd();
+    return file;
+  };
+  /** 'r', 'r+', 'w', 'wx', 'w+', 'a' ... or the numbers Node uses for them on Linux */
+  const openFlags = (flags: string | number): OpenFlags => {
+    if (typeof flags === 'number') {
+      const how = flags & 3;
+      return {
+        read: how !== 1, write: how !== 0, append: (flags & 0o2000) !== 0,
+        create: (flags & 0o100) !== 0, truncate: (flags & 0o1000) !== 0, exclusive: (flags & 0o200) !== 0,
+      };
+    }
+    const f = String(flags ?? 'r');
+    const kind = f[0];
+    const plus = f.includes('+');
+    return {
+      read: kind === 'r' || plus, write: kind !== 'r' || plus, append: kind === 'a',
+      create: kind !== 'r', truncate: kind === 'w', exclusive: f.includes('x'),
+    };
+  };
+
   const fsMod: Record<string, any> = {
-    constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
+    constants: {
+      F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
+      O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 0o100, O_EXCL: 0o200, O_TRUNC: 0o1000, O_APPEND: 0o2000,
+    },
     existsSync(raw: string): boolean {
       if (!sw) return false;
       const key = String(raw ?? '');
@@ -1518,24 +1589,41 @@ export function installNodeCompat(
       const err = fsMod.existsSync(raw) ? null : enoent(raw);
       if (cb) setTimeout(() => cb(err), 0);
     },
-    statSync(raw: string) {
-      if (!sw) throw enoent(raw);
-      const p = resolveReadPath(raw);
-      const st = p ? sw.statSync(p) : null;
-      if (!st) throw enoent(raw);
+    statSync(raw: string, options?: { throwIfNoEntry?: boolean }): any {
+      const p = sw ? resolveReadPath(raw) : null;
+      const st = p ? sw!.statSync(p) : null;
+      if (!st) {
+        if (options?.throwIfNoEntry === false) return undefined;
+        throw enoent(raw);
+      }
       const mode = st.mode ?? S_IFREG;
+      const mtimeMs = (st.mtime ?? 0) * 1000;
+      const atimeMs = (st.atime || st.mtime || 0) * 1000;
+      const ctimeMs = (st.ctime || st.mtime || 0) * 1000;
       return {
         mode,
         size: st.size ?? 0,
+        mtimeMs,
+        atimeMs,
+        ctimeMs,
+        birthtimeMs: ctimeMs,
+        mtime: new Date(mtimeMs),
+        atime: new Date(atimeMs),
+        ctime: new Date(ctimeMs),
+        birthtime: new Date(ctimeMs),
         isDirectory: () => (mode & 0o170000) === S_IFDIR,
         isFile: () => (mode & 0o170000) === S_IFREG,
         isSymbolicLink: () => false,
       };
     },
-    lstatSync(raw: string) {
-      return fsMod.statSync(raw);
+    lstatSync(raw: string, options?: any) {
+      return fsMod.statSync(raw, options);
     },
-    stat(raw: string, cb?: (err: Error | null, st?: any) => void): void {
+    realpathSync(raw: string): string {
+      return resolveReadPath(raw) ?? String(raw);
+    },
+    stat(raw: string, optsOrCb?: any, maybeCb?: (err: Error | null, st?: any) => void): void {
+      const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
       try {
         const st = fsMod.statSync(raw);
         if (cb) setTimeout(() => cb(null, st), 0);
@@ -1543,8 +1631,8 @@ export function installNodeCompat(
         if (cb) setTimeout(() => cb(e as Error), 0);
       }
     },
-    lstat(raw: string, cb?: (err: Error | null, st?: any) => void): void {
-      fsMod.stat(raw, cb);
+    lstat(raw: string, optsOrCb?: any, maybeCb?: (err: Error | null, st?: any) => void): void {
+      fsMod.stat(raw, optsOrCb, maybeCb);
     },
     readFileSync(raw: string, options?: string | { encoding?: string } | null): string | MiniBuffer {
       if (!sw) throw enoent(raw);
@@ -1652,11 +1740,20 @@ export function installNodeCompat(
       if (!sw) return;
       const p = mapWritePath(raw);
       if (!p) return;
+      const enc = typeof options === 'string' ? options : options?.encoding;
+      const addBytes = typeof data === 'string' && enc ? new MiniBuffer(data, enc) : toBytes(data);
+      if (typeof sw.appendFileSync === 'function') {
+        // without reading and writing the whole file again (a plugin's growing log)
+        const parent = pathMod.dirname(p);
+        ensureDir(sw, parent);
+        sw.appendFileSync(p, new Uint8Array(addBytes).buffer);
+        dirCache.delete(parent);
+        invalidateExistsCache();
+        return;
+      }
       const prev = (() => {
         try { return sw.readFileSync(p); } catch { return null; }
       })();
-      const enc = typeof options === 'string' ? options : options?.encoding;
-      const addBytes = typeof data === 'string' && enc ? new MiniBuffer(data, enc) : toBytes(data);
       if (!prev) {
         fsMod.writeFileSync(raw, addBytes);
         return;
@@ -1667,6 +1764,79 @@ export function installNodeCompat(
       combined.set(addBytes, prevBytes.byteLength);
       fsMod.writeFileSync(raw, combined);
     },
+    // Files by number: opened, read and written in parts. Each write goes to the SD card at once.
+    openSync(raw: string, flags: string | number = 'r'): number {
+      const f = openFlags(flags);
+      const there = fsMod.existsSync(raw);
+      const failed = (code: string): Error => Object.assign(new Error(`${code}: ${raw}`), { code, path: String(raw) });
+      if (there && f.exclusive) throw failed('EEXIST');
+      if (!there && !f.create) throw enoent(raw);
+      if (there && fsMod.statSync(raw).isDirectory()) throw failed('EISDIR');
+      if (f.write && (!there || f.truncate)) fsMod.writeFileSync(raw, new Uint8Array(0));
+      const fd = nextFd++;
+      openFiles.set(fd, { raw, pos: 0, ...f });
+      return fd;
+    },
+    closeSync(fd: number): void {
+      openFile(fd);
+      openFiles.delete(fd);
+    },
+    fstatSync(fd: number): any {
+      return fsMod.statSync(openFile(fd).raw);
+    },
+    fsyncSync(fd: number): void { openFile(fd); },
+    /** writeSync(fd, buffer[, offset[, length[, position]]]) or writeSync(fd, text[, position[, encoding]]) */
+    writeSync(fd: number, data: any, a?: any, b?: any, c?: any): number {
+      const file = openFile(fd);
+      if (!file.write) throw badFd();
+      const isText = typeof data === 'string';
+      let bytes: Uint8Array = isText ? new MiniBuffer(data, typeof b === 'string' ? b : 'utf8') : toBytes(data);
+      if (!isText) {
+        const from = typeof a === 'number' ? a : 0;
+        bytes = bytes.subarray(from, typeof b === 'number' ? from + b : undefined);
+      }
+      const position = isText ? a : c;
+      if (file.append) {
+        fsMod.appendFileSync(file.raw, bytes);
+        return bytes.byteLength;
+      }
+      const at = typeof position === 'number' ? position : file.pos;
+      const old = fsMod.readFileSync(file.raw) as Uint8Array;
+      const out = new Uint8Array(Math.max(old.byteLength, at + bytes.byteLength));
+      out.set(old);
+      out.set(bytes, at);
+      fsMod.writeFileSync(file.raw, out);
+      if (typeof position !== 'number') file.pos = at + bytes.byteLength;
+      return bytes.byteLength;
+    },
+    readSync(fd: number, target: any, offset = 0, length?: number, position?: number | null): number {
+      const file = openFile(fd);
+      if (!file.read) throw badFd();
+      const all = fsMod.readFileSync(file.raw) as Uint8Array;
+      const at = typeof position === 'number' ? position : file.pos;
+      const into = toBytes(target);
+      const n = Math.max(0, Math.min(length ?? into.byteLength - offset, into.byteLength - offset, all.byteLength - at));
+      into.set(all.subarray(at, at + n), offset);
+      if (typeof position !== 'number') file.pos = at + n;
+      return n;
+    },
+    open(raw: string, ...rest: any[]): void {
+      const cb = rest.pop();
+      let fd = -1;
+      viaCallback(() => { fd = fsMod.openSync(raw, rest[0]); }, (err) => cb?.(err, err ? undefined : fd));
+    },
+    close(fd: number, cb?: (err: Error | null) => void): void {
+      viaCallback(() => fsMod.closeSync(fd), cb);
+    },
+    write(fd: number, data: any, ...rest: any[]): void {
+      const cb = rest.pop();
+      let n = 0;
+      viaCallback(() => { n = fsMod.writeSync(fd, data, ...rest); }, (err) => cb?.(err, n, data));
+    },
+    read(fd: number, target: any, offset: number, length: number, position: number | null, cb: any): void {
+      let n = 0;
+      viaCallback(() => { n = fsMod.readSync(fd, target, offset, length, position); }, (err) => cb?.(err, n, target));
+    },
     copyFileSync(srcRaw: string, dstRaw: string): void {
       if (!sw) return;
       const src = resolveReadPath(srcRaw);
@@ -1674,6 +1844,34 @@ export function installNodeCompat(
       if (bytes === null) throw enoent(srcRaw);
       fsMod.writeFileSync(dstRaw, bytes);
     },
+    appendFile(raw: string, data: any, optsOrCb?: any, maybeCb?: any): void {
+      const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+      viaCallback(() => fsMod.appendFileSync(raw, data, opts), typeof optsOrCb === 'function' ? optsOrCb : maybeCb);
+    },
+    copyFile(srcRaw: string, dstRaw: string, modeOrCb?: any, maybeCb?: any): void {
+      viaCallback(() => fsMod.copyFileSync(srcRaw, dstRaw), typeof modeOrCb === 'function' ? modeOrCb : maybeCb);
+    },
+    rmSync(raw: string, options?: { recursive?: boolean; force?: boolean }): void {
+      removeEntry(raw, Boolean(options?.recursive), Boolean(options?.force));
+    },
+    rm(raw: string, optsOrCb?: any, maybeCb?: any): void {
+      const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+      viaCallback(() => fsMod.rmSync(raw, opts), typeof optsOrCb === 'function' ? optsOrCb : maybeCb);
+    },
+    rmdirSync(raw: string, options?: { recursive?: boolean }): void {
+      removeEntry(raw, Boolean(options?.recursive), false, true);
+    },
+    rmdir(raw: string, optsOrCb?: any, maybeCb?: any): void {
+      const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+      viaCallback(() => fsMod.rmdirSync(raw, opts), typeof optsOrCb === 'function' ? optsOrCb : maybeCb);
+    },
+    // Files don't change while the game runs: watching them (live reload of plugin settings) never reports anything
+    watch() {
+      const watcher: any = { on: () => watcher, once: () => watcher, close() {} };
+      return watcher;
+    },
+    watchFile() {},
+    unwatchFile() {},
     mkdirSync(raw: string): void {
       if (!sw) return;
       const p = mapWritePath(raw);
@@ -1814,9 +2012,14 @@ export function installNodeCompat(
       mkdir: async (raw: string, opts?: any) => fsMod.mkdirSync(raw, opts),
       readdir: async (raw: string, opts?: any) => fsMod.readdirSync(raw, opts),
       unlink: async (raw: string) => fsMod.unlinkSync(raw),
+      appendFile: async (raw: string, data: any, opts?: any) => fsMod.appendFileSync(raw, data, opts),
+      copyFile: async (srcRaw: string, dstRaw: string) => fsMod.copyFileSync(srcRaw, dstRaw),
+      rm: async (raw: string, opts?: any) => fsMod.rmSync(raw, opts),
+      rmdir: async (raw: string, opts?: any) => fsMod.rmdirSync(raw, opts),
     },
   };
 
+  const quitGame = (): void => { if (typeof target.close === 'function') target.close(); else sw?.exit(); };
   const fakeWindow = {
     get width(): number { return (target.Graphics?.width as number) || 816; },
     set width(_v: number) {},
@@ -1827,14 +2030,32 @@ export function installNodeCompat(
     title: gameTitle,
     menu: null,
     isFullscreen: true,
-    on() {},
-    once() {},
-    removeListener() {},
+    zoomLevel: 0,
+    on() { return fakeWindow; },
+    once() { return fakeWindow; },
+    removeListener() { return fakeWindow; },
+    removeAllListeners() { return fakeWindow; },
+    minimize() {},
+    maximize() {},
+    unmaximize() {},
+    restore() {},
+    enterKioskMode() {},
+    leaveKioskMode() {},
+    toggleKioskMode() {},
+    setMinimumSize() {},
+    setMaximumSize() {},
+    setResizable() {},
+    setPosition() {},
+    setShowInTaskbar() {},
+    setProgressBar() {},
+    setBadgeLabel() {},
+    requestAttention() {},
+    resizeBy() {},
     show() {},
     hide() {},
     focus() {},
     blur() {},
-    close() { if (typeof target.close === 'function') target.close(); else sw?.exit(); },
+    close() { quitGame(); },
     reload() {},
     reloadIgnoringCache() {},
     showDevTools() {},
@@ -1914,26 +2135,50 @@ export function installNodeCompat(
         return fakeWindow;
       },
     },
-    App: { argv: nwArgv, fullArgv: nwArgv, dataPath: cleanSaveDir, quit: () => { if (typeof target.close === 'function') target.close(); else sw?.exit(); } },
+    App: {
+      argv: nwArgv,
+      fullArgv: nwArgv,
+      dataPath: cleanSaveDir,
+      quit: quitGame,
+      closeAllWindows: quitGame,
+      clearCache() {},
+      registerGlobalHotKey() {},
+      unregisterGlobalHotKey() {},
+      on() {},
+      once() {},
+      removeListener() {},
+      get manifest(): any {
+        try { return JSON.parse(String(fsMod.readFileSync(`${appRoot}/package.json`, 'utf8')).replace(/^\uFEFF/, '')); } catch { return {}; }
+      },
+    },
+    Shortcut: class { key: any; constructor(opts: any) { this.key = opts?.key; } on() {} },
     Screen: nwScreenMod,
-    Menu: class { items: any[] = []; append(x: any) { this.items.push(x); } createMacBuiltin() {} },
+    Menu: class { items: any[] = []; append(x: any) { this.items.push(x); } insert(x: any, i: number) { this.items.splice(i, 0, x); } remove(x: any) { this.items = this.items.filter((it) => it !== x); } popup() {} createMacBuiltin() {} },
     MenuItem: class { opts: any; constructor(opts: any) { this.opts = opts; } },
     Clipboard: { get: () => ({ get: () => '', set() {} }) },
-    Shell: { openExternal() {} },
+    Shell: { openExternal() {}, openItem() {}, showItemInFolder() {} },
   };
 
-  const childProcessMod = {
-    exec(_cmd: string, cb?: (err: Error | null) => void) {
+  const fakeChild = (): any => {
+    const stream = { on() {}, once() {}, pipe() {}, setEncoding() {}, write() {}, end() {} };
+    return { on() {}, once() {}, unref() {}, kill() {}, stdin: stream, stdout: stream, stderr: stream };
+  };
+  const childProcessMod: Record<string, any> = {
+    // exec(command, [options], [callback]) and execFile(file, [args], [options], [callback])
+    exec(...args: any[]) {
       logFn?.(`[node-compat] ignored child_process.exec`);
-      if (cb) setTimeout(() => cb(null), 0);
+      const cb = args.find((a) => typeof a === 'function');
+      if (cb) setTimeout(() => cb(null, '', ''), 0);
+      return fakeChild();
     },
+    execFile(...args: any[]) { return childProcessMod.exec(...args); },
     execSync() {
       logFn?.(`[node-compat] ignored child_process.execSync`);
       return new MiniBuffer(0);
     },
     spawn() {
       logFn?.(`[node-compat] ignored child_process.spawn`);
-      return { on() {}, stdout: { on() {} }, stderr: { on() {} }, kill() {} };
+      return fakeChild();
     },
   };
 
@@ -2263,7 +2508,15 @@ export function installNodeCompat(
     return BigInt(s) * 1000000000n + BigInt(ns);
   };
 
-  const proc = {
+  const proc: Record<string, any> = {
+    on: () => proc,
+    once: () => proc,
+    off: () => proc,
+    removeListener: () => proc,
+    removeAllListeners: () => proc,
+    emit: () => false,
+    exit: () => quitGame(),
+    uptime: () => { const [s, ns] = hrtimeFn(); return s + ns / 1e9; },
     platform: 'switch2',
     arch: 'arm64',
     execPath: `${appRoot}/${exeName}`,

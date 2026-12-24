@@ -48,7 +48,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.4.2"
+#define SW2RPGMGL_VERSION "0.5.0"
 #endif
 
 namespace {
@@ -287,6 +287,86 @@ GameCfgFile loadGameCfg(const std::string& gameDir) {
     if (parseJson(readTextFile(path, 256 * 1024), v) && v.type == JVal::Obj) c.root = std::move(v);
     else c.ok = false;
     return c;
+}
+
+// ---- JIT (MV / MZ): "jit" in <launcherDir>/sw2rpgmgl.json, copied into engines/nxjs.ini, which the engines read ----
+// Updates replace nxjs.ini, the JSON file stays: the ini follows it at every launcher start.
+// [ini-jit-begin]
+// The [v8] section's jit value in `text` ("" = none). With `set`, also changes it (or adds it) in `text`.
+std::string iniJit(std::string& text, const char* set = nullptr) {
+    bool inV8 = false;
+    size_t v8End = std::string::npos;  // just after the "[v8]" line
+    for (size_t pos = 0; pos < text.size();) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        const std::string line = toLower(trim(text.substr(pos, eol - pos)));
+        const size_t next = std::min(eol + 1, text.size());
+        if (!line.empty() && line[0] == '[') {
+            inV8 = line.compare(0, 4, "[v8]") == 0;
+            if (inV8 && v8End == std::string::npos) v8End = next;
+        } else if (inV8) {
+            const size_t eq = line.find('=');
+            if (eq != std::string::npos && trim(line.substr(0, eq)) == "jit") {
+                std::string value = line.substr(eq + 1);
+                value = trim(value.substr(0, value.find(';')));
+                if (set) {
+                    const bool cr = eol > pos && text[eol - 1] == '\r';
+                    text.replace(pos, eol - pos, std::string("jit = ") + set + (cr ? "\r" : ""));
+                }
+                return value;
+            }
+        }
+        pos = next;
+    }
+    if (set) {
+        const std::string add = std::string("jit = ") + set + "\n";
+        if (v8End == std::string::npos) text = "[v8]\n" + add + "\n" + text;
+        else if (text[v8End - 1] != '\n') text.insert(v8End, "\n" + add);
+        else text.insert(v8End, add);
+    }
+    return "";
+}
+// [ini-jit-end]
+
+std::string nxjsIniPath(const std::string& launcherDir) { return launcherDir + "/engines/nxjs.ini"; }
+
+bool engineJitOn(const std::string& launcherDir) {
+    recoverTmpFile(nxjsIniPath(launcherDir));
+    std::string text = readTextFile(nxjsIniPath(launcherDir));
+    const std::string v = iniJit(text);
+    return !(v == "off" || v == "false" || v == "0");  // on by default
+}
+
+bool setEngineJit(const std::string& launcherDir, bool on) {
+    const std::string path = nxjsIniPath(launcherDir);
+    std::string text = readTextFile(path);
+    if (text.empty() && isRegularFile(path)) return false;  // there but not readable: not overwritten
+    iniJit(text, on ? "on" : "off");
+    const std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+    ok = (fclose(f) == 0) && ok;
+    if (!ok) { remove(tmp.c_str()); return false; }
+    remove(path.c_str());
+    return rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+bool saveGameCfg(const std::string& gameDir, GameCfgFile& c);
+
+// Puts the menu's JIT choice into nxjs.ini and returns it. At launcher start and before every MV / MZ game: engine
+// files copied while the launcher is open bring their own nxjs.ini. Without a menu choice yet, nxjs.ini counts.
+bool syncEngineJit(const std::string& launcherDir) {
+    const bool now = engineJitOn(launcherDir);
+    GameCfgFile c = loadGameCfg(launcherDir);
+    const JVal* jv = jsonGet(c.root, "jit");
+    if (!jv || jv->type != JVal::Str) return now;
+    const bool want = jv->s == "on";
+    if (want != now) {
+        if (setEngineJit(launcherDir, want)) logMsg("[settings] engines/nxjs.ini: jit = %s again (menu setting)", want ? "on" : "off");
+        else logMsg("[settings] could not write engines/nxjs.ini (errno %d)", errno);
+    }
+    return want;
 }
 
 bool saveGameCfg(const std::string& gameDir, GameCfgFile& c) {
@@ -3686,6 +3766,15 @@ int main(int argc, char* argv[]) {
     constexpr int padX = 44;
     constexpr int contentY = headerH + 16;
     constexpr int contentH = SCREEN_H - headerH - footerH - 32; // 540
+    // Menu and settings windows stay between the top edge and the footer bar (it is drawn over them): with many rows
+    // the rows get lower.
+    static constexpr int dialogTop = 14, dialogBottom = SCREEN_H - footerH - 8;
+    auto dialogRowH = [](int want, int rows, int extra) {
+        return std::min(want, (dialogBottom - dialogTop - extra) / std::max(1, rows));
+    };
+    auto dialogY = [](int boxH) {
+        return std::max(dialogTop, std::min(std::max(20, (SCREEN_H - boxH) / 2 - 10), dialogBottom - boxH));
+    };
     constexpr int rowH = 80;
     constexpr int rowGap = 10;
     constexpr int visibleRows = (contentH + rowGap) / (rowH + rowGap); // 6
@@ -3777,7 +3866,8 @@ int main(int argc, char* argv[]) {
             nextLoadArgs = "\"" + mvEnginePath + "\" \"" + mvEnginePath + "\" \"" +
                            g.gameDir + "\" \"" + selfNro + "\"";
             shouldLaunch = true;
-            logMsg("[launch] MV '%s' -> %s", g.title.c_str(), nextLoadArgs.c_str());
+            logMsg("[launch] MV '%s' (JIT %s) -> %s", g.title.c_str(), syncEngineJit(launcherDir) ? "on" : "off",
+                   nextLoadArgs.c_str());
         } else if (g.engine == GameEngine::MZ) {
             mzEnginePath = findMzEngineNro(launcherDir);
             if (mzEnginePath.empty()) {
@@ -3789,7 +3879,8 @@ int main(int argc, char* argv[]) {
             nextLoadArgs = "\"" + mzEnginePath + "\" \"" + mzEnginePath + "\" \"" +
                            g.gameDir + "\" \"" + selfNro + "\"";
             shouldLaunch = true;
-            logMsg("[launch] MZ '%s' -> %s", g.title.c_str(), nextLoadArgs.c_str());
+            logMsg("[launch] MZ '%s' (JIT %s) -> %s", g.title.c_str(), syncEngineJit(launcherDir) ? "on" : "off",
+                   nextLoadArgs.c_str());
         } else if (g.engine == GameEngine::EasyRPG) {
             easyrpgEnginePath = findEasyRpgEngineNro(launcherDir);
             if (easyrpgEnginePath.empty()) {
@@ -3907,8 +3998,8 @@ int main(int argc, char* argv[]) {
     int updDragY = -1;
     int updDragAccum = 0;
     // Launcher menu (X): game settings, hide, hidden games, sort, rescan, update check, exit
-    enum MenuItem { MenuSettings, MenuHide, MenuDelete, MenuShowHidden, MenuSort, MenuLog, MenuRescan, MenuUnpackAll,
-                    MenuUpdate, MenuExit, MenuCount };
+    enum MenuItem { MenuSettings, MenuHide, MenuDelete, MenuShowHidden, MenuSort, MenuJit, MenuLog, MenuRescan,
+                    MenuUnpackAll, MenuUpdate, MenuExit, MenuCount };
     // Log detail for all games (a game's own Log setting wins): "log" in <launcherDir>/sw2rpgmgl.json, read by
     // every engine when the game's sw2rpgmgl.json has none
     bool logAllAdvanced = false;
@@ -3931,6 +4022,25 @@ int main(int argc, char* argv[]) {
         }
         logAllAdvanced = !logAllAdvanced;
         logMsg("[settings] log for all games: %s", logAllAdvanced ? "advanced" : "basic");
+    };
+    bool jitOn = syncEngineJit(launcherDir);  // JIT for all MV / MZ games
+    logMsg("[settings] JIT for MV / MZ: %s", jitOn ? "on" : "off");
+    auto toggleJit = [&]() {
+        GameCfgFile c = loadGameCfg(launcherDir);
+        if (!c.ok) {
+            showToast("switch/SW2RPGMGL/sw2rpgmgl.json is not valid JSON: not changed", 3000.0);
+            return;
+        }
+        const bool want = !jitOn;
+        jsonSet(c.root, "jit", jStr(want ? "on" : "off"));
+        if (!setEngineJit(launcherDir, want) || !saveGameCfg(launcherDir, c)) {
+            jitOn = engineJitOn(launcherDir);
+            showToast("Could not save the JIT setting", 2600.0);
+            logMsg("[settings] could not save the JIT setting (errno %d)", errno);
+            return;
+        }
+        jitOn = want;
+        logMsg("[settings] JIT for MV / MZ: %s", jitOn ? "on" : "off");
     };
     bool menuOpen = false;
     bool menuExit = false;
@@ -4402,6 +4512,8 @@ int main(int argc, char* argv[]) {
             auto change = [&](int d) {  // Left / Right on a setting row
                 if (menuSel == MenuShowHidden) {
                     toggleShowHidden();
+                } else if (menuSel == MenuJit) {
+                    toggleJit();
                 } else if (menuSel == MenuLog) {
                     toggleLogAll();
                 } else if (menuSel == MenuSort) {
@@ -4436,6 +4548,7 @@ int main(int argc, char* argv[]) {
                         break;
                     }
                     case MenuShowHidden:
+                    case MenuJit:
                     case MenuLog:
                     case MenuSort: change(1); break;
                     case MenuRescan: menuOpen = false; rescan(); break;
@@ -5118,11 +5231,11 @@ int main(int argc, char* argv[]) {
         if (settingsOpen) {
             GameEntry* sg = findGame(allGames, settingsId);
             canvas.fillRect(0, 0, SCREEN_W, SCREEN_H, hexColor(0x05070c, 200));
-            const int rowHS = settingsPage == 1 ? 36 : 44;
+            const int rowHS = dialogRowH(settingsPage == 1 ? 36 : 44, static_cast<int>(settingsDefs.size()), 170);
             const int boxW = 760;
             const int boxH = 150 + static_cast<int>(settingsDefs.size()) * rowHS + 20;
             const int bx = (SCREEN_W - boxW) / 2;
-            const int by = std::max(20, (SCREEN_H - boxH) / 2 - 10);
+            const int by = dialogY(boxH);
             settingsBoxRect = {bx, by, boxW, boxH};
             canvas.drawRoundedRect(bx, by, boxW, boxH, 16, hexColor(0x141926), 2, hexColor(0x5c7cfa));
             font.drawText(canvas,
@@ -5188,11 +5301,11 @@ int main(int argc, char* argv[]) {
         if (menuOpen) {
             const bool hasGame = !games.empty();
             canvas.fillRect(0, 0, SCREEN_W, SCREEN_H, hexColor(0x05070c, 200));
-            const int rowHM = 48;
+            const int rowHM = dialogRowH(48, MenuCount, 164);
             const int boxW = 640;
             const int boxH = 120 + MenuCount * rowHM + 44;
             const int bx = (SCREEN_W - boxW) / 2;
-            const int by = std::max(20, (SCREEN_H - boxH) / 2 - 10);
+            const int by = dialogY(boxH);
             menuBoxRect = {bx, by, boxW, boxH};
             canvas.drawRoundedRect(bx, by, boxW, boxH, 16, hexColor(0x141926), 2, hexColor(0x5c7cfa));
             font.drawText(canvas, "Menu", bx + 28, by + 22, 24, hexColor(0xffffff));
@@ -5220,6 +5333,7 @@ int main(int argc, char* argv[]) {
                     case MenuDelete: label = "Delete This Game"; break;
                     case MenuShowHidden: label = "Show Hidden Games"; value = showHidden ? "On" : "Off"; break;
                     case MenuSort: label = "Sort By"; value = sortModeLabel(state.sort); break;
+                    case MenuJit: label = "JIT (All MV / MZ Games)"; value = jitOn ? "On" : "Off"; break;
                     case MenuLog: label = "Log (All Games)"; value = logAllAdvanced ? "Advanced" : "Basic"; break;
                     case MenuRescan: label = "Rescan SD Card"; break;
                     case MenuUnpackAll: {
@@ -5242,7 +5356,7 @@ int main(int argc, char* argv[]) {
                 font.drawText(canvas, label, rr.x + 16, cy, 16, en ? hexColor(0xe5edff) : hexColor(0x4a556e),
                               FontRenderer::Align::Left, true);
                 if (!value.empty()) {
-                    const bool setting = k == MenuShowHidden || k == MenuSort || k == MenuLog;
+                    const bool setting = k == MenuShowHidden || k == MenuSort || k == MenuJit || k == MenuLog;
                     if (setting && on) value = "<  " + value + "  >";
                     const Color vc = !en ? hexColor(0x3a4560)
                                         : setting ? hexColor(0xffffff)

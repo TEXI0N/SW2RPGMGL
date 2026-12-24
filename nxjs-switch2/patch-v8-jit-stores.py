@@ -29,6 +29,8 @@ STUB_SIZE = 32
 MAGIC_WORD = 0xd4395ae0  # brk #0xcad7: first word of the unpatched stub area
 
 CTOR = "_ZN2v88internal11MemoryChunkC1ENS_4base5FlagsINS1_4FlagEmmEEPNS0_8BasePageE"
+LARGE_PAGE = ("_ZN2v88internal15MemoryAllocator17AllocateLargePageEPNS0_16LargeObjectSpaceEmNS0_13ExecutabilityE"
+              "NS0_14AllocationHintE")
 CALLS = {
     "memset": "sw2_jit_memset",
     "memcpy": "sw2_jit_memcpy",
@@ -78,7 +80,7 @@ def main():
     for name in CALLS:
         if name in syms:
             by_va.setdefault(syms[name], name)
-    need = [RELOCATE, "horizon_jit_rw_delta", "sw2_jit_stubs", "sw2_jit_stubs_end", "sw2_jit_store_common"] + sorted(set(CALLS.values()))
+    need = [RELOCATE, LARGE_PAGE, CTOR, "horizon_jit_rw_delta", "sw2_jit_stubs", "sw2_jit_stubs_end", "sw2_jit_store_common"] + sorted(set(CALLS.values()))
     missing = [n for n in need if n not in syms]
     if missing:
         raise Fail(f"symbols missing: {missing}")
@@ -122,6 +124,17 @@ def main():
     for start, end in funcs.items():
         analyse(names.get(start, hex(start)), names, code, start, end, delta_va, by_va, sites, redirects, report)
 
+    # A code object over 128 KiB gets a page of its own. AllocateLargePage writes that page's header without asking for
+    # the delta, straight to the executable address: sw2_jit_memory_chunk_ctor translates it.
+    large = syms[LARGE_PAGE]
+    ctor_calls = [large + i for i in range(0, starts[bisect.bisect_right(starts, large)] - large, 4)
+                  if branch_target(data, to_off, large + i) == syms[CTOR]]
+    if len(ctor_calls) != 1:
+        raise Fail(f"{len(ctor_calls)} MemoryChunk constructor calls in AllocateLargePage, expected 1")
+    if ctor_calls[0] not in redirects:
+        redirects[ctor_calls[0]] = (CTOR, True)
+        report.append(f"{LARGE_PAGE} {ctor_calls[0]:#x} call {CTOR} (executable address)")
+
     grouped = find_grouped(names, code, funcs, delta_va, syms[RELOCATE], sites, redirects)
     for va in grouped:
         report.append(f"{va:#x} grouped with the next publish")
@@ -157,6 +170,15 @@ def main():
     print(f"[jit-stores] {len(calls)} delta calls in {len(funcs)} functions: "
           f"{len(sites)} stores and {len(redirects)} calls now publish, {len(grouped)} of the stores grouped")
     return 0
+
+
+def branch_target(data, to_off, va):
+    """Where the `bl` at va goes, or None."""
+    w = struct.unpack_from("<I", data, to_off(va))[0]
+    if w >> 26 != 0x25:
+        return None
+    imm = w & 0x3ffffff
+    return va + (imm - 0x4000000 if imm & 0x2000000 else imm) * 4
 
 
 GROUPED = 0x100   # flag in the size given to sw2_jit_published

@@ -23,6 +23,12 @@ export function installMzFastJsonEx(runtime: any, log: (msg: string) => void): b
   J.__drFast = true;
 
   if (encStock) {
+    // A plugin may keep a sprite in an actor (IM_BattleStateWindow: actor._stateHook). The stock code stops there
+    // with an error and nothing is saved; here the sprite is saved as null.
+    const Display = runtime.PIXI?.DisplayObject;
+    if (Display?.prototype && !Display.prototype.toJSON) {
+      Object.defineProperty(Display.prototype, 'toJSON', { configurable: true, writable: true, value: () => null });
+    }
     const mark = (value: any, depth: number, maxDepth: number): void => {
       if (depth >= maxDepth) throw new Error('Object too deep');
       if (Array.isArray(value)) {
@@ -33,6 +39,7 @@ export function installMzFastJsonEx(runtime: any, log: (msg: string) => void): b
         return;
       }
       if (toStr.call(value) !== '[object Object]') return;
+      if (Display && value instanceof Display) return;
       const name = value.constructor.name;
       // Reflect.set: no error on a frozen object, like the game's non-strict code
       if (name !== 'Object' && name !== 'Array' && value['@'] !== name) Reflect.set(value, '@', name);

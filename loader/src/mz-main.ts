@@ -25,6 +25,10 @@ import { installPictureSwapKeep } from './picture-swap';
 import { installSpineHalfRate } from './spine-rate';
 import { installHalfLightMask } from './light-mask-half';
 import { installColorMatrixBypass } from './filter-bypass';
+import { installBattleInkSkip } from './battle-ink';
+import { installVideoFrameSkip } from './video-frame-skip';
+import { installMarqueeWindows } from './marquee-windows';
+import { installMainObject, type MainObject } from './mz-main-object';
 import { installHudRefreshSkip } from './hud-refresh-skip';
 import { installFastPlayerEventChecker } from './player-checker';
 import { installNameKeyboard } from './name-keyboard';
@@ -157,6 +161,7 @@ async function launchMzGame(
     installMzTilemapTrampoline(runtime); // once rmmz_core.js is there
   }
 
+  let mainObject: MainObject | null = null;
   if (runtime.PluginManager && Array.isArray(runtime.$plugins)) {
     const extraPlugins = extractMzMainExtraPlugins(mainJsSource);
     const addedNames: string[] = [];
@@ -178,6 +183,7 @@ async function launchMzGame(
       'Scanning & preparing game plugins from SD card',
     );
     relaxHeavyPluginSettings(runtime.$plugins, log);
+    mainObject = installMainObject(runtime);
     runtime.PluginManager.setup(runtime.$plugins);
     await host.settled();
   }
@@ -193,12 +199,15 @@ async function launchMzGame(
   installRedrawSkip(runtime, log);
   installTorchLightGpu(runtime, assets, log);
   installWindowSizeSkip(runtime, log);
-  installFadeInWait(runtime, log);
+  installFadeInWait(runtime, (p) => assets.exists(p), log);
   installPictureSwapKeep(runtime, log);
-  installSpineHalfRate(runtime, log);
+  installSpineHalfRate(runtime, log, game.config.live2dUpdateRate);
   installHalfLightMask(runtime, log);
   installColorMatrixBypass(runtime, log);
   installHudRefreshSkip(runtime, log);
+  installMarqueeWindows(runtime, log);
+  installVideoFrameSkip(runtime, log);
+  installBattleInkSkip(runtime, log);
   installFastPlayerEventChecker(runtime, log);
   installNameKeyboard(runtime, log);
   configureStickMouse(game.config.input, game.config.pointer);
@@ -252,7 +261,9 @@ async function launchMzGame(
     return;
   }
 
-  await preloadMzDatabase(runtime, async (loaded, total) => {
+  const startHooked = mainObject?.hooked() ?? false;
+  if (startHooked) log('[mz-boot] a plugin starts with main.onEffekseerLoad: the game loads its database itself');
+  else await preloadMzDatabase(runtime, async (loaded, total) => {
     await splash?.draw(
       game.title,
       0.94 + 0.05 * (loaded / Math.max(1, total)),
@@ -278,7 +289,8 @@ async function launchMzGame(
       return origBootStart.apply(this, arguments as any);
     };
   }
-  runtime.SceneManager.run(runtime.Scene_Boot);
+  if (startHooked) mainObject!.start();
+  else runtime.SceneManager.run(runtime.Scene_Boot);
 }
 
 /**
@@ -328,12 +340,26 @@ async function preloadMzDatabase(
     loaded = countLoaded();
   }
   log(`[mz-boot] database preloaded in ${(performance.now() - t0).toFixed(0)}ms (${files.length} files)`);
+  skipPreloadedDatabase(DM, files);
+}
+
+/**
+ * The game's next loadDatabase() is skipped: its files are there. A plugin may have added files to the list
+ * since (TRP_SkitMZ adds its expressions in Scene_Boot); those are loaded now.
+ */
+export function skipPreloadedDatabase(DM: any, files: Array<{ name: string; src: string }>): void {
+  const have = new Set(files.map((f) => f.name));
   const origLoadDatabase = DM.loadDatabase;
   let skipNext = true;
   DM.loadDatabase = function (this: any) {
     if (skipNext) {
       skipNext = false;
-      if (!this.isBattleTest?.() && !this.isEventTest?.()) return;
+      if (!this.isBattleTest?.() && !this.isEventTest?.()) {
+        const added = (this._databaseFiles as Array<{ name: string; src: string }>).filter((f) => !have.has(f.name));
+        for (const f of added) this.loadDataFile(f.name, f.src);
+        if (added.length) log(`[mz-boot] database files added later: ${added.map((f) => f.name).join(', ')}`);
+        return;
+      }
     }
     return origLoadDatabase.apply(this, arguments as any);
   };

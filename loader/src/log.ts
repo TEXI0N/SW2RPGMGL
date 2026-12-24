@@ -14,7 +14,7 @@ export function errorText(err: unknown): string {
   return err.message && stack.includes(err.message) ? stack : `${head}\n${stack}`;
 }
 
-export const SW2RPGMGL_VERSION = '0.4.2';
+export const SW2RPGMGL_VERSION = '0.5.0';
 
 export interface SwitchApi {
   argv?: string[];
@@ -25,7 +25,8 @@ export interface SwitchApi {
   appendFileSync?(path: string, data: string | ArrayBuffer | Uint8Array): void;
   mkdirSync(path: string): void;
   removeSync(path: string): void;
-  statSync(path: string): { mode: number; size?: number } | null;
+  /** Times in seconds since 1970. */
+  statSync(path: string): { mode: number; size?: number; mtime?: number; atime?: number; ctime?: number } | null;
   readDirSync(path: string): string[] | null;
   exit(): void;
   memoryUsage?(): {
@@ -357,7 +358,8 @@ function parsePluginList(pluginsJs: string | null): { total: number; enabled: st
   }
   const enabled: string[] = [];
   let total = 0;
-  const objRe = /\{\s*"name"\s*:\s*"([^"]+)"\s*,\s*"status"\s*:\s*(true|false)/g;
+  // keys with or without quotes (some translations ship a reformatted plugins.js)
+  const objRe = /\{\s*"?name"?\s*:\s*"([^"]+)"\s*,\s*"?status"?\s*:\s*(true|false)/g;
   let m: RegExpExecArray | null;
   while ((m = objRe.exec(pluginsJs)) !== null) {
     total++;

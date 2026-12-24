@@ -68,7 +68,7 @@ The first start of a big game can take a little while; a loading screen shows th
 |---|---|
 | **D-Pad / Stick / Touch** | Browse |
 | **A** / tap | Start the game |
-| **X** | Menu: game settings, hide, delete a game, hidden games, sort, log for all games, rescan the SD card, unpack packed games, check for updates, exit |
+| **X** | Menu: game settings, hide, delete a game, hidden games, sort, JIT for MV / MZ, log for all games, rescan the SD card, unpack packed games, check for updates, exit |
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
@@ -143,9 +143,9 @@ They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit o
 }
 ```
 
-`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` or `advanced`; without it, the game uses **Log (All Games)** from the menu (**X**), kept as `log` in `switch/SW2RPGMGL/sw2rpgmgl.json`. `input` is `mouse` (right stick), `mouse-left`, `mouse-joycon` or `gamepad`; WOLF games also take `keyboard` (their default).
+`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` or `advanced`; without it, the game uses **Log (All Games)** from the menu (**X**), kept as `log` in `switch/SW2RPGMGL/sw2rpgmgl.json`. `input` is `mouse` (right stick), `mouse-left`, `mouse-joycon` or `gamepad`; WOLF games also take `keyboard` (their default). For MV / MZ, `displayMode` is the screen mode (`fit`, `pixel` or `stretch`).
 
-A few rarely needed MV / MZ options are only in `sw2rpgmgl.json`, not in the launcher: `audioFormat` (`auto`, `ogg` or `m4a`), `nativeScripts` (`false` loads the game's scripts the older, slower way, for a game that only works like that), and for MV `fastMenu` (`true` / `false`) and `live2dUpdateRate` (`auto`, `half` or `full`).
+A few rarely needed MV / MZ options are only in `sw2rpgmgl.json`, not in the launcher: `audioFormat` (`auto`, `ogg` or `m4a`), `nativeScripts` (`false` loads the game's scripts the older, slower way, for a game that only works like that), `live2dUpdateRate` (`auto`, `half` or `full`: how often Live2D (MV) and Spine (MV / MZ) characters are animated; `auto` uses every other frame when they are slow, `full` always every frame), and for MV `fastMenu` (`true` / `false`).
 
 For 2000 / 2003 games only **Name** is in the launcher; their other settings are made in EasyRPG's menu (**+** / **−**) and saved under `"easyrpg"` in the same file.
 
@@ -197,7 +197,8 @@ Your original game folder isn't changed. The renamed files are listed in `_jp_ma
 - **A game doesn't show up:** make sure you copied the game's whole folder (not just the `.exe`) straight into `games/`, not inside an extra folder. Then choose **Rescan SD Card** in the menu (**X**). A game with an **N/A** badge was found but can't run here (for example, an NW.js game whose code ships compiled in `game.bin`).
 - **The buttons do the wrong thing:** change them with **Controls** in the Quick Menu, or **ZR** on the game list.
 - **A game only works with a mouse:** set **Input** to one of the mouse modes (see above).
-- **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR** on the game list). This helps games that draw a lot; games that are slow because of their own scripts don't get faster.
+- **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR** on the game list). This helps games that draw a lot; games that are slow because of their own scripts don't get faster from it: for those, see the JIT (next point).
+- **An MV / MZ game crashes, misbehaves or is slow because of its scripts:** MV and MZ games now use a JIT, which runs their scripts as compiled code. It is on by default and still new (about 40 games tested so far). If a game crashes or misbehaves, set **JIT (All MV / MZ Games)** to **Off** in the menu (**X**) and start the game again; if a game is slow, check that it is **On**. Loading and map changes can still stutter. The setting is kept as `jit` (`on` / `off`) in `switch/SW2RPGMGL/sw2rpgmgl.json` and stays after updates. In applet mode, or with a kaiHEN version without JIT support, games run without it.
 - **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor, `easyrpg.log` is 2000 / 2003 and `launcher.log` is the game list. Include the matching log when you report a problem. For a full log, set **Log (All Games)** in the menu (**X**), or **Log** in one game's settings, to **Advanced** and start the game again.
 - **A WOLF game closes right away:** it probably uses newer WOLF 3.x encryption. Unpacking the game on PC often helps.
 

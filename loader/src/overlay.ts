@@ -9,7 +9,7 @@ import { uiScale } from './output-size';
 import { drawMinusHoldHint, drawPerfHud, type PerfHudSnapshot } from './perf-hud';
 import { createQuickMenu } from './quick-menu';
 import { createScreenOverlay, renderOver } from './quick-menu-ui';
-import { drawPointerArrow, renderPointerPixi, stickMouse } from './stick-mouse';
+import { drawPointerArrow, pointerLeavesPicture, renderPointerPixi, stickMouse } from './stick-mouse';
 
 export interface OverlayController {
   isOpen(): boolean;
@@ -199,12 +199,17 @@ export function createOverlay(
         if (!open && stickMouse.mode !== 'off' && !stickMouse.hidden && stickMouse.x >= 0) {
           const vp = host.getViewport();
           const ui = uiScale(ctx.canvas);
-          drawPointerArrow(ctx, vp.x + (stickMouse.x * vp.w) / Math.max(1, vp.gw),
-            vp.y + (stickMouse.y * vp.h) / Math.max(1, vp.gh), ui);
+          const px = vp.x + (stickMouse.x * vp.w) / Math.max(1, vp.gw);
+          const py = vp.y + (stickMouse.y * vp.h) / Math.max(1, vp.gh);
+          drawPointerArrow(ctx, px, py, ui);
+          // The game never draws over the bars: have them cleaned next frame, or every arrow stays there.
+          if (pointerLeavesPicture(px, py, ui, vp)) host.markLetterboxDirty();
         }
         if (holdProgress > 0) {
           drawMinusHoldHint(ctx, ctx.canvas?.width || 1280, ctx.canvas?.height || 720, holdProgress, uiScale(ctx.canvas));
         }
+        // Same for the hold hint and the performance display: both reach into the bars and change their size.
+        if (holdProgress > 0 || (!open && menu.hudMode() !== 'off')) host.markLetterboxDirty();
         if (open) {
           menu.draw(ctx, ctx.canvas?.width || 1280, ctx.canvas?.height || 720, uiScale(ctx.canvas));
         } else if (menu.hudMode() !== 'off') {

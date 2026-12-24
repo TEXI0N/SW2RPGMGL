@@ -2218,8 +2218,7 @@ def patch_preload_compat_v2() -> None:
 
     libs = sorted(ROOT.glob("subprojects/ruby-*/lib"))
     if not libs:
-        print("[warn] Ruby stdlib source not found; romfs:/stdlib fallback will be empty")
-        return
+        raise RuntimeError("Ruby source not found (subprojects/ruby-*/lib): romfs:/stdlib would be empty")
     lib = libs[-1]
     out = ROOT / "switch/romfs-root/stdlib"
     copied = 0

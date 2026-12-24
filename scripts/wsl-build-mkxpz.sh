@@ -8,6 +8,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORK_DIR="/var/tmp/mkxp-z-sw2"
+# The version our patches are made for (branch switch-port-upstream)
+MKXPZ_COMMIT="4579f9115fb897ba2dd3b2e09a3ac6639f6200fc"
 
 export DEVKITPRO=/opt/devkitpro
 export PATH="/usr/local/bin:$DEVKITPRO/portlibs/switch2/bin:$DEVKITPRO/portlibs/switch/bin:$DEVKITPRO/tools/bin:$DEVKITPRO/devkitA64/bin:$PATH"
@@ -15,7 +17,10 @@ export PATH="/usr/local/bin:$DEVKITPRO/portlibs/switch2/bin:$DEVKITPRO/portlibs/
 if [ ! -d "$WORK_DIR/.git" ]; then
   echo "=== Cloning GQster/mkxp-zSwitchPort (switch-port-upstream) ==="
   rm -rf "$WORK_DIR"
-  git clone --depth 1 -b switch-port-upstream https://github.com/GQster/mkxp-zSwitchPort.git "$WORK_DIR"
+  git init -q -b switch-port-upstream "$WORK_DIR"
+  git -C "$WORK_DIR" remote add origin https://github.com/GQster/mkxp-zSwitchPort.git
+  git -C "$WORK_DIR" fetch -q --depth 1 origin "$MKXPZ_COMMIT"
+  git -C "$WORK_DIR" reset -q --hard FETCH_HEAD
 fi
 
 echo "=== Applying Switch 2 (libounce + OunceVK) & Unified Loader patches ==="
@@ -34,6 +39,10 @@ if [ "$(cat "$PATCH_STAMP" 2>/dev/null || true)" != "$PATCH_HASH" ]; then
     if [ -f "$f" ]; then cp -p --parents "$f" "$PREV_DIR/"; fi
   done)
   git -C "$WORK_DIR" checkout -q -- .
+fi
+# The patch script copies part of Ruby's standard library into the engine (romfs:/stdlib): Ruby's source must be there
+if ! ls -d "$WORK_DIR"/subprojects/ruby-*/lib > /dev/null 2>&1; then
+  (cd "$WORK_DIR" && meson subprojects download ruby-3.1)
 fi
 python3 "$SCRIPT_DIR/patch-mkxpz-switch2.py" "$WORK_DIR"
 if [ "$RESET" = 1 ]; then

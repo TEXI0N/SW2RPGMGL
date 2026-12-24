@@ -44,6 +44,9 @@ const bundleRes = await build({
       export * from './src/stock-source.ts';
       export * from './src/quick-menu.ts';
       export * from './src/event-lookup.ts';
+      export * from './src/visu-picture-text.ts';
+      export * from './src/scene-probe.ts';
+      export * from './src/sprite-cull.ts';
       export * from './src/perf-hud.ts';
       export * from './src/hires-text.ts';
       export * from './src/map-refresh.ts';
@@ -60,6 +63,15 @@ const bundleRes = await build({
       export * from './src/mv-preload-pace.ts';
       export * from './src/filter-bypass.ts';
       export * from './src/hud-refresh-skip.ts';
+      export * from './src/battle-ink.ts';
+      export * from './src/status-ink.ts';
+      export * from './src/still-events.ts';
+      export * from './src/gc-policy.ts';
+      export * from './src/mv-image-requests.ts';
+      export * from './src/mv-buffer-reuse.ts';
+      export * from './src/marquee-windows.ts';
+      export * from './src/mz-main-object.ts';
+      export * from './src/video-frame-skip.ts';
       export * from './src/player-checker.ts';
       export * from './src/map-gen-skip.ts';
       export * from './src/name-keyboard.ts';
@@ -524,6 +536,19 @@ const fakeScreen = {
 mod.createBrowserHost(spacedAssets, customPreparer, fakeScreen, { gameTitle: 'Detective Girl' });
 assert.equal(globalThis.MediaRecorder.isTypeSupported('video/webm;codecs=vp9'), true);
 const testCanvas = globalThis.document.createElement('canvas');
+{
+  // The game's own page -> canvas conversion on our canvas gives the pointer position back (OrangeMouseData, Drill)
+  const savedG = globalThis.Graphics;
+  globalThis.Graphics = {
+    _canvas: testCanvas, _realScale: 1,
+    pageToCanvasX(x) { return Math.round((x - this._canvas.offsetLeft) / this._realScale); },
+    pageToCanvasY(y) { return Math.round((y - this._canvas.offsetTop) / this._realScale); },
+  };
+  const ev = mod.pageEventAt(691, 344);
+  assert.deepEqual([Graphics.pageToCanvasX(ev.pageX), Graphics.pageToCanvasY(ev.pageY)], [691, 344]);
+  globalThis.Graphics = savedG;
+  console.log('[PASS] Mouse positions can be worked out from the canvas');
+}
 assert.deepEqual(testCanvas.captureStream().getTracks(), []);
 globalThis.localStorage.setItem('k', 'v');
 assert.equal(globalThis.localStorage.getItem('k'), 'v');
@@ -4452,7 +4477,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.4.2', 'SW2RPGMGL_VERSION must be bumped to 0.4.2');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.5.0', 'SW2RPGMGL_VERSION must be bumped to 0.5.0');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4542,7 +4567,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.4.2 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.5.0 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4581,7 +4606,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.4.2 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.5.0 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4590,7 +4615,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.4.2 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.5.0 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -8179,7 +8204,7 @@ console.log('[PASS] Hearts the Switch font lacks are drawn as ♥');
   const ready = new Map();
   const ImageManager = { loadPicture: (n) => ({ isReady: () => ready.get(n) === true, isError: () => ready.get(n) === 'error' }) };
   const logs = [];
-  assert.equal(mod.installFadeInWait({ Game_Screen, ImageManager }, (m) => logs.push(m)), true);
+  assert.equal(mod.installFadeInWait({ Game_Screen, ImageManager }, (p) => p !== 'img/pictures/spring.png', (m) => logs.push(m)), true);
   const s = new Game_Screen();
   s._pictures = [null, { _name: 'Bed' }];
   s.startFadeIn(24);
@@ -8206,10 +8231,18 @@ console.log('[PASS] Hearts the Switch font lacks are drawn as ♥');
   const IM2 = { loadPicture: (n) => { asked.push(n); return { isReady: () => false }; } };
   function GS2() { this._brightness = 0; this._fadeInDuration = 0; this._pictures = [{ _name: '__dtext:1|200|0|||0|0' }, { _name: 'a|b' }]; }
   GS2.prototype.updateFadeIn = Game_Screen.prototype.updateFadeIn;
-  mod.installFadeInWait({ Game_Screen: GS2, ImageManager: IM2 });
+  mod.installFadeInWait({ Game_Screen: GS2, ImageManager: IM2 }, () => true);
   const s4 = new GS2();
   s4._fadeInDuration = 10; s4.updateFadeIn();
   assert.deepEqual(asked, [], 'no file load for made-up picture names');
+  // a picture that a plugin keeps in another folder (Sister Compass: busts/Alhena/spring) is not asked for either
+  function GS3() { this._brightness = 0; this._fadeInDuration = 10; this._pictures = [{ _name: 'spring' }, { _name: 'Bed' }]; }
+  GS3.prototype.updateFadeIn = function () { this._fadeInDuration--; this._brightness = 25; };
+  mod.installFadeInWait({ Game_Screen: GS3, ImageManager: IM2 }, (p) => p === 'img/pictures/Bed.png_');
+  const s5 = new GS3();
+  s5.updateFadeIn();
+  assert.deepEqual(asked, ['Bed'], 'only files that are in img/pictures');
+  assert.equal(s5._brightness, 0, 'an encrypted one is waited for');
   console.log('[PASS] Fade-in waits for its pictures');
 }
 // --- A changed picture keeps the old one until loaded (picture-swap.ts)
@@ -8263,6 +8296,14 @@ console.log('[PASS] Hearts the Switch font lacks are drawn as ♥');
   for (let i = 0; i < 10; i++) { Graphics.frameCount++; s.update(1 / 60); s.update(0); }
   assert.ok(s.calls - before < 20, 'some frames skipped');
   assert.ok(Math.abs(s.time - 110 / 60) < 2 / 60, 'skipped time carried over');
+  for (const [mode, want] of [['full', 20], ['half', 10]]) {
+    function Sp() { this.calls = 0; this.time = 0; }
+    Sp.prototype.update = function (dt) { this.calls++; this.time += dt; };
+    mod.installSpineHalfRate({ PIXI: { spine: { Spine: Sp } }, Graphics }, () => {}, mode);
+    const m = new Sp();
+    for (let i = 0; i < 20; i++) { Graphics.frameCount++; m.update(1 / 60); }
+    assert.equal(m.calls, want, `live2dUpdateRate ${mode}`);
+  }
   console.log('[PASS] Spine models posed every other frame when slow');
 }
 // --- LandlordExpertScenery composite only replaced for the known text (scenery-composite.ts)
@@ -8756,6 +8797,443 @@ console.log('[PASS] Hearts the Switch font lacks are drawn as ♥');
   console.log('[PASS] MZ DCP_MapUI drawDcpHud unchanged redraw skip (hud-refresh-skip.ts)');
 }
 
+// --- MV: event pictures are not loaded ahead, missing pictures are empty (mv-image-requests.ts)
+{
+  const make = () => {
+    const loads = [];
+    const timers = [];
+    const setTimeout = (fn) => timers.push(fn);
+    const errors = [];
+    const Graphics = { printLoadingError: (u) => errors.push(u) };
+    const SceneManager = { stop() { errors.push('stopped'); } };
+    const ResourceHandler = { _reloaders: [], _defaultRetryInterval: [500, 1000, 3000] };
+    ResourceHandler.createLoader = function(url, retryMethod, resignMethod, retryInterval) {
+      retryInterval = retryInterval || this._defaultRetryInterval;
+      var reloaders = this._reloaders;
+      var retryCount = 0;
+      return function() {
+        if (retryCount < retryInterval.length) {
+          setTimeout(retryMethod, retryInterval[retryCount]);
+          retryCount++;
+        } else {
+          if (resignMethod) resignMethod();
+          if (url) { Graphics.printLoadingError(url); SceneManager.stop(); }
+        }
+      };
+    };
+    function Bitmap() {}
+    Bitmap._reuseImages = [];
+    Bitmap.request = (url) => Object.assign(new Bitmap(), { _url: url, _loadingState: 'pending', _loadListeners: [] });
+    Bitmap.load = (url) => {
+      const b = Object.assign(new Bitmap(), { _loadListeners: [], _decodeAfterRequest: true });
+      b._requestImage(url);
+      return b;
+    };
+    const BP = Bitmap.prototype;
+    BP.isReady = function() { return this._loadingState === 'loaded' || this._loadingState === 'none'; };
+    BP.addLoadListener = function(l) { if (!this.isReady()) this._loadListeners.push(l); else l(this); };
+    BP._callLoadListeners = function() { while (this._loadListeners.length) this._loadListeners.shift()(this); };
+    BP._renewCanvas = () => {};
+    BP._createBaseTexture = () => {};
+    BP._setDirty = () => {};
+    BP._createCanvas = function(w, h) { this.size = [w, h]; };
+    BP.rotateHue = function(h) { this.hue = h; };
+    BP._requestImage = function(url) {
+      loads.push(url);
+      this._image = { width: 9, removeEventListener() {}, addEventListener() {} };
+      if (this._decodeAfterRequest && !this._loader) {
+        this._loader = ResourceHandler.createLoader(url, this._requestImage.bind(this, url), () => {});
+      }
+      this._url = url;
+      this._loadingState = 'requesting';
+    };
+    BP._clearImgInstance = function() { this._image = null; };
+    BP._onLoad = function() {
+        this._image.removeEventListener('load', this._loadListener);
+        this._renewCanvas();
+        switch(this._loadingState){
+            case 'requesting':
+                this._loadingState = 'requestCompleted';
+                if(this._decodeAfterRequest){
+                    this.decode();
+                }else{
+                    this._loadingState = 'purged';
+                    this._clearImgInstance();
+                }
+                break;
+        }
+    };
+    BP.decode = function() {
+      switch (this._loadingState) {
+        case 'requestCompleted': this._loadingState = 'loaded'; this._callLoadListeners(); break;
+        case 'pending': case 'purged': case 'error': this._decodeAfterRequest = true; this._requestImage(this._url); break;
+      }
+    };
+    BP.startRequest = function(){
+        if(this._loadingState === 'pending'){
+            this._decodeAfterRequest = false;
+            this._requestImage(this._url);
+        }
+    };
+    const ImageManager = {
+      items: {},
+      queued: 0,
+      _generateCacheKey: (p, h) => `${p}:${h}`,
+    };
+    ImageManager._imageCache = { get: (k) => ImageManager.items[k] || null, add: (k, b) => { ImageManager.items[k] = b; } };
+    ImageManager._requestQueue = { enqueue: () => { ImageManager.queued++; }, raisePriority() {} };
+    ImageManager.requestNormalBitmap = function(path, hue){
+        var key = this._generateCacheKey(path, hue);
+        var bitmap = this._imageCache.get(key);
+        if(!bitmap){
+            bitmap = Bitmap.request(path);
+            bitmap.addLoadListener(function(){
+                bitmap.rotateHue(hue);
+            });
+            this._imageCache.add(key, bitmap);
+            this._requestQueue.enqueue(key, bitmap);
+        }else{
+            this._requestQueue.raisePriority(key);
+        }
+
+        return bitmap;
+    };
+    return { rt: { Bitmap, ImageManager, ResourceHandler }, loads, timers, errors, Bitmap, ImageManager };
+  };
+
+  const g = make();
+  assert.equal(mod.installMvRequestSkip(g.rt), true);
+  for (let i = 0; i < 400; i++) g.ImageManager.requestNormalBitmap(`img/pictures/${i}.png`, 0);
+  assert.equal(g.loads.length, 0, 'nothing is loaded ahead');
+  assert.equal(Object.keys(g.ImageManager.items).length, 0, 'and the cache stays small');
+  const held = g.ImageManager.requestNormalBitmap('img/faces/a.png', 30);
+  held.decode();
+  assert.deepEqual(g.loads, ['img/faces/a.png'], 'a requested picture still loads when it is needed');
+  held._onLoad();
+  assert.equal(held.isReady(), true);
+  assert.equal(held.hue, 30, 'with its hue');
+  assert.notEqual(g.ImageManager.requestNormalBitmap('img/faces/a.png', 30), held, 'a loaded one is not handed out again');
+  const own = g.Bitmap.request('img/x.png');
+  own.startRequest();
+  assert.equal(own._loadingState, 'purged');
+  own.decode();
+  assert.equal(g.loads.at(-1), 'img/x.png');
+
+  const keeps = make();
+  keeps.Bitmap.prototype._onLoad = function() { this._loadingState = 'requestCompleted'; };
+  assert.equal(mod.installMvRequestSkip(keeps.rt), false, 'a game that keeps finished requests is left alone');
+
+  const m = make();
+  mod.installMvMissingImages(m.rt, (p) => p === 'img/pictures/there.png' || p === 'img/pictures/enc.rpgmvp');
+  const gone = m.Bitmap.load('img/battlebacks2/gone.png');
+  let told = 0;
+  gone.addLoadListener(() => told++);
+  gone._loader();
+  assert.equal(gone.isReady(), true, 'a missing picture counts as loaded');
+  assert.deepEqual(gone.size, [1, 1]);
+  assert.equal(told, 1);
+  for (const url of ['img/pictures/there.png', 'img/pictures/enc.png', 'data/a.png']) {
+    const b = m.Bitmap.load(url);
+    for (let i = 0; i < 4; i++) b._loader();
+    assert.equal(b.isReady(), false);
+  }
+  assert.deepEqual(m.errors, ['img/pictures/there.png', 'stopped', 'img/pictures/enc.png', 'stopped', 'data/a.png', 'stopped'], 'other errors are reported as before');
+  console.log('[PASS] MV event pictures load when shown, missing pictures are empty (mv-image-requests.ts)');
+}
+
+// --- MZ: js/main.js `main` object (mz-main-object.ts), video frames (video-frame-skip.ts)
+{
+  const order = [];
+  const rt = { SceneManager: { run: (s) => order.push(s) }, Scene_Boot: 'boot' };
+  const obj = mod.installMainObject(rt);
+  assert.equal(obj.hooked(), false);
+  const old = rt.main.onEffekseerLoad;
+  rt.main.onEffekseerLoad = function() { order.push('plugin'); old.apply(this, arguments); };
+  assert.equal(obj.hooked(), true);
+  obj.start();
+  assert.deepEqual(order, ['plugin', 'boot'], 'a plugin hook runs before the game starts');
+  const mine = {};
+  mod.installMainObject({ main: mine });
+
+  let uploads = 0;
+  class Base { upload() { uploads++; return true; } }
+  const vrt = { PIXI: { resources: { BaseImageResource: Base } } };
+  assert.equal(mod.installVideoFrameSkip(vrt), true);
+  const res = new Base();
+  const video = { nativeVideo: {}, frameNumber: 1 };
+  res.source = video;
+  const base = { realWidth: 4, realHeight: 4 };
+  const tex = { width: 4, height: 4 };
+  const up = () => { const n = uploads; res.upload(null, base, tex); return uploads - n; };
+  assert.equal(up(), 1);
+  assert.equal(up(), 0, 'same frame: not uploaded again');
+  video.frameNumber = 2;
+  assert.equal(up(), 1);
+  video.nativeVideo = {};
+  assert.equal(up(), 1, 'another video');
+  tex.width = 5;
+  assert.equal(up(), 1, 'another size');
+  tex.width = 4;
+  assert.equal(res.upload(null, base, { width: 4, height: 4 }), true);
+  assert.equal(uploads, 5, 'another texture');
+  video.frameNumber = -1;
+  assert.equal(up() + up(), 2, 'unknown frame number: always');
+  res.source = {};
+  assert.equal(up() + up(), 2, 'pictures: always');
+  console.log('[PASS] MZ main object for plugins, only new video frames uploaded');
+}
+
+// --- MV memory cleanup: when (gc-policy.ts)
+{
+  const s = (o) => ({ now: 100000, lastGcAt: 60000, lastGcMs: 100, grownMiB: 0, imageMiB: 0, ...o });
+  assert.equal(mod.gcBetweenScenes(s({})), false);
+  assert.equal(mod.gcBetweenScenes(s({ lastGcAt: 50000 })), true, 'every 45 s');
+  assert.equal(mod.gcBetweenScenes(s({ imageMiB: 600 })), true);
+  assert.equal(mod.gcBetweenScenes(s({ grownMiB: 60 })), false);
+  assert.equal(mod.gcBetweenScenes(s({ grownMiB: 60, lastGcMs: 350 })), true, 'slow ones use every black moment');
+  assert.equal(mod.gcBetweenScenes(s({ grownMiB: 60, lastGcMs: 350, lastGcAt: 95000 })), false);
+  assert.equal(mod.gcDuringPlay(s({ grownMiB: 60 }), true), true);
+  assert.equal(mod.gcDuringPlay(s({ grownMiB: 60 }), false), false);
+  assert.equal(mod.gcDuringPlay(s({ grownMiB: 60, lastGcMs: 350 }), true), false, 'a slow one waits for the next map');
+  assert.equal(mod.gcDuringPlay(s({ grownMiB: 150, lastGcMs: 350 }), true), true);
+  assert.equal(mod.gcDuringPlay(s({ imageMiB: 1400 }), false), false, 'no stop in the middle of a scene');
+  assert.equal(mod.gcDuringPlay(s({ imageMiB: 2100, lastGcAt: 99000 }), false), true, 'before memory runs out: always');
+  assert.equal(mod.gcDuringPlay(s({ video: true }), true), true);
+  console.log('[PASS] MV memory cleanup between scenes (gc-policy.ts)');
+}
+
+// --- MZ: standing events and far sprites (still-events.ts); equality with the real scripts is checked separately
+{
+  assert.equal(mod.installStillEvents({ Game_Event: function () {} }), false, 'not the shipped functions: left alone');
+  assert.equal(mod.farSpriteCheck({ Sprite_Character: function () {}, Game_Event: function () {} }), null);
+  const table = { 'Sprite.update': 'function(){for(childofthis.children){if(child.update){child.update();}}}' };
+  function Sprite() {}
+  Sprite.prototype.update = function () { for (const child of this.children) { if (child.update) { child.update(); } } };
+  assert.deepEqual(mod.changedFunctions({ Sprite }, table), []);
+  Sprite.prototype.update = function () { this.other(); };
+  assert.deepEqual(mod.changedFunctions({ Sprite }, table), ['Sprite.update']);
+  Sprite.prototype.update.__drSameAsStock = true; // mz-compat's faster Sprite.update
+  assert.deepEqual(mod.changedFunctions({ Sprite }, table), []);
+  console.log('[PASS] MZ standing events: only with the shipped functions (still-events.ts)');
+}
+
+// --- MZ DCP_BattleUI: battle screen only redrawn when something changed (battle-ink.ts)
+{
+  let done = []; // what really reached the canvas
+  const ctx = { globalAlpha: 1, save() { done.push('ctx.save'); } };
+  class Bitmap {
+    constructor() {
+      Object.assign(this, { width: 1152, height: 648, fontFace: 'a', fontSize: 20, fontBold: false, fontItalic: false,
+        textColor: '#fff', outlineColor: '#000', outlineWidth: 0, _paintOpacity: 255 });
+    }
+    get context() { return ctx; }
+    get canvas() { return {}; }
+    clear() { done.push('clear'); }
+    fillRect(...a) { done.push(`fill ${a.join()}`); }
+    strokeRect(...a) { done.push(`stroke ${a.join()}`); }
+    drawText(t, ...a) { done.push(`text ${DCP._bypassDrawTextTr ? t : `${t}/${locale}`} ${this.fontSize} ${this.textColor} ${a.join()}`); }
+    measureTextWidth(t) { return this.context.globalAlpha * String(t).length * this.fontSize; }
+    blt(...a) { done.push(`blt ${a.join()}`); }
+  }
+  let locale = 'en';
+  const DCP = { _bypassDrawTextTr: false, locale: () => locale };
+  const game = { hp: 50, glow: false, blt: false, fail: false };
+  let sprites = 0;
+  class BattleView {
+    constructor() { this.ink = { bitmap: new Bitmap() }; }
+    drawBattle() {
+      const b = this.ink.bitmap;
+      sprites++;
+      b.clear();
+      b.fontSize = 16; b.textColor = game.hp < 20 ? 'red' : 'white';
+      b.drawText(`HP ${game.hp}`, 0, 0, b.measureTextWidth('HP'), 20, 'left');
+      DCP._bypassDrawTextTr = true;
+      b.drawText('Name', 0, 30, 100, 20);
+      DCP._bypassDrawTextTr = false;
+      const c = b.context; // taken in every frame, used only while a meter glows
+      if (game.glow) { c.save(); c.globalAlpha = 0.5; }
+      b.fillRect(0, 0, 5, 5, 'x');
+      if (game.blt) b.blt(1, 2);
+      b.fontSize = 11;
+      if (game.fail) throw new Error('plugin');
+    }
+  }
+  class Scene_Map {
+    constructor() { this._dcpBattleView = new BattleView(); }
+    update() { this._dcpBattleView.drawBattle(); }
+  }
+  const logs = [];
+  assert.equal(mod.installBattleInkSkip({ Scene_Map }, () => {}), false, 'other games are left alone');
+  assert.ok(mod.installBattleInkSkip({ Scene_Map, DCP, DCPNative: {}, DCPMapUI: {} }, (m) => logs.push(m)));
+  const scene = new Scene_Map();
+  const b = scene._dcpBattleView.ink.bitmap;
+  const frame = () => { done = []; scene.update(); return done; };
+  const full = ['clear', 'text HP 50/en 16 white 0,0,32,20,left', 'text Name 16 white 0,30,100,20', 'fill 0,0,5,5,x'];
+  assert.deepEqual(frame(), full, 'the first frame is drawn, each text with its own font and translation state');
+  assert.equal(b.fontSize, 11, 'the bitmap keeps the settings the game made last');
+  assert.deepEqual(frame(), [], 'the same frame is not drawn again');
+  assert.equal(sprites, 2, 'the rest of drawBattle still runs');
+  assert.match(logs[0], /DCP_BattleUI: battle screen only redrawn/);
+  assert.deepEqual(Object.keys(Object.getOwnPropertyDescriptors(b)).filter((k) => /clear|Rect|Text$|context|canvas|Width$/.test(k)), ['outlineWidth'], 'nothing is left on the bitmap');
+  game.hp = 10;
+  assert.equal(frame()[1], 'text HP 10/en 16 red 0,0,32,20,left', 'a change is drawn at once');
+  assert.deepEqual(frame(), []);
+  locale = 'ko';
+  assert.equal(frame()[1], 'text HP 10/ko 16 red 0,0,32,20,left', 'another language is drawn');
+  game.glow = true;
+  for (let i = 0; i < 2; i++) {
+    ctx.globalAlpha = 1;
+    assert.deepEqual(frame().map((x) => x.split(' ')[0]), ['clear', 'text', 'text', 'ctx.save', 'fill'], 'canvas effects: drawn in every frame, in order');
+    assert.equal(ctx.globalAlpha, 0.5, 'and on the real canvas');
+  }
+  ctx.globalAlpha = 1;
+  game.glow = false;
+  assert.equal(frame().length, 4, 'drawn once after the effect');
+  assert.deepEqual(frame(), []);
+  game.blt = true;
+  assert.deepEqual(frame().slice(-1), ['blt 1,2']);
+  assert.equal(frame().length, 5, 'pictures are not compared: always drawn');
+  game.blt = false;
+  frame();
+  game.fail = true;
+  assert.throws(() => frame(), /plugin/);
+  assert.ok(!Object.hasOwn(b, 'clear') && !Object.hasOwn(b, 'context'), 'an error in the plugin leaves the bitmap usable');
+  game.fail = false;
+  assert.equal(frame().length, 4, 'and the next frame is drawn');
+  const ownClear = () => { done.push('own clear'); };
+  b.clear = ownClear;
+  game.hp = 30;
+  assert.equal(frame()[0], 'own clear', "a bitmap's own method is used");
+  frame();
+  assert.equal(b.clear, ownClear, 'and kept');
+  delete b.clear;
+  let drawn = 0;
+  for (let i = 0; i < mod.REDRAW_EVERY + 1; i++) drawn += frame().length ? 1 : 0;
+  assert.equal(drawn, 1, 'drawn anyway once in a while');
+  console.log('[PASS] MZ DCP_BattleUI battle screen redraw skip (battle-ink.ts)');
+}
+
+// --- MV SRD_BattleStatusCustomizer: boxes only redrawn when something in them changed (status-ink.ts)
+{
+  // A small canvas of cells: what is painted last wins, so a wrong partial redraw shows.
+  class Bitmap {
+    constructor() {
+      Object.assign(this, { width: 40, height: 30, fontFace: 'a', fontSize: 4, fontItalic: false, textColor: '#fff',
+        outlineColor: '#000', outlineWidth: 0, paintOpacity: 255, cells: new Map(), calls: 0 });
+    }
+    get context() { return this; }
+    put(x, y, w, h, v) { this.calls++; for (let i = x; i < x + w; i++) for (let j = y; j < y + h; j++) this.cells.set(`${i},${j}`, `${v}@${this.paintOpacity}`); }
+    clear() { this.calls++; this.cells.clear(); }
+    fillRect(x, y, w, h, c) { this.put(x, y, w, h, c); }
+    gradientFillRect(x, y, w, h, a, c) { for (let i = 0; i < w; i++) this.put(x + i, y, 1, h, `${a}${c}${(i / w).toFixed(3)}`); }
+    drawText(t, x, y, w, lh) { if (t !== undefined) this.put(x, y + 1, String(t).length, lh - 2, `${t}${this.fontFace}${this.textColor}`); }
+    blt(s, sx, sy, sw, sh, x, y) { if (s.isReady()) this.put(x, y, sw, sh, `${s._url}${sx}`); }
+  }
+  const picture = (url) => ({ _url: url, ready: true, width: 99, isReady() { return this.ready; } });
+  const face = picture('face'), icons = picture('icons');
+  const make = (over = {}) => {
+    function Window_BattleStatusUpgrade() { this.contents = new Bitmap(); this._actor = { hp: 90, atb: 5, face: 0, icons: [] }; }
+    Window_BattleStatusUpgrade.prototype.refresh = function() {
+      this.contents.clear();
+      this._checkForRefresh = [];
+      if(this._actor) this.drawItem();
+    };
+    Window_BattleStatusUpgrade.prototype.drawItem = function() {
+      const c = this.contents, a = this._actor;
+      c.blt(face, a.face, 0, 14, 14, 2, 0);
+      c.fillRect(0, 15, 40, 6, '#000000');
+      c.fontFace = 'g'; c.textColor = a.hp < 20 ? 'red' : '#fff';
+      c.drawText(a.hp, 2, 14, 10, 6);
+      c.fillRect(0, 22, 40, 6, '#000000');
+      c.fillRect(1, 23, 38, 4, over.back ?? '#111111');
+      if (a.atb) c.gradientFillRect(1, 23, a.atb, 4, 'x', 'y');
+      c.drawText(undefined, 1, 23, 10, 6);
+      a.icons.forEach((n, i) => c.blt(icons, n, 0, 3, 3, 4 + i * 4, over.iconY ?? 8));
+      if (a.glow) c.context.put(0, 0, 1, 1, 'glow');
+    };
+    Object.assign(Bitmap.prototype, { drawText: over.drawText ?? Bitmap.prototype.drawText });
+    const rt = { Window_BattleStatusUpgrade }, logs = [];
+    const plain = new Window_BattleStatusUpgrade(), plainRefresh = Window_BattleStatusUpgrade.prototype.refresh;
+    const ok = mod.installStatusInk(rt, (m) => logs.push(m));
+    const win = new Window_BattleStatusUpgrade();
+    const tick = (change = {}) => {
+      Object.assign(win._actor, change); Object.assign(plain._actor, change);
+      const n = win.contents.calls;
+      win.refresh(); plainRefresh.call(plain);
+      assert.deepEqual([...win.contents.cells].sort(), [...plain.contents.cells].sort(), JSON.stringify(change));
+      assert.ok(!Object.hasOwn(win.contents, 'drawText') && !Object.hasOwn(win.contents, 'context'), 'bitmap left as it was');
+      return win.contents.calls - n;
+    };
+    return { ok, tick, win, logs, rt };
+  };
+  const st = mod.statusInkStats;
+  const reset = () => { st.full = st.partial = st.skipped = st.direct = 0; };
+  let g = make();
+  assert.equal(g.ok, true);
+  assert.equal(mod.installStatusInk(g.rt), false, 'only once');
+  reset();
+  assert.ok(g.tick() > 5);
+  assert.equal(g.tick(), 0, 'the same: nothing drawn');
+  assert.equal(g.tick({ atb: 6 }), 7, 'longer bar: background and bar only');
+  g.tick({ atb: 3 });
+  assert.deepEqual([st.full, st.partial, st.skipped], [1, 2, 1], 'shorter bar too');
+  for (const c of [{ hp: 80 }, { hp: 10 }, { face: 14 }, { icons: [1] }, { icons: [1, 2] }, { icons: [] }, { atb: 0 }, { atb: 9 }]) g.tick(c);
+  assert.equal(st.partial, 2, 'anything else is drawn in full');
+  assert.equal(st.full, 9);
+  face.ready = false; g.tick(); face.ready = true; g.tick();
+  assert.equal(st.full, 11, 'a picture that arrives is drawn');
+  g.tick({ glow: true }); assert.equal(st.direct, 1); g.tick({ glow: false }); g.tick();
+  reset();
+  for (let i = 0; i <= mod.STATUS_REDRAW_EVERY; i++) g.tick();
+  assert.equal(st.full, 1, 'redrawn now and then anyway');
+  // an icon on the bar, or a background that lets things through: no partial redraw
+  for (const over of [{ iconY: 22 }, { back: 'rgba(0,0,0,0.5)' }]) {
+    g = make(over); reset();
+    g.tick({ icons: [1], atb: 5 }); g.tick({ atb: 8 });
+    // the outer background still covers the bar in the second case, but it is not the one right below
+    assert.equal(st.partial, 0);
+  }
+  // drawText that changes the font: texts after it would be measured with the wrong one, so it is switched off
+  const text = Bitmap.prototype.drawText;
+  g = make({ drawText(...a) { this.fontFace = 'lang'; text.apply(this, a); } });
+  const n = st.full;
+  g.tick(); g.tick(); g.tick();
+  assert.ok(st.full <= n + 1 && /in full every time/.test(g.logs[0]));
+  Bitmap.prototype.drawText = text;
+  // another version of the plugin stays as it is
+  const other = { Window_BattleStatusUpgrade: function() {} };
+  other.Window_BattleStatusUpgrade.prototype.refresh = function() { this.contents.clear(); this.drawItem(); };
+  assert.equal(mod.installStatusInk(other), false);
+  assert.ok(readFileSync(join(loaderDir, 'src/main.ts'), 'utf8').includes('installStatusInk(runtime, log)'));
+  // the status window that is not on the screen
+  const seen = [];
+  const hid = { SRD: { BattleStatusCustomizer: { statusVisible: false } }, Window_BattleStatus: class { redrawATB() { seen.push(this.n); } } };
+  assert.equal(mod.installHiddenStatusSkip(hid), true);
+  const w1 = Object.assign(new hid.Window_BattleStatus(), { n: 1, parent: null }), w2 = Object.assign(new hid.Window_BattleStatus(), { n: 2, parent: {} });
+  w1.redrawATB(); w2.redrawATB();
+  assert.deepEqual(seen, [2]);
+  assert.equal(mod.installHiddenStatusSkip({ Window_BattleStatus: class { redrawATB() {} } }), false, 'only with that plugin');
+  // text colors
+  let reads = 0, tone = 'a';
+  function Window_Base() {}
+  Window_Base.prototype.textColor = function(n) {
+    var px = 96 + (n % 8) * 12 + 6;
+    var py = 144 + Math.floor(n / 8) * 12 + 6;
+    return this.windowskin.getPixel(px, py);
+  };
+  assert.equal(mod.installTextColorCache({ Window_Base }), true);
+  const skin = { _url: 'img/system/Window.png', ready: false, isReady() { return this.ready; }, _setDirty() {}, getPixel(x, y) { reads++; return `${tone}${x},${y}`; } };
+  const wb = Object.assign(new Window_Base(), { windowskin: skin });
+  wb.textColor(1); wb.textColor(1); assert.equal(reads, 2, 'not kept while the picture loads');
+  skin.ready = true;
+  assert.equal(wb.textColor(9), 'a114,162'); wb.textColor(9); wb.textColor(0); assert.equal(reads, 4);
+  tone = 'b'; skin._setDirty(); assert.equal(wb.textColor(9), 'b114,162', 'picture changed');
+  // drawing from a canvas nothing was drawn on must erase with 'copy' / 'destination-in' (white box around flashing enemies)
+  const patch = readFileSync(join(loaderDir, '../nxjs-switch2/patch-nxjs-exit.py'), 'utf8');
+  assert.ok(/\[switch2-blank-source\]/.test(patch) && /SkBlendMode::kDstIn/.test(patch) && /memset\(dst->data, 0/.test(patch));
+  console.log('[PASS] MV battle status boxes only redrawn when they changed (status-ink.ts)');
+}
+
 // --- HalfMove spatial table in event-lookup.ts
 {
   function _Game_CharacterBase_pos(x, y) { return this._x === x && this._y === y; }
@@ -8929,6 +9407,502 @@ console.log('[PASS] Hearts the Switch font lacks are drawn as ♥');
   assert.equal(mod.installMapGenPickelSkip({ ...rt, Game_MapGenerator: H }), false, 'changed pickel: left alone');
   for (const k of ['$dataMap', '$gamePlayer', '$gameMap', 'Imported']) delete globalThis[k];
   console.log('[PASS] SAN_MapGenerator pickaxe skips the unchanged-map rebuild (map-gen-skip.ts)');
+}
+
+// --- off-screen sprites (sprite-cull.ts)
+{
+  const mkPixi = (render) => {
+    function Sprite() {}
+    Sprite.prototype.calculateVertices = function () { this.calc = (this.calc || 0) + 1; };
+    Sprite.prototype._render = render;
+    return { Sprite };
+  };
+  const stock = function (renderer) {
+    this.calculateVertices();
+    renderer.batch.setObjectRenderer(renderer.plugins[this.pluginName]);
+    renderer.plugins[this.pluginName].render(this);
+  };
+  const named = function _render(renderer) {
+    this.calculateVertices();
+    renderer.batch.setObjectRenderer(renderer.plugins[this.pluginName]);
+    renderer.plugins[this.pluginName].render(this);
+  };
+  assert.equal(mod.installSpriteCulling(mkPixi(named)), true, 'PIXI 5.2.4 names the function');
+  assert.equal(mod.installSpriteCulling(mkPixi(function (r) { stock.call(this, r); this.extra = 1; })), false, "a plugin's _render is kept");
+  const PIXI = mkPixi(stock);
+  const logs = [];
+  assert.equal(mod.installSpriteCulling(PIXI, (m) => logs.push(m)), true);
+  assert.equal(mod.installSpriteCulling(PIXI), false, 'only once');
+  const drawn = [];
+  const plugin = { render: (s) => drawn.push(s) };
+  const renderer = {
+    CONTEXT_UID: 1, batch: { setObjectRenderer() {} }, plugins: { batch: plugin, custom: plugin }, projection: { transform: null },
+    renderTexture: { sourceFrame: { x: 0, y: 0, width: 800, height: 600 } }, textureGC: { count: 77 },
+  };
+  const quad = (x, y, w = 48, h = 48) => [x, y, x + w, y, x + w, y + h, x, y + h];
+  const draws = (v, opts = {}) => {
+    const sp = new PIXI.Sprite();
+    sp.pluginName = opts.plugin ?? 'batch';
+    sp.vertexData = v;
+    const base = { dirtyId: 3, touched: 0, _glTextures: opts.fresh ? {} : { 1: { dirtyId: opts.dirty ? 2 : 3 } } };
+    sp._texture = { baseTexture: base };
+    renderer.projection.transform = opts.transform ?? null;
+    drawn.length = 0;
+    sp._render(renderer);
+    assert.equal(sp.calc, 1, 'corners are always calculated');
+    if (!drawn.length) assert.equal(base.touched, 77, 'a skipped texture must stay loaded');
+    return drawn.length === 1;
+  };
+  assert.equal(draws(quad(100, 100)), true);
+  for (const v of [quad(-60, 100), quad(900, 100), quad(100, -60), quad(100, 700)]) assert.equal(draws(v), false, 'beyond one edge');
+  for (const v of [quad(-47, 100), quad(799, 100), quad(100, -47), quad(100, 599)]) assert.equal(draws(v), true, 'partly visible');
+  assert.equal(draws(quad(-50, -50, 2000, 2000)), true, 'larger than the screen');
+  assert.equal(draws([-100, 300, 400, -200, 900, 300, 400, 800]), true, 'turned, all corners outside');
+  assert.equal(draws(quad(NaN, NaN)), true);
+  assert.equal(draws(quad(900, 100), { fresh: true }), true, 'not uploaded yet');
+  assert.equal(draws(quad(900, 100), { dirty: true }), true, 'changed picture');
+  assert.equal(draws(quad(900, 100), { transform: {} }), true, 'moved on the chip');
+  assert.equal(draws(quad(900, 100), { plugin: 'custom' }), true, "a plugin's renderer");
+  renderer.renderTexture.sourceFrame = { x: 850, y: 0, width: 100, height: 200 };
+  assert.equal(draws(quad(900, 100)), true, 'the area of a filter counts, not the screen');
+  assert.equal(logs.length, 1);
+  console.log('[PASS] off-screen sprites are not drawn (sprite-cull.ts)');
+}
+
+// --- starting events without copying the event list (event-lookup.ts), MV and MZ source
+for (const kind of ['MV', 'MZ']) {
+  const mk = () => {
+    class Game_Event {
+      constructor(id) { this._eventId = id; this._starting = false; this.n = 0; }
+      eventId() { return this._eventId; }
+      list() { return [`list${this._eventId}`]; }
+      update() { this.n++; }
+    }
+    Game_Event.prototype.isStarting = function () { return this._starting; };
+    Game_Event.prototype.clearStartingFlag = function () { this._starting = false; };
+    function Game_Map() { this._events = [null, new Game_Event(1), null, new Game_Event(3), new Game_Event(4)]; this._commonEvents = [{ n: 0, update() { this.n++; } }]; this.set = []; this._interpreter = { setup: (l, i) => this.set.push([l[0], i]) }; }
+    const P = Game_Map.prototype;
+    P.events = function () { return this._events.filter((event) => !!event); };
+    if (kind === 'MZ') {
+      P.updateEvents = function () {
+        for (const event of this.events()) {
+          event.update();
+        }
+        for (const commonEvent of this._commonEvents) {
+          commonEvent.update();
+        }
+      };
+      P.isAnyEventStarting = function () { return this.events().some(event => event.isStarting()); };
+      P.setupStartingMapEvent = function () {
+        for (const event of this.events()) {
+          if (event.isStarting()) {
+            event.clearStartingFlag();
+            this._interpreter.setup(event.list(), event.eventId());
+            return true;
+          }
+        }
+        return false;
+      };
+    } else {
+      P.updateEvents = function () { this.events().forEach(function (event) { event.update(); }); this._commonEvents.forEach(function (event) { event.update(); }); };
+      P.isAnyEventStarting = function () {
+        return this.events().some(function (event) {
+          return event.isStarting();
+        });
+      };
+      P.setupStartingMapEvent = function () {
+        var events = this.events();
+        for (var i = 0; i < events.length; i++) {
+          var event = events[i];
+          if (event.isStarting()) {
+            event.clearStartingFlag();
+            this._interpreter.setup(event.list(), event.eventId());
+            return true;
+          }
+        }
+        return false;
+      };
+    }
+    return { Graphics: { frameCount: 1 }, Game_Event, Game_Map, Game_CharacterBase: function () {} };
+  };
+  const rt = mk();
+  const done = mod.installFastEventLookup(rt);
+  for (const f of ['updateEvents', 'isAnyEventStarting', 'setupStartingMapEvent']) assert.ok(done.includes(f), `${kind} ${f}: ${done}`);
+  const m = new rt.Game_Map();
+  assert.equal(m.isAnyEventStarting(), false);
+  assert.equal(m.setupStartingMapEvent(), false);
+  m._events[4]._starting = true; m._events[3]._starting = true;
+  assert.equal(m.isAnyEventStarting(), true);
+  assert.equal(m.setupStartingMapEvent(), true);
+  assert.deepEqual([m.set, m._events[3]._starting, m._events[4]._starting], [[['list3', 3]], false, true], 'the first one in order');
+  m._events[4]._starting = false;
+  m._events[1].isStarting = () => true; // one event with its own rule
+  assert.equal(m.isAnyEventStarting(), true);
+  m.updateEvents();
+  assert.deepEqual([m._events[1].n, m._events[4].n, m._commonEvents[0].n], [1, 1, 1]);
+  // a plugin's own isStarting for all events
+  const pl = mk();
+  pl.Game_Event.prototype.isStarting = function () { return this._starting || this.forced; };
+  mod.installFastEventLookup(pl);
+  const pm = new pl.Game_Map();
+  assert.equal(pm.isAnyEventStarting(), false);
+  pm._events[3].forced = true;
+  assert.equal(pm.isAnyEventStarting(), true, "the plugin's rule must count");
+  // a plugin's wrapper around the map function stays
+  const wr = mk();
+  const inner = wr.Game_Map.prototype.isAnyEventStarting;
+  wr.Game_Map.prototype.isAnyEventStarting = function () { return inner.call(this) || this.busy; };
+  assert.ok(!mod.installFastEventLookup(wr).includes('isAnyEventStarting'));
+  if (kind === 'MZ') console.log('[PASS] starting events without copying the list');
+}
+
+// --- Node / NW.js functions games call (node-compat.ts)
+{
+  const g = 'sdmc:/games/G';
+  const sw = createMockSwitch({ [`${g}/www/data/a.json`]: '{}', [`${g}/package.json`]: '{"version":"1.2"}', [`${g}/www/tmp/x/1.txt`]: 'one', [`${g}/www/save/file1.rpgsave`]: 'save', 'sdmc:/games/G 2/www/data/a.json': 'other' });
+  const st0 = sw.statSync;
+  sw.statSync = (p) => { const s = st0(p); return s && { ...s, mtime: 1700000000, atime: 1700000001, ctime: 1600000000 }; };
+  let appended = 0;
+  const env = {};
+  mod.installNodeCompat(env, sw, `${g}/www`, `${g}/www/save`, undefined, g);
+  const fs2 = env.require('fs');
+  const path2 = env.require('path');
+  const st = fs2.statSync('data/a.json');
+  assert.equal(st.mtime.getTime(), 1700000000000);
+  assert.deepEqual([st.mtimeMs, st.ctimeMs], [1700000000000, 1600000000000]);
+  assert.equal(fs2.statSync('data/none.json', { throwIfNoEntry: false }), undefined);
+  assert.throws(() => fs2.statSync('data/none.json'), /ENOENT/);
+  const viaCb = await new Promise((r) => fs2.stat('data/a.json', { bigint: false }, (e, s) => r([e, s.mtimeMs])));
+  assert.deepEqual(viaCb, [null, 1700000000000]);
+
+  fs2.appendFileSync('data/log.txt', 'a'); fs2.appendFileSync('data/log.txt', 'b');
+  sw.appendFileSync = (p, d) => { appended++; const o = new Uint8Array(sw.readFileSync(p) ?? 0); const n = new Uint8Array(o.length + d.byteLength); n.set(o); n.set(new Uint8Array(d), o.length); sw.writeFileSync(p, n.buffer); };
+  fs2.appendFileSync('data/log.txt', 'c');
+  assert.deepEqual([fs2.readFileSync('data/log.txt', 'utf8'), appended], ['abc', 1]);
+  await fs2.promises.copyFile('data/log.txt', 'data/log2.txt');
+  assert.equal(await new Promise((r) => fs2.copyFile('data/log.txt', 'data/log3.txt', r)), null);
+  assert.equal(fs2.readFileSync('data/log3.txt', 'utf8'), 'abc');
+  assert.equal((await new Promise((r) => fs2.copyFile('data/none', 'data/n2', r))).code, 'ENOENT');
+
+  // files by number
+  if (!fs2.existsSync('marker')) fs2.openSync('marker', 'w'); // an event script does this (YARISUTEMESUBUTA)
+  assert.equal(fs2.existsSync('marker'), true);
+  assert.equal(fs2.readFileSync('marker', 'utf8'), '');
+  const fd = fs2.openSync('data/fd.txt', 'w+');
+  assert.equal(fs2.writeSync(fd, 'hello '), 6);
+  assert.equal(fs2.writeSync(fd, new Uint8Array([120, 119, 111, 114, 108, 100, 120]), 1, 5), 5);
+  fs2.writeSync(fd, 'J', 0);
+  const got = new Uint8Array(8);
+  assert.equal(fs2.readSync(fd, got, 1, 5, 0), 5);
+  assert.equal(String.fromCharCode(...got.subarray(1, 6)), 'Jello');
+  assert.equal(fs2.fstatSync(fd).isFile(), true);
+  fs2.closeSync(fd);
+  assert.throws(() => fs2.closeSync(fd), /EBADF/);
+  assert.equal(fs2.readFileSync('data/fd.txt', 'utf8'), 'Jello world');
+  const more = fs2.openSync('data/fd.txt', 'a');
+  fs2.writeSync(more, '!');
+  assert.throws(() => fs2.readSync(more, got), /EBADF/);
+  fs2.closeSync(more);
+  assert.equal(fs2.readFileSync('data/fd.txt', 'utf8'), 'Jello world!');
+  assert.throws(() => fs2.openSync('data/none.txt', 'r'), /ENOENT/);
+  assert.throws(() => fs2.openSync('data/fd.txt', 'wx'), /EEXIST/);
+  const ro = await new Promise((r) => fs2.open('data/fd.txt', 'r', (e, n) => r([e, n])));
+  assert.equal(ro[0], null);
+  assert.throws(() => fs2.writeSync(ro[1], 'x'), /EBADF/);
+  assert.equal(await new Promise((r) => fs2.close(ro[1], r)), null);
+
+  // deleting: guarded
+  assert.throws(() => fs2.rmSync(`${g}/www/tmp`), /EISDIR/);
+  assert.throws(() => fs2.rmdirSync(`${g}/www/tmp`), /ENOTEMPTY/);
+  for (const p of [g, `${g}/www`, `${g}/www/save`]) assert.throws(() => fs2.rmSync(p, { recursive: true, force: true }), /EPERM/, p);
+  assert.ok(st0(`${g}/www/data/a.json`));
+  assert.throws(() => fs2.rmSync('data/none.json'), /ENOENT/);
+  fs2.rmSync('data/none.json', { force: true });
+  fs2.rmSync("data/log3.txt");
+  assert.equal(fs2.existsSync('data/log3.txt'), false);
+  // another game whose folder name starts the same is out of reach
+  fs2.writeFileSync('sdmc:/games/G 2/www/data/a.json', 'changed');
+  assert.equal(new TextDecoder().decode(sw.readFileSync('sdmc:/games/G 2/www/data/a.json')), 'other');
+
+  assert.equal(path2.resolve('data', '../x'), `${g}/x`);
+  assert.equal(path2.resolve('sdmc:/a/b', 'c'), 'sdmc:/a/b/c');
+  assert.equal(path2.resolve('sdmc:/a', 'sdmc:/b/c'), 'sdmc:/b/c');
+
+  const cp = env.require('child_process');
+  assert.deepEqual(await new Promise((r) => cp.exec('x', { cwd: '.' }, (...a) => r(a))), [null, '', '']);
+  cp.exec('x').on('exit', () => {});
+  const gui = env.require('nw.gui');
+  const win = gui.Window.get();
+  win.on('close', () => {}); win.maximize(); win.resizeBy(1, 1); win.setMinimumSize(1, 1); win.removeAllListeners();
+  gui.App.registerGlobalHotKey(new gui.Shortcut({ key: 'F4' }));
+  assert.equal(gui.App.manifest.version, '1.2');
+  env.process.on('uncaughtException', () => {});
+  assert.ok(env.process.uptime() >= 0);
+  fs2.watch('data', () => {}).close();
+  console.log('[PASS] Node / NW.js functions: file times, append, copy, guarded delete, path.resolve, window, exec');
+}
+
+// --- MZ: the event shortcuts also work behind the per-frame events() cache of mz-compat.ts
+{
+  class Game_Event { constructor() { this._starting = false; } }
+  Game_Event.prototype.isStarting = function () { return this._starting; };
+  const mk = (stock) => {
+    function Game_Map() { this._events = [null, new Game_Event()]; }
+    Game_Map.prototype.events = function () { cached++; return this._events.filter((e) => !!e); };
+    Game_Map.prototype.events.__drStockEvents = stock;
+    Game_Map.prototype.isAnyEventStarting = function () { return this.events().some(event => event.isStarting()); };
+    return { Game_Map, Game_Event, Game_CharacterBase: function () {} };
+  };
+  let cached = 0;
+  const rt = mk(true);
+  const cache = rt.Game_Map.prototype.events;
+  const done = mod.installFastEventLookup(rt);
+  assert.ok(done.includes('isAnyEventStarting') && !done.includes('events'), String(done));
+  assert.equal(rt.Game_Map.prototype.events, cache, 'the cache stays');
+  const m = new rt.Game_Map();
+  assert.equal(m.isAnyEventStarting(), false);
+  m._events[1]._starting = true;
+  assert.equal(m.isAnyEventStarting(), true);
+  assert.equal(cached, 0);
+  assert.ok(!mod.installFastEventLookup(mk(false)).includes('isAnyEventStarting'), "a plugin's events() behind the cache");
+  console.log('[PASS] MZ event shortcuts behind the events() cache');
+}
+
+// --- VisuMZ MessageCore: a picture's text window only when it has text (visu-picture-text.ts)
+{
+  const mk = () => new Function(`
+    let made = 0; const _0xdec = 1;
+    class Window_Base { constructor() { made++; this.drawn = []; } }
+    class Sprite_Picture { constructor(id) { this._pictureId = id; this.visible = true; this.kids = []; } addChildAt(c) { this.kids.unshift(c); } }
+    class Game_Screen { realPictureId(id) { return id; } }
+    const P = Sprite_Picture.prototype, S = Game_Screen.prototype, rt = { Sprite_Picture, Game_Screen, made: () => made };
+    P.createPictureText = function(){const _0x1=_0xdec;if(this._pictureTextWindow)return;this._pictureTextWindow=new Window_Base(),this.addChildAt({},0);};
+    P.updatePictureText = function(){const _0x2=_0xdec;if(!this.visible)return;this.drawPictureText();};
+    P.resizePictureText = function(){const _0x3=_0xdec;};
+    P.anchorPictureText = function(){const _0x4=_0xdec;};
+    P.attachPictureText = function(){const _0x5=_0xdec;};
+    P.anyPictureTextChanges = function(){const _0x6=_0xdec;return rt.$gameScreen.needsPictureTextRefresh(this._pictureId);};
+    P.drawPictureText = function(){const _0x7=_0xdec;if(!this._pictureTextWindow||!this.anyPictureTextChanges())return;rt.$gameScreen.clearPictureTextRefresh(this._pictureId);this._pictureTextWindow.drawn.push(rt.$gameScreen.getPictureText(this._pictureId,'up'));};
+    P.update = function(){this.createPictureText();this.updatePictureText();};
+    S.getPictureTextData = function(_0xa){const _0x8=_0xdec;this._pictureText=this._pictureText||[];return this._pictureText[_0xa]=this._pictureText[_0xa]||{};};
+    S.getPictureText = function(_0xa,_0xb){const _0x9=_0xdec;return this.getPictureTextData(_0xa)[_0xb]||'';};
+    S.setPictureText = function(_0xa,_0xb,_0xc){const _0xd=_0xdec;this.getPictureTextData(_0xa)[_0xc]=_0xb;this._pictureTextRefresh.push(_0xa);};
+    S.needsPictureTextRefresh = function(_0xa){const _0xe=_0xdec;return this._pictureTextRefresh.includes(_0xa);};
+    S.clearPictureTextRefresh = function(_0xa){const _0xf=_0xdec;this._pictureTextRefresh=this._pictureTextRefresh.filter((x)=>x!==_0xa);};
+    rt.$gameScreen = new Game_Screen(); rt.$gameScreen._pictureTextRefresh = [];
+    return rt;`)();
+  const rt = mk();
+  assert.equal(mod.installLazyPictureText(rt), true);
+  assert.equal(mod.installLazyPictureText(rt), false, 'only once');
+  const a = new rt.Sprite_Picture(1), b = new rt.Sprite_Picture(2);
+  a.update(); b.update();
+  assert.equal(rt.made(), 0, 'no text, no window');
+  rt.$gameScreen._pictureTextRefresh.push(1); // erasePicture asks for a redraw
+  a.visible = false; a.update();
+  assert.deepEqual(rt.$gameScreen._pictureTextRefresh, [1], 'kept while hidden, like the plugin');
+  a.visible = true; a.update();
+  assert.deepEqual(rt.$gameScreen._pictureTextRefresh, [], 'the saved list does not grow');
+  rt.$gameScreen.setPictureText(2, 'Hello', 'up');
+  a.update(); b.update(); b.update();
+  assert.deepEqual([rt.made(), b._pictureTextWindow.drawn, a._pictureTextWindow, b.kids.length], [1, ['Hello'], undefined, 1], 'made and drawn in the same frame');
+  const pl = mk(); // another plugin replaced one of the functions
+  pl.Sprite_Picture.prototype.drawPictureText = function () { this._pictureTextWindow.drawn.push(1); };
+  assert.equal(mod.installLazyPictureText(pl), false);
+  assert.equal(mod.installLazyPictureText({ Sprite_Picture: class {}, Game_Screen: class {} }), false, 'game without MessageCore');
+  console.log('[PASS] VisuMZ MessageCore picture text windows on demand');
+}
+
+// --- scene probe of the advanced log (scene-probe.ts)
+{
+  let t = 0;
+  const logs = [];
+  class Window_A { make() { t += 60; } }
+  class Scene_Map { constructor() { this.s = false; } isStarted() { return this.s; } create() { t += 40; for (let i = 0; i < 3; i++) new Window_A().make(); return 'ok'; } update() { t += 20; } boom() { throw new Error('x'); } }
+  const rt = { Window_A, Scene_Map, SceneManager: { _scene: new Scene_Map(), _nextScene: null } };
+  const before = [Scene_Map.prototype.create, Window_A.prototype.make];
+  const probe = mod.createSceneProbe(rt, (m) => logs.push(m), () => t);
+  const scene = rt.SceneManager._scene;
+  assert.equal(probe.run(() => scene.create()), 'ok');
+  assert.match(logs[0], /Scene_Map built in 220ms .*Scene_Map\.create=220\.0 Window_A\.make=180\.0x3/);
+  assert.match(logs[1], /own time: Window_A\.make=180\.0x3 Scene_Map\.create=40\.0/);
+  assert.deepEqual([Scene_Map.prototype.create, Window_A.prototype.make], before, 'nothing stays wrapped');
+  assert.throws(() => probe.run(() => scene.boom()), /x/);
+  logs.length = 0;
+  rt.SceneManager._scene = new Scene_Map();
+  probe.run(() => rt.SceneManager._scene.create());
+  assert.equal(logs.length, 0, 'every second scene runs unmeasured');
+  rt.SceneManager._scene = scene;
+  scene.s = true; logs.length = 0;
+  probe.run(() => scene.update());
+  assert.equal(logs.length, 0, 'normal frames are not measured');
+  probe.armFrames(1);
+  probe.run(() => scene.update()); probe.run(() => scene.update());
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /frame of Scene_Map took 20ms .*Scene_Map\.update=20\.0/);
+  console.log('[PASS] scene probe (advanced log)');
+}
+
+// --- The pointer over the black bars: the bars are cleaned (overlay.ts)
+{
+  const vp = { x: 240, y: 0, w: 1440, h: 1080 };
+  assert.equal(mod.pointerLeavesPicture(900, 500, 1.5, vp), false);
+  assert.equal(mod.pointerLeavesPicture(1678, 500, 1.5, vp), true, 'right bar');
+  assert.equal(mod.pointerLeavesPicture(240, 500, 1.5, vp), true, 'left bar (outline)');
+  // every pixel the arrow draws outside the picture is covered by the check
+  for (const [x, y] of [[1660, 500], [1661, 500], [241, 500], [900, 1049]]) {
+    const pts = []; let tx = 0, ty = 0, k = 1;
+    const c = { save() {}, restore() {}, setTransform() {}, translate(a, b) { tx = a; ty = b; }, scale(a) { k = a; }, beginPath() {}, closePath() {}, fill() {}, stroke() {},
+      moveTo(a, b) { pts.push([tx + a * k, ty + b * k]); }, lineTo(a, b) { pts.push([tx + a * k, ty + b * k]); } };
+    mod.drawPointerArrow(c, x, y, 1.5);
+    const r = 0.7 * 1.5;
+    const out = pts.some(([a, b]) => a - r < vp.x || a + r > vp.x + vp.w || b - r < vp.y || b + r > vp.y + vp.h);
+    if (out) assert.equal(mod.pointerLeavesPicture(x, y, 1.5, vp), true, `${x},${y}`);
+  }
+  const src = readFileSync(new URL('../src/overlay.ts', import.meta.url), 'utf8');
+  assert.ok(/pointerLeavesPicture\(px, py, ui, vp\)\) host\.markLetterboxDirty\(\)/.test(src));
+  assert.ok(/menu\.hudMode\(\) !== 'off'\)\) host\.markLetterboxDirty\(\)/.test(src), 'performance display');
+  console.log('[PASS] The mouse pointer and the performance display leave nothing behind on the black bars');
+}
+
+// --- OrangeMouseData gets the stick mouse's position and buttons (stick-mouse.ts)
+{
+  const saved = { O: globalThis.OrangeMouseData, G: globalThis.Graphics };
+  const seen = [];
+  globalThis.Graphics = { pageToCanvasX: (v) => Math.round((v - 240) / 1.5), pageToCanvasY: (v) => Math.round(v / 1.5) };
+  globalThis.OrangeMouseData = {
+    _onMouseMove(ev) { seen.push(['move', Graphics.pageToCanvasX(ev.pageX), Graphics.pageToCanvasY(ev.pageY)]); },
+    _onMouseDown(ev) { seen.push(['down', ev.button]); },
+    _onMouseUp(ev) { seen.push(['up', ev.button]); },
+  };
+  try {
+    const calls = [];
+    const TI = { _onMouseMove() { calls.push('move'); }, _onTrigger() { calls.push('trigger'); }, _onRelease() { calls.push('release'); }, _onCancel() {} };
+    const sm = { mode: 'right', x: 690, y: 344, left: false, right: false, hidden: false, precise: false, prevPressed: [] };
+    const pad = (on) => ({ axes: [0, 0, 0, 0], buttons: Array.from({ length: 24 }, () => ({ pressed: on })) });
+    mod.updateStickMouse(sm, pad(false), 960, 720, TI);
+    assert.deepEqual(seen, [], 'nothing changed: no events');
+    mod.updateStickMouse(sm, pad(true), 960, 720, TI);
+    assert.deepEqual(seen, [['move', 690, 344], ['down', 0], ['down', 2]]);
+    seen.length = 0;
+    mod.updateStickMouse(sm, pad(true), 960, 720, TI);
+    assert.deepEqual(seen, [], 'a held button is reported once');
+    mod.updateStickMouse(sm, pad(false), 960, 720, TI);
+    assert.deepEqual(seen, [['move', 690, 344], ['up', 0], ['up', 2]]);
+    assert.deepEqual(calls, ['move', 'trigger', 'move', 'release'], 'TouchInput still sees one click');
+    sm.left = true; seen.length = 0;
+    mod.releaseStickMouse(sm, TI);
+    assert.deepEqual(seen, [['up', 0]]);
+  } finally { globalThis.OrangeMouseData = saved.O; globalThis.Graphics = saved.G; }
+  console.log('[PASS] OrangeMouseData gets the pointer position and mouse buttons');
+}
+
+// --- MZ: a sprite kept in an actor does not stop the save (mz-json.ts)
+{
+  class DisplayObject { constructor() { this._events = Object.create(Object.create(null)); this.parent = this; } }
+  class Sprite extends DisplayObject {}
+  class Game_Actor { constructor() { this._hp = 5; this._stateHook = new Sprite(); } }
+  const JsonEx = {
+    maxDepth: 100,
+    stringify(object) { return JSON.stringify(this._encode(object, 0)); },
+    _encode: function (value, depth) {
+      if (depth >= this.maxDepth) { throw new Error("Object too deep"); }
+      const type = Object.prototype.toString.call(value);
+      if (type === "[object Object]" || type === "[object Array]") {
+        const constructorName = value.constructor.name;
+        if (constructorName !== "Object" && constructorName !== "Array") { value["@"] = constructorName; }
+        for (const key of Object.keys(value)) { value[key] = this._encode(value[key], depth + 1); }
+      }
+      return value;
+    },
+    _decode: (v) => v,
+  };
+  assert.throws(() => JsonEx.stringify({ a: new Game_Actor() }), 'the stock code cannot save it');
+  assert.equal(mod.installMzFastJsonEx({ JsonEx, PIXI: { DisplayObject } }, () => {}), true);
+  const actor = new Game_Actor(), hook = actor._stateHook;
+  assert.equal(JsonEx.stringify({ a: actor }), '{"a":{"_hp":5,"_stateHook":null,"@":"Game_Actor"}}');
+  assert.equal(actor._stateHook, hook, 'the running game keeps its sprite');
+  console.log('[PASS] MZ saves leave out sprites kept in game objects');
+}
+
+// --- MV: graphics buffers keep their size (mv-buffer-reuse.ts)
+{
+  const calls = [];
+  const gl = { bufferData: (t, d) => calls.push('new' + d.byteLength), bufferSubData: (t, o, d) => calls.push('sub' + d.byteLength) };
+  class GLBuffer { constructor() { this.gl = gl; this.type = 1; this.drawType = 2; this.data = new ArrayBuffer(0); } bind() { calls.push('bind'); } }
+  GLBuffer.prototype.upload = new Function(`return function(data, offset, dontBind)
+{
+	// todo - needed?
+	if(!dontBind) this.bind();
+	var gl = this.gl;
+	data = data || this.data;
+	offset = offset || 0;
+	if(this.data.byteLength >= data.byteLength)
+	{
+		gl.bufferSubData(this.type, offset, data);
+	}
+	else
+	{
+		gl.bufferData(this.type, data, this.drawType);
+	}
+	this.data = data;
+}`)();
+  const rt = { PIXI: { glCore: { GLBuffer } } };
+  assert.equal(mod.installMvBufferReuse(rt), true);
+  assert.equal(mod.installMvBufferReuse(rt), false, 'only once');
+  const b = new GLBuffer();
+  const small = new ArrayBuffer(80), big = new ArrayBuffer(640);
+  b.upload(big, 0, true); b.upload(small, 0, true); b.upload(big, 0, true); b.upload(); b.upload(new ArrayBuffer(1280), 0, true);
+  assert.deepEqual(calls, ['new640', 'sub80', 'sub640', 'bind', 'sub640', 'new1280']);
+  assert.equal(b.data.byteLength, 1280);
+  class Other { upload(d) { return d; } }
+  assert.equal(mod.installMvBufferReuse({ PIXI: { glCore: { GLBuffer: Other } } }), false, 'not the shipped code');
+  assert.equal(mod.installMvBufferReuse({ PIXI: {} }), false, 'PIXI v5');
+  console.log('[PASS] MV graphics buffers keep their size (mv-buffer-reuse.ts)');
+}
+
+// --- MZ: database files a plugin adds after the early load (mz-main.ts)
+{
+  const src = readFileSync(join(loaderDir, 'src', 'mz-main.ts'), 'utf8');
+  const at = src.indexOf('export function skipPreloadedDatabase');
+  const body = src.slice(at, src.indexOf('\n}\n', at) + 3).replace('export ', '')
+    .replace('(DM: any, files: Array<{ name: string; src: string }>): void', '(DM, files)')
+    .replace('(this: any)', '()').replace(' as Array<{ name: string; src: string }>', '').replace(' as any', '');
+  const skip = new Function('log', body + ';return skipPreloadedDatabase')(() => {});
+  const got = [];
+  const DM = {
+    _databaseFiles: [{ name: '$dataActors', src: 'Actors.json' }],
+    loadDataFile(n, s) { got.push(n + ':' + s); },
+    loadDatabase() { for (const f of this._databaseFiles) this.loadDataFile(f.name, f.src); },
+  };
+  skip(DM, DM._databaseFiles);
+  DM._databaseFiles.push({ name: '$dataTrpSkit', src: '../dataEx/TRPSkitData.json' });
+  DM.loadDatabase();
+  assert.deepEqual(got, ['$dataTrpSkit:../dataEx/TRPSkitData.json'], 'only the added file');
+  got.length = 0; DM.loadDatabase();
+  assert.equal(got.length, 2, 'later calls load everything');
+  console.log('[PASS] MZ database files added after the early load');
+}
+
+// --- MV: PictureSpine models a game keeps elsewhere are not taken for idle (mv-compat.ts)
+{
+  const src = readFileSync(join(loaderDir, 'src', 'mv-compat.ts'), 'utf8').replace(/\r\n/g, '\n');
+  const at = src.indexOf('    SpriteSpineProto.update = function () {');
+  const body = src.slice(at, src.indexOf('\n    };', at) + 7);
+  let n = 0;
+  class Sprite_Spine { constructor() { this._pictureId = 5; } spine() { return runtime.$gameScreen.picture(5)._spine; } update() { n++; } }
+  class Sprite_SpineMap extends Sprite_Spine { spine() { return runtime.$gameScreen.picture(5)._spineMap; } update() { super.update(); } }
+  const pic = { _spine: null, _spineMap: null };
+  const runtime = { $gameScreen: { picture: () => pic } };
+  new Function('SpriteSpineProto', 'origSpineUpdate', 'runtime', body)(Sprite_Spine.prototype, Sprite_Spine.prototype.update, runtime);
+  new Sprite_Spine().update(); new Sprite_SpineMap().update();
+  assert.equal(n, 0, 'no model: skipped');
+  pic._spineMap = {}; new Sprite_Spine().update();
+  assert.equal(n, 0);
+  new Sprite_SpineMap().update();
+  assert.equal(n, 1, 'model in picture._spineMap');
+  pic._spine = {}; new Sprite_Spine().update();
+  assert.equal(n, 2);
+  console.log('[PASS] PictureSpine models of a game\'s own class are updated');
 }
 
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

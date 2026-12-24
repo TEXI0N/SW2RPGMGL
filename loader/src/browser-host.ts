@@ -891,6 +891,8 @@ export function createBrowserHost(
       let glDrawCount = 0;
       let glTexUploadCount = 0;
       let glTexUploadMs = 0;
+      let glShaderCount = 0; // compiled and linked while playing: a stall each time
+      let glShaderMs = 0;
       let glTexUploadMaxMs = 0;
       let glTexUploadMaxPx = 0;
       let glRbFixCount = 0;
@@ -1023,7 +1025,7 @@ export function createBrowserHost(
         }, 10000);
       };
       // Cheap per-frame counters (no getError round trip): [uploads, uploadMs, maxUploadMs, maxUploadPx]
-      gl.__drTexCounters = () => [glTexUploadCount, glTexUploadMs, glTexUploadMaxMs, glTexUploadMaxPx];
+      gl.__drTexCounters = () => [glTexUploadCount, glTexUploadMs, glTexUploadMaxMs, glTexUploadMaxPx, glShaderCount, glShaderMs];
       gl.__drResetTexMax = () => {
         glTexUploadMaxMs = 0;
         glTexUploadMaxPx = 0;
@@ -1281,9 +1283,26 @@ export function createBrowserHost(
         return c;
       };
 
+      // The native player's frame has the pixel layout of an image: upload it without the canvas in between.
+      const nativeVideoOf = (node: any): any | null => {
+        const v = node.nativeVideo;
+        return v && (v.videoWidth | 0) > 0 && (v.videoHeight | 0) > 0 ? v : null;
+      };
+      let videoDirect = false;
+      const noteVideoDirect = () => {
+        if (videoDirect) return;
+        videoDirect = true;
+        log('[webgl] video frames uploaded without a canvas in between');
+      };
+
       const texImage2DInner = function (...args: any[]): any {
         const last = args[args.length - 1];
         if (last instanceof VideoNode) {
+          const v = nativeTexImage2DSource && args.length === 6 ? nativeVideoOf(last) : null;
+          if (v && nativeTexImage2DSource(args[0], args[1], args[2], args[3], args[4], v) === true) {
+            noteVideoDirect();
+            return;
+          }
           const frame = videoFrameCanvas(last);
           const copy = args.slice();
           if (frame) {
@@ -1325,6 +1344,11 @@ export function createBrowserHost(
       const texSubImage2DInner = function (...args: any[]): any {
         const last = args[args.length - 1];
         if (last instanceof VideoNode) {
+          const v = nativeTexSubImage2DSource && args.length === 7 ? nativeVideoOf(last) : null;
+          if (v && nativeTexSubImage2DSource(args[0], args[1], args[2], args[3], args[4], args[5], v) === true) {
+            noteVideoDirect();
+            return;
+          }
           const frame = videoFrameCanvas(last);
           if (!frame) return undefined; // nothing new to show yet
           const copy = args.slice();
@@ -1383,6 +1407,19 @@ export function createBrowserHost(
           }
         }
       };
+      for (const name of ['compileShader', 'linkProgram', 'getProgramParameter', 'readPixels']) {
+        const orig = typeof gl[name] === 'function' ? gl[name].bind(gl) : null;
+        if (!orig) continue;
+        gl[name] = function (...args: any[]) {
+          const t0 = performance.now();
+          try {
+            return orig(...args);
+          } finally {
+            if (name !== 'getProgramParameter') glShaderCount++;
+            glShaderMs += performance.now() - t0;
+          }
+        };
+      }
       gl.texImage2D = timedUpload(texImage2DInner, false);
       gl.texSubImage2D = timedUpload(texSubImage2DInner, true);
 
@@ -2052,6 +2089,13 @@ export function createBrowserHost(
     constructor(tag = 'VIDEO') { super(tag); }
 
     get nativeVideo(): any { return this._native; }
+    /** Number of the frame shown now (-1: not known). */
+    get frameNumber(): number {
+      try {
+        const n = this._native?.getVideoPlaybackQuality?.()?.totalVideoFrames;
+        return typeof n === 'number' ? n : -1;
+      } catch { return -1; }
+    }
     get videoWidth(): number { return this._native?.videoWidth || gameCanvas?.width || 816; }
     get videoHeight(): number { return this._native?.videoHeight || gameCanvas?.height || 624; }
     get width(): number { return this._width ?? this.videoWidth; }
@@ -2302,6 +2346,10 @@ export function createBrowserHost(
     _resetDirectState: (() => void) | null = null;
 
     constructor() { super('CANVAS'); }
+
+    // Graphics.pageToCanvasX / Y subtract these; without them every mouse position a plugin works out is NaN.
+    get offsetLeft(): number { return 0; }
+    get offsetTop(): number { return 0; }
 
     enableDirectScreen(): void {
       if (this.direct || !screenSurface || !screenCtx) return;
@@ -2996,9 +3044,11 @@ export function createBrowserHost(
             this._fire('onerror' in this ? 'error' : 'error');
             return;
           }
-          // Text this large is never a real game file: decoding it ran V8 out of memory (closed the game)
+          // Text this large is not a game file (decoding one ran V8 out of memory and closed the game), except for
+          // data files: CommonEvents.json has 32-54 MiB in some games, and takes only about as much once read
           const textual = this.responseType !== 'arraybuffer' && this.responseType !== 'blob';
-          if (textual && bytes.byteLength > 16 * 1024 * 1024) {
+          const maxText = /\.json$/i.test(url.split(/[?#]/, 1)[0]) ? 160 : 16;
+          if (textual && bytes.byteLength > maxText * 1024 * 1024) {
             log(`[xhr] ${url}: ${(bytes.byteLength / 1048576).toFixed(0)} MiB asked for as text; not loaded`);
             this.status = 404;
             this.statusText = 'Not Found';
@@ -3053,6 +3103,9 @@ export function createBrowserHost(
     head = head;
     body = body;
     documentElement = htmlEl;
+    /** Base of relative addresses, `new URL('css/x.css', document.baseURI)`; same as location.href. */
+    baseURI = 'game:/index.html';
+    URL = 'game:/index.html';
     styleSheets: any[] = [];
     cookie = '';
     hidden = false;
@@ -3401,6 +3454,10 @@ export function createBrowserHost(
       const origDispatch = img.dispatchEvent.bind(img);
       img.dispatchEvent = (ev: Event) => {
         if (ev.type === 'load' || ev.type === 'error') {
+          if (ev.type === 'load') {
+            const g = globalThis as any;
+            g.__drImageBytes = (g.__drImageBytes || 0) + (img.width || 0) * (img.height || 0) * 4;
+          }
           if (ev.type === 'error') {
             const detail = (ev as any)?.message || (ev as any)?.error || '';
             log(`[image] error (${String(img.src || '')})${detail ? `: ${String(detail)}` : ''}`);
@@ -3691,6 +3748,11 @@ export function createBrowserHost(
   if (!g.navigator.language) {
     try {
       Object.defineProperty(g.navigator, 'language', { configurable: true, value: 'en-US' });
+    } catch { /* ignore */ }
+  }
+  if (!g.navigator.languages) {
+    try {
+      Object.defineProperty(g.navigator, 'languages', { configurable: true, get: () => [g.navigator.language] });
     } catch { /* ignore */ }
   }
   if (!g.navigator.plugins) {

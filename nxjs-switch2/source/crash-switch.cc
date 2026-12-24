@@ -15,12 +15,15 @@ extern char _start[]; // module base
 extern char __bss_end__[];
 alignas(16) u8 __nx_exception_stack[0x8000];
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
+u32 __nx_exception_ignoredebug = 1; // else libounce skips the handler while anything is attached as a debugger
 void __libnx_exception_handler(ThreadExceptionDump *ctx);
 }
 
 namespace {
 const char *const LOG_PATH = "/switch/SW2RPGMGL/log/crash.log";
+#ifdef SW2_EXIT_LOG
 const char *const EXIT_LOG_PATH = "/switch/SW2RPGMGL/log/exit.log";
+#endif
 constexpr s64 LOG_LIMIT = 64 * 1024;
 constexpr uintptr_t MAX_MODULE_SIZE = 0x10000000;
 const char *volatile g_stage = "boot";
@@ -130,21 +133,27 @@ void report(const char *kind, uintptr_t pc, uintptr_t lr, uintptr_t fp, uintptr_
 }
 } // namespace
 
+#ifdef SW2_EXIT_LOG
 static s64 g_free_threads = -1; // at the start of the program
 
 static s64 free_threads() {
 	u64 n = 0;
 	return R_SUCCEEDED(svcGetInfo(&n, InfoType_FreeThreadCount, CUR_PROCESS_HANDLE, 0)) ? (s64)n : -1;
 }
+#endif
 
 extern "C" void nx_native_log_init(int argc, char **argv) {
 	g_start_tick = armGetSystemTick();
+#ifdef SW2_EXIT_LOG
 	g_free_threads = free_threads();
+#endif
 	// argv: [engine, engine, game directory, return NRO]
 	const char *game = argc > 2 && argv[2] ? argv[2] : (argc > 0 && argv[0] ? argv[0] : "?");
 	snprintf(g_game, sizeof(g_game), "%s", game);
 }
 
+extern "C" void __real_fsdevUnmountAll(void);
+#ifdef SW2_EXIT_LOG
 // The steps of each exit, each flushed to the SD card at once: a crash after the console log is closed, or in the
 // loader, leaves nothing else behind. The last line of an exit is the step that did not finish.
 extern "C" void nx_exit_log(const char *text) {
@@ -208,13 +217,15 @@ static void log_leftovers() {
 
 // libnx's __appExit: first userAppExit, then the graphics, then this, then the last services.
 extern "C" void userAppExit(void) { nx_exit_log("static destructors done"); }
-extern "C" void __real_fsdevUnmountAll(void);
 extern "C" void __wrap_fsdevUnmountAll(void) {
 	nx_exit_log("graphics closed");
 	log_leftovers();
 	nx_exit_log("leaving (only the last services and the loader follow)");
 	__real_fsdevUnmountAll();
 }
+#else
+extern "C" void __wrap_fsdevUnmountAll(void) { __real_fsdevUnmountAll(); }
+#endif
 
 extern "C" void nx_native_stage(const char *stage) {
 	static bool exiting;
@@ -245,6 +256,38 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump *ctx) {
 	snprintf(extra, sizeof(extra), "type=0x%x esr=0x%x far=0x%lx\n", (unsigned)ctx->error_desc,
 	         (unsigned)ctx->esr, (unsigned long)ctx->far.x);
 	report("EXCEPTION", ctx->pc.x, ctx->lr.x, ctx->fp.x, ctx->sp.x, extra);
+}
+
+// libounce's exception entry first pushes registers onto the stack that just crashed. With that stack full (or sp
+// broken) it crashes again and the kernel closes the program without a word. -Wl,--wrap=__libnx_exception_entry: start
+// on the exception stack instead. The kernel has saved x0-x8 and sp; the entry reads the old sp from its context (x1).
+__asm__(".section .text.__wrap___libnx_exception_entry,\"ax\",%progbits\n"
+        ".align 2\n"
+        ".global __wrap___libnx_exception_entry\n"
+        ".type __wrap___libnx_exception_entry, %function\n"
+        "__wrap___libnx_exception_entry:\n"
+        "  adrp x2, __nx_exception_stack\n"
+        "  add x2, x2, :lo12:__nx_exception_stack\n"
+        "  add x2, x2, #8, lsl #12\n" // sizeof(__nx_exception_stack)
+        "  mov sp, x2\n"
+        "  b __real___libnx_exception_entry\n"
+        ".size __wrap___libnx_exception_entry, . - __wrap___libnx_exception_entry\n");
+static_assert(sizeof(__nx_exception_stack) == 8 << 12, "the size in __wrap___libnx_exception_entry");
+
+// libounce ends the program with svcBreak (diagAbortWithResult, a broken mutex): the kernel closes it at once, without
+// the handler above. -Wl,--wrap=svcBreak brings those here first.
+extern "C" Result __real_svcBreak(u32 reason, uintptr_t address, uintptr_t size);
+extern "C" Result __wrap_svcBreak(u32 reason, uintptr_t address, uintptr_t size) {
+	if (!__atomic_exchange_n(&g_crashing, 1u, __ATOMIC_SEQ_CST)) {
+		const uintptr_t lr = (uintptr_t)__builtin_return_address(0);
+		const uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+		const Result rc = size == sizeof(Result) && readable(address & ~(uintptr_t)7, 8) ? *(const Result *)address : 0;
+		char extra[80];
+		snprintf(extra, sizeof(extra), "reason=0x%x result=0x%x (%04d-%04d)\n", reason, rc, 2000 + R_MODULE(rc),
+		         R_DESCRIPTION(rc));
+		report("BREAK", lr, lr, fp, fp, extra);
+	}
+	return __real_svcBreak(reason, address, size);
 }
 
 // libuv, newlib's assert() and the C++ runtime end here.

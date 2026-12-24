@@ -8,7 +8,8 @@ type LogFn = (msg: string) => void;
 
 const MAX_WAIT = 30;
 
-export function installFadeInWait(runtime: Record<string, any>, log?: LogFn): boolean {
+/** @param exists is this file in the game folder? */
+export function installFadeInWait(runtime: Record<string, any>, exists: (relPath: string) => boolean, log?: LogFn): boolean {
   const GS = runtime.Game_Screen?.prototype;
   const IM = runtime.ImageManager;
   if (!GS || !IM || GS.__drFadeWait || typeof GS.updateFadeIn !== 'function' || typeof IM.loadPicture !== 'function') {
@@ -18,12 +19,24 @@ export function installFadeInWait(runtime: Record<string, any>, log?: LogFn): bo
   let logged = false;
   // Not a property of the screen: Game_Screen goes into save files.
   const waits = new WeakMap<object, number>();
+  // Plugins keep pictures elsewhere (TRP_SkitMZ: img/pictures/busts/<name>/): loading "spring" from img/pictures
+  // failed and stopped the game. Only what is there is asked for.
+  const known = new Map<string, boolean>();
+  const isFile = (name: string): boolean => {
+    let there = known.get(name);
+    if (there === undefined) {
+      const base = `img/pictures/${name}`;
+      there = exists(`${base}.png`) || exists(`${base}.png_`) || exists(`${base}.rpgmvp`);
+      known.set(name, there);
+    }
+    return there;
+  };
   const picturesLoading = (screen: any): boolean => {
     for (const pic of screen._pictures || []) {
       const name = pic?._name;
       // Only names that are picture files: text pictures get made-up names ("__dtext:...", from our DTextPicture
       // memo) that the picture sprite draws itself; loading those as files failed with a fatal 404.
-      if (!name || typeof name !== 'string' || name.startsWith('__') || /[:|<>*?"]/.test(name)) continue;
+      if (!name || typeof name !== 'string' || name.startsWith('__') || /[:|<>*?"]/.test(name) || !isFile(name)) continue;
       const bmp = IM.loadPicture(name);
       if (bmp && !bmp.isReady() && !(typeof bmp.isError === 'function' && bmp.isError())) return true;
     }

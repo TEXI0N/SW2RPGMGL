@@ -29,3 +29,10 @@ desktop.ini
 
 # local notes
 COMPATIBILITY.md
+CLAUDE.md
+.claude/
+
+# never in git: packed games and releases, Live2D's Cubism core
+*.zip
+*.sw2zip
+live2dcubismcore*

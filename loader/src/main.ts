@@ -17,8 +17,11 @@ import { installFadeInWait } from './fade-wait';
 import { installMapGenPickelSkip } from './map-gen-skip';
 import { installPictureSwapKeep } from './picture-swap';
 import { installSpineHalfRate } from './spine-rate';
+import { installMvBufferReuse } from './mv-buffer-reuse';
+import { installHiddenStatusSkip, installStatusInk, installTextColorCache } from './status-ink';
 import { installMvImageKeep } from './mv-image-keep';
 import { installMvPreloadPace } from './mv-preload-pace';
+import { installMvMissingImages, installMvRequestSkip } from './mv-image-requests';
 import { installNameKeyboard } from './name-keyboard';
 import { configureStickMouse, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse, stickMouseHooks } from './stick-mouse';
 import {
@@ -405,11 +408,17 @@ async function launchGame(
   if (game.config.sharpText !== false) installHiResText(runtime, log);
   installMapRefreshThrottle(runtime, log);
   installWindowSizeSkip(runtime, log);
-  installFadeInWait(runtime, log);
+  installFadeInWait(runtime, (p) => assets.exists(p), log);
   installMapGenPickelSkip(runtime, log);
   installPictureSwapKeep(runtime, log);
-  installSpineHalfRate(runtime, log);
+  installSpineHalfRate(runtime, log, game.config.live2dUpdateRate);
+  installMvBufferReuse(runtime, log);
+  installStatusInk(runtime, log);
+  installHiddenStatusSkip(runtime, log);
+  installTextColorCache(runtime, log);
   installMvImageKeep(runtime, log);
+  installMvRequestSkip(runtime, log); // before mv-preload-pace: it looks at the game's own Bitmap._onLoad
+  installMvMissingImages(runtime, (p) => assets.exists(p), log);
   installMvPreloadPace(runtime, log);
   installNameKeyboard(runtime, log);
   configureStickMouse(game.config.input, game.config.pointer);

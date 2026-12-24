@@ -135,16 +135,40 @@ export function pageEventAt(x: number, y: number, button = 0, buttons = 0): any 
 
 /** Tells TouchInput's mouse-move handler where the pointer is (the touch screen does this too). */
 export function notifyMousePosition(TouchInput: any, x: number, y: number, held = false): void {
-  if (typeof TouchInput?._onMouseMove !== 'function') return;
-  try { TouchInput._onMouseMove(pageEventAt(x, y, 0, held ? 1 : 0)); } catch { /* a plugin hook failed */ }
+  const orange = orangeMouse('_onMouseMove');
+  const hasMove = typeof TouchInput?._onMouseMove === 'function';
+  if (!orange && !hasMove) return;
+  const ev = pageEventAt(x, y, 0, held ? 1 : 0);
+  if (hasMove) {
+    try { TouchInput._onMouseMove(ev); } catch { /* a plugin hook failed */ }
+  }
+  if (orange) {
+    try { orange(ev); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * OrangeMouseData writes the pointer position and the mouse buttons into game variables / switches, from its
+ * own mouse listeners on `document`, which get no events here (Daily Lives of My Countryside: arrow and
+ * home buttons of the phone). Its handlers are called directly; other plugins' listeners are left alone, they
+ * would see a click twice.
+ */
+function orangeMouse(name: '_onMouseMove' | '_onMouseDown' | '_onMouseUp'): ((ev: any) => void) | null {
+  const O = (globalThis as any).OrangeMouseData;
+  return typeof O?.[name] === 'function' ? (ev: any) => O[name](ev) : null;
 }
 
 /**
  * Drill_CoreOfInput keeps its own button state (drill_isLeftPressed / drill_isLeftTriggered), set only from
  * the browser's mouse events and its own touch hooks; its record functions change nothing else. Clicks that
  * reach TouchInput directly (touch screen, stick mouse) tell it too (A Simple Life's exploration buttons).
+ * OrangeMouseData's button switches are set here too.
  */
-export function notifyDrillButton(TouchInput: any, button: 'Left' | 'Right', down: boolean): void {
+export function notifyMouseButton(TouchInput: any, button: 'Left' | 'Right', down: boolean): void {
+  const orange = orangeMouse(down ? '_onMouseDown' : '_onMouseUp');
+  if (orange) {
+    try { orange({ button: button === 'Right' ? 2 : 0, preventDefault() {}, stopPropagation() {} }); } catch { /* ignore */ }
+  }
   const fn = TouchInput?.[`drill_COI_on${button}${down ? 'Down' : 'Up'}`];
   if (typeof fn !== 'function') return;
   try { fn.call(TouchInput, null); } catch { /* ignore */ }
@@ -162,7 +186,7 @@ export function releaseStickMouse(sm: StickMouse, TouchInput: any): void {
       if (TouchInput) TouchInput._mousePressed = false;
       TouchInput?._onRelease?.(sm.x, sm.y);
     } catch { /* ignore */ }
-    notifyDrillButton(TouchInput, 'Left', false);
+    notifyMouseButton(TouchInput, 'Left', false);
   }
   sm.right = false;
 }
@@ -313,11 +337,11 @@ export function updateStickMouse(
       TouchInput._mousePressed = left;
       if (left) TouchInput._onTrigger?.(x, y);
       else TouchInput._onRelease?.(x, y);
-      notifyDrillButton(TouchInput, 'Left', left);
+      notifyMouseButton(TouchInput, 'Left', left);
     }
     const right = any(b.right);
     if (right && !sm.right) TouchInput._onCancel?.(x, y);
-    if (right !== sm.right) notifyDrillButton(TouchInput, 'Right', right);
+    if (right !== sm.right) notifyMouseButton(TouchInput, 'Right', right);
     sm.right = right;
   } catch { /* a plugin's TouchInput hook failed: the pointer still moves */ }
   return out;
@@ -357,6 +381,11 @@ export function saveStickMouseSettings(gameDir: string, sm: StickMouse, log?: (m
     log?.(`[input] could not write ${path}: ${String(err)}`);
     return false;
   }
+}
+
+/** True when the arrow with its tip at (x, y) reaches out of the game picture, into the black bars around it. */
+export function pointerLeavesPicture(x: number, y: number, k: number, vp: { x: number; y: number; w: number; h: number }): boolean {
+  return x - k < vp.x || y - k < vp.y || x + 13 * k > vp.x + vp.w || y + 21 * k > vp.y + vp.h;
 }
 
 /** Draws the arrow with its tip at (x, y); `k` = size (1 = 14x21 px). */

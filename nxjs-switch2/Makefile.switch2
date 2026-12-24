@@ -67,8 +67,11 @@ JIT_WRAPS	:=	-Wl,--wrap=jitCreate -Wl,--wrap=jitClose \
 			-Wl,--wrap=_ZN2v88internal17InstructionStream16RelocateFromDescERNS0_21WritableJitAllocationEPNS0_4HeapERKNS0_8CodeDescEmRKNS0_25PerThreadAssertScopeEmptyILb0EJLNS0_19PerThreadAssertTypeE1ELSA_2EEEE
 # only patch-v8-jit-stores.py refers to these, after linking
 JIT_KEEP	:=	$(foreach s,stubs store_common memset memcpy memmove memory_chunk_ctor,-Wl,-u,sw2_jit_$(s))
+# --wrap=mmap / munmap: see source/v8-mman-switch2.cc (V8's freed address space is used again)
+# --wrap=svcBreak: see __wrap_svcBreak in source/crash-switch.cc (aborts inside libounce get into crash.log)
+# --wrap=__libnx_exception_entry: same file (a crash with a full stack gets into crash.log too)
 # --wrap=fopen: see __wrap_fopen in source/crash-switch.cc (drops V8's hello-v8-mman.log)
-LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=fopen -Wl,--wrap=fsdevUnmountAll -Wl,--wrap=main $(JIT_WRAPS) $(JIT_KEEP)
+LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=fopen -Wl,--wrap=mmap -Wl,--wrap=munmap -Wl,--wrap=fsdevUnmountAll -Wl,--wrap=svcBreak -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=main $(JIT_WRAPS) $(JIT_KEEP)
 
 # Link our Switch 2 PAC-stripped v8_snapshot_nopac.o BEFORE -lv8_monolith so
 # Cortex-A78C does not PAC-tag LR inside V8 embedded builtins.

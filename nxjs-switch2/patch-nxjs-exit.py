@@ -970,6 +970,57 @@ void nx_canvas_measure_text_width(const FunctionCallbackInfo<Value> &info) {
         )
         changed = True
 
+    # A canvas nothing was drawn on yet is transparent: 'copy', 'destination-in' ... with it erase, they do not do nothing.
+    # (MV flashes the empty bitmap of an animated enemy: the white stayed as a box around it.)
+    if "[switch2-blank-source]" not in s:
+        for old, new in [
+            (
+                "\t\tif ((!canvas->gpu && canvas->surface_dirty) || !canvas->surface)\n"
+                "\t\t\treturn;\n"
+                "\t\t// makeImageSnapshot() returns the SAME SkImage (stable uniqueID)\n",
+                "\t\tif ((!canvas->gpu && canvas->surface_dirty) || !canvas->surface) {\n"
+                "\t\t\t// [switch2-blank-source] these modes clear where the source is transparent, the others change nothing\n"
+                "\t\t\tconst SkBlendMode m = context->state->blend_mode;\n"
+                "\t\t\tif (m != SkBlendMode::kSrc && m != SkBlendMode::kSrcIn && m != SkBlendMode::kDstIn &&\n"
+                "\t\t\t    m != SkBlendMode::kSrcOut && m != SkBlendMode::kDstATop && m != SkBlendMode::kClear)\n"
+                "\t\t\t\treturn;\n"
+                "\t\t\tconst int o = argc == 9 ? 4 : 0;\n"
+                "\t\t\tconst double bw = argc == 3 ? (double)canvas->width : args[o + 2];\n"
+                "\t\t\tconst double bh = argc == 3 ? (double)canvas->height : args[o + 3];\n"
+                "\t\t\tif (!(bw && bh) || (argc == 9 && !(args[2] && args[3])))\n"
+                "\t\t\t\treturn;\n"
+                "\t\t\tSkPaint blank;\n"
+                "\t\t\tblank.setAntiAlias(true);\n"
+                "\t\t\tblank.setColor(SK_ColorTRANSPARENT);\n"
+                "\t\t\tblank.setBlendMode(m);\n"
+                "\t\t\tcr->drawRect(SkRect::MakeXYWH((SkScalar)args[o], (SkScalar)args[o + 1], (SkScalar)bw,\n"
+                "\t\t\t                               (SkScalar)bh).makeSorted(), blank);\n"
+                "\t\t\treturn;\n"
+                "\t\t}\n"
+                "\t\t// makeImageSnapshot() returns the SAME SkImage (stable uniqueID)\n",
+            ),
+            (
+                "\tif (!src || !dst || src->gpu || dst->gpu || src->surface_dirty || dst->surface_dirty ||\n"
+                "\t    !src->data || !dst->data) {\n",
+                "\t// [switch2-blank-source] tinting nothing gives nothing\n"
+                "\tif (src && dst && src != dst && !dst->gpu &&\n"
+                "\t    ((!src->gpu && src->surface_dirty) || !src->surface)) {\n"
+                "\t\tif (!dst->surface_dirty && dst->data) {\n"
+                "\t\t\tif (dst->surface)\n"
+                "\t\t\t\tdst->surface->notifyContentWillChange(SkSurface::kRetain_ContentChangeMode);\n"
+                "\t\t\tmemset(dst->data, 0, (size_t)dst->width * dst->height * 4);\n"
+                "\t\t}\n"
+                "\t\tinfo.GetReturnValue().Set(true);\n"
+                "\t\treturn;\n"
+                "\t}\n"
+                "\tif (!src || !dst || src->gpu || dst->gpu || src->surface_dirty || dst->surface_dirty ||\n"
+                "\t    !src->data || !dst->data) {\n",
+            ),
+        ]:
+            assert s.count(old) == 1, ("canvas.cc blank source", s.count(old), old[:60])
+            s = s.replace(old, new, 1)
+        changed = True
+
     if "void nx_canvas_measure_text_width(" not in s:
         anchor = "size_t nx_text_stats(double *out, size_t n) {"
         assert s.count(anchor) == 1, ("canvas.cc measure_text_width export", s.count(anchor))

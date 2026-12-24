@@ -6,6 +6,7 @@
  * their speed). On PIXI v5 WebGL, the posed frame is also cached into a RenderTexture so skipped frames draw
  * a single textured quad and skip child updateTransform (~0.05 ms instead of 7+ ms). Repeated updates within
  * one frame (plugins call update(0) after setting an animation) always run and invalidate the cache.
+ * "live2dUpdateRate" in the game's sw2rpgmgl.json: "full" never skips (this is not installed), "half" always does.
  */
 type LogFn = (msg: string) => void;
 
@@ -44,14 +45,22 @@ function copyWt(m: any, out: [number, number, number, number, number, number]): 
   out[5] = m.ty;
 }
 
-export function installSpineHalfRate(runtime: Record<string, any>, log: LogFn): boolean {
+export function installSpineHalfRate(
+  runtime: Record<string, any>,
+  log: LogFn,
+  mode: 'auto' | 'half' | 'full' = 'auto',
+): boolean {
   const PIXI = runtime.PIXI;
   const Spine = PIXI?.spine?.Spine;
   const proto = Spine?.prototype;
   if (!proto || proto.__drSpineRate || typeof proto.update !== 'function') return false;
+  if (mode === 'full') {
+    log('[compat] Spine model update -> every frame (live2dUpdateRate: full)');
+    return false;
+  }
   proto.__drSpineRate = true;
   const frameNow = (): number => runtime.Graphics?.frameCount | 0;
-  let half = false;
+  let half = mode === 'half';
   let samples = 0;
   let sum = 0;
   let cacheLogged = false;
@@ -72,7 +81,7 @@ export function installSpineHalfRate(runtime: Record<string, any>, log: LogFn): 
     this.__drSpineDirty = true;
     const t0 = performance.now();
     const r = orig.call(this, (dt || 0) + pend);
-    if (dt > 0) {
+    if (mode === 'auto' && dt > 0) {
       sum += performance.now() - t0;
       if (++samples >= 30) {
         const avg = sum / samples;

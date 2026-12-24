@@ -39,6 +39,8 @@ export function installFastEventLookup(runtime: any): string[] {
   const done: string[] = [];
 
   const stockEvents = isStock('Game_Map.events', Map_.events);
+  // the MZ part's per-frame cache around the stock events(): `_events` holds the same events
+  const plainEvents = stockEvents || Map_.events?.__drStockEvents === true;
   const stockXy = isStock('Game_Map.eventsXy', Map_.eventsXy);
   const stockXyNt = isStock('Game_Map.eventsXyNt', Map_.eventsXyNt);
   const stockPos = Boolean(Base) && isStock('Game_CharacterBase.pos', Base.pos) && (!Ev || Ev.pos === Base.pos);
@@ -223,7 +225,7 @@ export function installFastEventLookup(runtime: any): string[] {
       return out;
     };
   }
-  if (stockEvents && isStock('Game_Map.updateEvents', Map_.updateEvents)) {
+  if (plainEvents && isStock('Game_Map.updateEvents', Map_.updateEvents)) {
     done.push('updateEvents');
     Map_.updateEvents = function () {
       const evs = this._events;
@@ -234,6 +236,36 @@ export function installFastEventLookup(runtime: any): string[] {
       }
       const ces = this._commonEvents;
       for (let i = 0, len = ces.length; i < len; i++) ces[i].update();
+    };
+  }
+  // Asked several times per frame (may the player move, is an event running?): the stock code copies the whole
+  // event list and calls a function per event each time.
+  const stockStarting = Ev && isStock('Game_Event.isStarting', Ev.isStarting) ? Ev.isStarting : null;
+  const starting = (ev: any): boolean => (ev.isStarting === stockStarting ? ev._starting : ev.isStarting());
+  if (plainEvents && isStock('Game_Map.isAnyEventStarting', Map_.isAnyEventStarting)) {
+    done.push('isAnyEventStarting');
+    Map_.isAnyEventStarting = function () {
+      const evs = this._events;
+      for (let i = 0, len = evs.length; i < len; i++) {
+        const ev = evs[i];
+        if (ev && (ev.isStarting === stockStarting ? ev._starting : ev.isStarting())) return true;
+      }
+      return false;
+    };
+  }
+  if (plainEvents && isStock('Game_Map.setupStartingMapEvent', Map_.setupStartingMapEvent)) {
+    done.push('setupStartingMapEvent');
+    Map_.setupStartingMapEvent = function () {
+      const evs = this._events;
+      for (let i = 0, len = evs.length; i < len; i++) {
+        const ev = evs[i];
+        if (ev && starting(ev)) {
+          ev.clearStartingFlag();
+          this._interpreter.setup(ev.list(), ev.eventId());
+          return true;
+        }
+      }
+      return false;
     };
   }
   return done;

@@ -2,6 +2,7 @@
  * Universal RPG Maker MZ compatibility & hardware WebGL2 (OunceVK / GLES3) layer
  * for Nintendo Switch 2 (kaiHEN / nx.js).
  */
+import { farSpriteCheck, installStillEvents } from './still-events';
 import { fastSceneryComposite, skipOffscreenSurround } from './scenery-composite';
 import { hasNativeZlib, nativeInflate } from './native-zlib';
 import { installNativeApng } from './apng-native';
@@ -10,14 +11,17 @@ import type { AssetReader } from './assets';
 import { MZ_FILTER_MODES, replaceHtmlDialogs, syncCanvas2DPluginPrototypes, type BrowserHost, type ScriptFilter } from './browser-host';
 import type { GameEntry } from './games';
 import type { InputBridge } from './input';
-import { errorText, getSwitch, log } from './log';
+import { errorText, getSwitch, isAdvancedLog, log } from './log';
 import { installMzNativeSaveZip, recoverMzSaveBackups } from './mz-saves';
 import { wrapAsmFactory } from './asm-native';
 import { installMzAudioCache } from './audio-cache';
 import { installMzFastJsonEx } from './mz-json';
 import { installFastEventLookup } from './event-lookup';
-import { installFastPathfinding } from './path-find';
+import { installSpriteCulling } from './sprite-cull';
+import { installLazyPictureText } from './visu-picture-text';
+import { createSceneProbe } from './scene-probe';
 import { isStock } from './stock-source';
+import { installFastPathfinding } from './path-find';
 import { rewriteUnsupportedUnicodeProps } from './unicode-props';
 import { decodeWoffToSfnt, hasWoff2Decoder } from './woff';
 import { installFastBattle } from './mz-battle';
@@ -708,6 +712,7 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
           }
         }
       };
+      (fastSpriteUpdate as any).__drSameAsStock = true;
       SprProto.update = fastSpriteUpdate;
     }
 
@@ -1361,6 +1366,7 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
         evCacheByMap.set(this, { res, fc, mapId: this._mapId, evRef, evLen, tankLen });
         return res;
       };
+      GmProto.events.__drStockEvents = isStock('Game_Map.events', origEvents); // for installFastEventLookup
     }
 
     // QJ-MapProjectileMZ: preloadImgQJ_toGPU() synchronously uploads multiple 4800x5760 (~110 MiB each)
@@ -2064,10 +2070,13 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
     }
   }
 
+  installStillEvents(runtime, log);
+
   // 7. Empty / transparent & static unchanged Sprite_Character fast-path
   const ScProto = Sprite_Character?.prototype;
   if (ScProto && !ScProto.__drMzFastChar) {
     ScProto.__drMzFastChar = true;
+    const isFar = farSpriteCheck(runtime, log);
     const origCharUpdate = ScProto.update;
     if (typeof origCharUpdate === 'function') {
       let staticLogged = false;
@@ -2079,6 +2088,10 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
         return staticGame;
       };
       ScProto.update = function () {
+        if (isFar) {
+          if (isFar(this)) return;
+          this.__drSeen = true;
+        }
         const ch = this._character;
         const gm = runtime.$gameMap;
         const gt = runtime.$gameTemp;
@@ -3307,6 +3320,8 @@ export function installMzCompat(
   // 3b. Install universal RPG Maker MZ runtime performance fast-paths & OpenTypePixelFont OffscreenCanvas sync
   installMzRuntimeFastPaths(runtime);
   if (installFastSpritePacking(runtime.PIXI)) log('[mz-compat] sprites packed for drawing with fewer steps');
+  installSpriteCulling(runtime.PIXI, log);
+  installLazyPictureText(runtime, log);
   installMzOpenTypePixelFontCompat(runtime);
 
   // 4. WebGL2 Minus (-) Quick Menu + Basic/Pro Performance HUD rendered through PIXI v5 over FBO 0!
@@ -3317,6 +3332,7 @@ export function installMzCompat(
   let perfLastLog = performance.now();
   // Per-10s perf breakdown: game update vs scene render time, and hitches (ticks over 40 ms)
   let perfUpdMs = 0;
+  const sceneProbe = isAdvancedLog() ? createSceneProbe(runtime, log) : null;
   let perfRenMs = 0;
   let perfHitches = 0;
   let perfHitchMax = 0;
@@ -3605,6 +3621,12 @@ export function installMzCompat(
         };
       };
       timeIt('updateScene', (ms) => { perfUpdMs += ms; });
+      if (sceneProbe && typeof SceneManager.updateMain === 'function') {
+        const origMain = SceneManager.updateMain;
+        SceneManager.updateMain = function () {
+          return sceneProbe.run(() => origMain.apply(this, arguments));
+        };
+      }
     }
     let mzDrewFrame = false;
     const origOnTick = Graphics._onTick;
@@ -3668,6 +3690,7 @@ export function installMzCompat(
       perfTexMs += texDt;
       const textInfo = hitchDetailsLogged < 60 ? textStatsSinceLast(tickDt > 40) : '';
       if (tickDt > 40) {
+        sceneProbe?.armFrames(2);
         perfHitches++;
         if (tickDt > perfHitchMax) perfHitchMax = tickDt;
         // Explain the first few stalls of each 10 s window: game update vs drawing vs texture uploads
@@ -3678,6 +3701,7 @@ export function installMzCompat(
           const texInfo = tc0 && tc1 && tc1[0] > tc0[0]
             ? ` texUploads=${tc1[0] - tc0[0]} (${texDt.toFixed(1)}ms, largest ${tc1[2].toFixed(1)}ms ${Math.round(Math.sqrt(tc1[3]))}^2px)`
             : '';
+          const shaderInfo = tc0 && tc1 && tc1[4] > tc0[4] ? ` shaders/reads=${tc1[4] - tc0[4]} (${(tc1[5] - tc0[5]).toFixed(1)}ms)` : '';
           const heap1 = heap0 >= 0 ? heapUsedMiB() : -1;
           const heapInfo = heap0 >= 0 && heap1 >= 0
             ? ` heap=${heap0.toFixed(1)}->${heap1.toFixed(1)}MiB${heap1 < heap0 - 1 ? ' (GC)' : ''}`
@@ -3696,7 +3720,7 @@ export function installMzCompat(
           }
           log(
             `[mz-hitch] ${tickDt.toFixed(0)}ms: update=${updDt.toFixed(1)}ms render=${Math.max(0, tickDt - updDt).toFixed(1)}ms` +
-            `${updSub}${texInfo}${heapInfo}${textInfo} scene=${hitchScene}`,
+            `${updSub}${texInfo}${shaderInfo}${heapInfo}${textInfo} scene=${hitchScene}`,
           );
         }
       }

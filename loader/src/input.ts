@@ -2,7 +2,7 @@
  * Nintendo Switch 2 Joy-Con / Pro Controller + Touchscreen input bridge
  * for Universal RPG Maker MV games (including Mano_InputConfig, Backlog, MessageSkip, etc.).
  */
-import { maskGamepadForMouse, notifyDrillButton, notifyMousePosition, stickMouse, stickMouseHooks, updateStickMouse } from './stick-mouse';
+import { maskGamepadForMouse, notifyMouseButton, notifyMousePosition, stickMouse, stickMouseHooks, updateStickMouse } from './stick-mouse';
 import type { ViewportRect } from './browser-host';
 import { getRawGamepads, hasMinusMapping, pulseMinus } from './button-map';
 
@@ -632,7 +632,7 @@ export function createInputBridge(): InputBridge {
             TouchInput._onCancel?.(x, y);
           } else {
             TouchInput._onTrigger?.(x, y);
-            notifyDrillButton(TouchInput, 'Left', true);
+            notifyMouseButton(TouchInput, 'Left', true);
           }
         }
       });
@@ -659,7 +659,7 @@ export function createInputBridge(): InputBridge {
         const { x, y } = clampCoords(raw.x, raw.y, raw.gw, raw.gh);
         notifyMousePosition(TouchInput, x, y);
         TouchInput._onRelease?.(x, y);
-        if (remaining === 0) notifyDrillButton(TouchInput, 'Left', false);
+        if (remaining === 0) notifyMouseButton(TouchInput, 'Left', false);
       };
 
       touchTarget.addEventListener('touchend', handleTouchEnd);

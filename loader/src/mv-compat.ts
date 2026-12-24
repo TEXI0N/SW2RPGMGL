@@ -12,6 +12,7 @@
  *  - Direct GPU screen rendering & MV performance fast-paths (`WindowLayer`, `ScreenSprite`,
  *    `Tilemap` toroidal cache, fast zero-alloc `rotateHue`, `Sprite_Character` revision caching)
  */
+import { gcBetweenScenes, gcDuringPlay } from './gc-policy';
 import { installNativeApng } from './apng-native';
 import { textStatsSinceLast } from './text-stats';
 import { wrapAsmFactory } from './asm-native';
@@ -2458,8 +2459,13 @@ export function installMvCompat(
     const origSpineUpdate = SpriteSpineProto.update;
     SpriteSpineProto.update = function () {
       if (!this._spine && !this._skeleton && !this._data) {
-        const pic = runtime.$gameScreen?.picture?.(this._pictureId);
-        if (!pic || !pic._spine) return;
+        // spine() and not picture._spine: a game's own class keeps its model elsewhere (picture._spineMap)
+        if (typeof this.spine === 'function') {
+          if (!this.spine()) return;
+        } else {
+          const pic = runtime.$gameScreen?.picture?.(this._pictureId);
+          if (!pic || !pic._spine) return;
+        }
       }
       return origSpineUpdate.call(this);
     };
@@ -6301,7 +6307,8 @@ export function installMvCompat(
   };
   let extAfterGcMiB = -1;
   let extCheckFrames = 0;
-  const EXT_GROWTH_GC_MIB = 48;
+  let lastAutoGcTook = 0;
+  const imageMiB = (): number => (Number(runtime.__drImageBytes) || 0) / (1024 * 1024);
   // Moments where a ~150 ms pause is not noticed: waiting for a battle command, or on the map with the
   // player standing still and no event running (or a message waiting for the button).
   const isQuietMoment = (scene: any): boolean => {
@@ -6334,6 +6341,8 @@ export function installMvCompat(
       runtime.gc();
       const t1 = performance.now();
       lastAutoGcMs = t1;
+      lastAutoGcTook = t1 - t0;
+      runtime.__drImageBytes = 0;
       extAfterGcMiB = externalMiB();
       runtime.__drVideoGcWanted = false;
       if (mgr) {
@@ -6404,7 +6413,11 @@ export function installMvCompat(
         // Only while the screen is black (or nothing was animating yet): a battle-start effect such as
         // MPP_EncounterEffect keeps shards on screen across Scene_Map -> Scene_Battle with no fade-out,
         // so a 100+ ms collection there was a visible freeze that also put the animation behind its sound.
-        if (!isMenuTransition && now - lastAutoGcMs >= 45000 && isSceneHiddenForGc(prevScene, runtime)) {
+        const ext = extAfterGcMiB >= 0 ? externalMiB() : -1;
+        const gcState = {
+          now, lastGcAt: lastAutoGcMs, lastGcMs: lastAutoGcTook, grownMiB: ext >= 0 ? ext - extAfterGcMiB : -1, imageMiB: imageMiB(),
+        };
+        if (!isMenuTransition && gcBetweenScenes(gcState) && isSceneHiddenForGc(prevScene, runtime)) {
           runAutoGc(`${prevName}->${nextName}`, this);
         }
       }
@@ -6546,12 +6559,13 @@ export function installMvCompat(
         const ext = externalMiB();
         if (ext >= 0) {
           if (extAfterGcMiB < 0) extAfterGcMiB = ext;
-          const videoGc = Boolean(runtime.__drVideoGcWanted);
-          const grown = ext - extAfterGcMiB;
-          if ((grown >= EXT_GROWTH_GC_MIB || videoGc) && now - lastAutoGcMs >= 20000 && isQuietMoment(this._scene)) {
-            runtime.__drVideoGcWanted = false;
-            const why = videoGc ? 'finished video' : `external memory +${grown.toFixed(0)}MiB`;
-            runAutoGc(`${why}, quiet moment in ${this._scene?.constructor?.name || '?'}`, this);
+          const video = Boolean(runtime.__drVideoGcWanted);
+          const grownMiB = ext - extAfterGcMiB;
+          const images = imageMiB();
+          const gcState = { now, lastGcAt: lastAutoGcMs, lastGcMs: lastAutoGcTook, grownMiB, imageMiB: images, video };
+          if (gcDuringPlay(gcState, true) && gcDuringPlay(gcState, isQuietMoment(this._scene))) {
+            const why = video ? 'finished video' : `canvases +${grownMiB.toFixed(0)}MiB, pictures loaded ${images.toFixed(0)}MiB`;
+            runAutoGc(`${why}, in ${this._scene?.constructor?.name || '?'}`, this);
             log(`[gc] external memory ${ext.toFixed(0)} -> ${externalMiB().toFixed(0)}MiB`);
           }
         }
@@ -6570,6 +6584,7 @@ export function installMvCompat(
           const texInfo = tc0 && tc1 && tc1[0] > tc0[0]
             ? ` texUploads=${tc1[0] - tc0[0]} (${(tc1[1] - tc0[1]).toFixed(1)}ms, largest ${tc1[2].toFixed(1)}ms ${Math.round(Math.sqrt(tc1[3]))}^2px)`
             : '';
+          const shaderInfo = tc0 && tc1 && tc1[4] > tc0[4] ? ` shaders/reads=${tc1[4] - tc0[4]} (${(tc1[5] - tc0[5]).toFixed(1)}ms)` : '';
           const heapInfo = hitchPrevHeapMiB >= 0 && heapNow >= 0
             ? ` heap=${hitchPrevHeapMiB.toFixed(1)}->${heapNow.toFixed(1)}MiB${heapNow < hitchPrevHeapMiB - 1 ? ' (GC)' : ''}`
             : '';
@@ -6578,7 +6593,7 @@ export function installMvCompat(
           const self = deepThisFrame ? transitionProf.deepTop() : '';
           log(
             `[mv-hitch] ${rawFrameDelta.toFixed(0)}ms: update=${udt.toFixed(1)}ms render=${rdt.toFixed(1)}ms other=${other.toFixed(1)}ms` +
-            `${texInfo}${heapInfo}${textInfo} scene=${hitchScene}${top ? ` | ${top}` : ''}` +
+            `${texInfo}${shaderInfo}${heapInfo}${textInfo} scene=${hitchScene}${top ? ` | ${top}` : ''}` +
             `${self ? ` | self: ${self}` : ''}`,
           );
         }

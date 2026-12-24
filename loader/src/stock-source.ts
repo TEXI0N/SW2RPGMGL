@@ -26,7 +26,10 @@ const STOCK = {
   'Game_Map.eventsXyNt': /^function\(x,y\)\{returnthis\.events\(\)\.filter\((\w+)=>\1\.posNt\(x,y\)\);?\}$/,
   'Game_Map.tileEventsXy': /^function\(x,y\)\{returnthis\.tileEvents\.filter\((\w+)=>\1\.posNt\(x,y\)\);?\}$/,
   // MV
-  'Game_Map.updateEvents': /^function\(\)\{this\.events\(\)\.forEach\(function\((\w+)\)\{\1\.update\(\);?\}\);this\._commonEvents\.forEach\(function\((\w+)\)\{\2\.update\(\);?\}\);?\}$/,
+  'Game_Map.updateEvents': /^(?:function\(\)\{this\.events\(\)\.forEach\(function\((\w+)\)\{\1\.update\(\);?\}\);this\._commonEvents\.forEach\(function\((\w+)\)\{\2\.update\(\);?\}\);?\}|function\(\)\{for\((\w+)ofthis\.events\(\)\)\{\3\.update\(\);?\}for\((\w+)ofthis\._commonEvents\)\{\4\.update\(\);?\}\})$/,
+  'Game_Map.isAnyEventStarting': /^function\(\)\{returnthis\.events\(\)\.some\((\w+)=>\1\.isStarting\(\)\);?\}$/,
+  'Game_Map.setupStartingMapEvent': /^function\(\)\{(?:for\(eventofthis\.events\(\)\)\{|events=this\.events\(\);for\(i=0;i<events\.length;i\+\+\)\{event=events\[i\];)if\(event\.isStarting\(\)\)\{event\.clearStartingFlag\(\);this\._interpreter\.setup\(event\.list\(\),event\.eventId\(\)\);returntrue;\}\}returnfalse;\}$/,
+  'Game_Event.isStarting': /^function\(\)\{returnthis\._starting;?\}$/,
   'Scene_Base.fadeSpeed': /^function\(\)\{return24;?\}$/,
   'Window.width.set': /^function\((\w+)\)\{this\._width=\1;this\._refreshAllParts\(\);?\}$/,
   'Window.height.set': /^function\((\w+)\)\{this\._height=\1;this\._refreshAllParts\(\);?\}$/,
