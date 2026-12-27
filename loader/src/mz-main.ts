@@ -392,6 +392,9 @@ async function boot(): Promise<void> {
     return;
   }
 
+  const zipStatus = (globalThis as any).__drNative?.zipStatus?.();
+  if (zipStatus) log(zipStatus);
+
   let game: GameEntry | null = null;
   if (directGameDir) {
     game = inspectSingleMzGame(sw, directGameDir);

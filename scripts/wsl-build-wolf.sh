@@ -62,6 +62,9 @@ fi
 echo "=== Patching wasm2c atomics in woditor_wasm-impl.h ==="
 python3 "$SCRIPT_DIR/patch-wasm2c-atomics.py" "$GEN_DIR/woditor_wasm-impl.h"
 
+# 3c. Woditor copies memory one byte at a time: use the native copy
+python3 "$SCRIPT_DIR/patch-wasm2c-memcopy.py" "$GEN_DIR"
+
 # 4. Compile & link Switch 2 ELF + NRO in parallel
 echo "=== Building wolf-engine-switch2.nro (Cortex-A78C + libounce + OunceVK + OpenAL) ==="
 # 2 jobs: each -O2 shard needs 1-2 GB, all 8 at once filled the laptop's memory (WOLF_JOBS=n to change)

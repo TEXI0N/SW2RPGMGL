@@ -46,6 +46,8 @@ const bundleRes = await build({
       export * from './src/event-lookup.ts';
       export * from './src/visu-picture-text.ts';
       export * from './src/scene-probe.ts';
+      export * from './src/mirror-check.ts';
+      export * from './src/battle-windows.ts';
       export * from './src/sprite-cull.ts';
       export * from './src/perf-hud.ts';
       export * from './src/hires-text.ts';
@@ -96,6 +98,7 @@ const bundleRes = await build({
 });
 const modUrl = `data:text/javascript;base64,${Buffer.from(bundleRes.outputFiles[0].text).toString('base64')}`;
 const mod = await import(modUrl);
+mod.allowConsole(); // as after applyOutputSize() in a game: some tests read the log through console.log
 
 // Helper: in-memory mock SwitchApi
 function createMockSwitch(initialFiles = {}) {
@@ -4477,7 +4480,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.5.0', 'SW2RPGMGL_VERSION must be bumped to 0.5.0');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.5.1', 'SW2RPGMGL_VERSION must be bumped to 0.5.1');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4567,7 +4570,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.5.0 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.5.1 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4606,7 +4609,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.5.0 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.5.1 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4615,7 +4618,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.5.0 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.5.1 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -5946,6 +5949,39 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.screen = prevScreen;
   }
   console.log('[PASS] Output size 1080p / 720p setting');
+}
+
+// A log line before the output size is set must not open the screen: nx.js draws console.log on it, in 1280x720,
+// and a 1080p Canvas game then showed only its top left part (0.5.1, games played from a .sw2zip)
+{
+  const built = await build({
+    stdin: {
+      contents: "export * from './src/log.ts'; export * from './src/output-size.ts';",
+      resolveDir: loaderDir, loader: 'ts',
+    },
+    bundle: true, format: 'esm', write: false, logLevel: 'silent',
+  });
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
+  const prevScreen = globalThis.screen;
+  const prevLog = console.log;
+  const opened = [];
+  try {
+    globalThis.screen = { width: 1280, height: 720 };
+    console.log = () => opened.push(globalThis.screen.width);
+    mod.log('[zip] playing from Game.sw2zip');
+    assert.deepEqual(opened, [], 'nothing on the screen yet');
+    assert.match(mod.recentLogs().join('\n'), /playing from Game/, 'the line is kept');
+    mod.applyOutputSize();
+    mod.log('later');
+    assert.deepEqual(opened, [1920, 1920], 'opened in the output size');
+  } finally {
+    console.log = prevLog;
+    globalThis.screen = prevScreen;
+  }
+  for (const f of ['main.ts', 'mz-main.ts']) {
+    assert.match(readFileSync(join(loaderDir, 'src', f), 'utf8'), /applyOutputSize\(/, `${f} sets the output size`);
+  }
+  console.log('[PASS] Log lines before the output size do not open the screen');
 }
 
 // Per-game button map (launcher game settings): navigator.getGamepads() reports the remapped buttons
@@ -9742,6 +9778,81 @@ for (const kind of ['MV', 'MZ']) {
   console.log('[PASS] scene probe (advanced log)');
 }
 
+// --- TSR_Mirror: mirrors looked up once per tile (mirror-check.ts)
+{
+  const text = readFileSync(new URL('../src/mirror-check.ts', import.meta.url), 'utf8');
+  assert.ok(/checkMapMirrorInfos: "function/.test(text));
+  const rt = { TSR: { mirror: {} }, Game_Map: class {}, Game_Character: class {} };
+  const CP = rt.Game_Character.prototype;
+  const src = {};
+  for (const m of text.matchAll(/^  (\w+): ("(?:function|\w+=>).*"),$/gm)) src[m[1]] = JSON.parse(m[2]);
+  const names = ['checkMirrorTiles', 'isFrontOfMirror', 'isMirrorColumn', 'isNearReflectTile', 'checkReflectY', 'checkMapMirrorInfos', 'setCurrentMirrorInfo', 'isFrontMirrorTile', 'getMapMirrorInfos'];
+  for (const n of names) assert.ok(src[n], n);
+  assert.equal(mod.installMirrorCheck({ TSR: rt.TSR, Game_Map: rt.Game_Map, Game_Character: rt.Game_Character, DataManager: {} }, () => {}), false, 'no plugin functions');
+  const near = { TSR: rt.TSR, Game_Map: rt.Game_Map, Game_Character: rt.Game_Character, DataManager: {} };
+  CP.checkMirrorTiles = function () { return false; };
+  const said = [];
+  assert.equal(mod.installMirrorCheck(near, (m) => said.push(m)), false, 'another version keeps its own way');
+  assert.match(said[0], /normal way/);
+  console.log('[PASS] TSR_Mirror fast path only for the known version');
+}
+
+// --- battle windows that are closed already (battle-windows.ts)
+{
+  const calls = [];
+  class Win {
+    constructor(name) { this.name = name; this._index = 0; this.active = true; this.visible = true; }
+    select(i) { this._index = i; calls.push(`${this.name}.select`); }
+    deactivate() { this.active = false; this.select(this._index); }
+    hide() { this.visible = false; }
+    show() { this.visible = true; }
+  }
+  const rt = { $gameParty: { select() {} }, $gameTroop: { select() {} } };
+  for (const c of ['Window_BattleActor', 'Window_BattleEnemy', 'Window_BattleSkill', 'Window_BattleItem']) rt[c] = class extends Win {};
+  rt.Window_BattleEnemy.prototype.hide = function () { Win.prototype.hide.call(this); this._index = null; };
+  rt.Scene_Battle = class {
+    constructor() {
+      this._actorWindow = new rt.Window_BattleActor('actor');
+      this._enemyWindow = new rt.Window_BattleEnemy('enemy');
+      this._skillWindow = new rt.Window_BattleSkill('skill');
+      this._itemWindow = new rt.Window_BattleItem('item');
+      this.all = [this._actorWindow, this._enemyWindow, this._skillWindow, this._itemWindow];
+      this.extra = 0;
+    }
+    hideSubInputWindows() {
+      for (const w of this.all) w.deactivate();
+      for (const w of this.all) w.hide();
+      this.extra++;
+    }
+  };
+  const said = [];
+  assert.equal(mod.installClosedBattleWindows(rt, (m) => said.push(m)), true);
+  assert.equal(mod.installClosedBattleWindows(rt, () => {}), false, 'only once');
+  const s = new rt.Scene_Battle();
+  s.hideSubInputWindows();
+  assert.equal(calls.length, 4, 'the first closing runs in full');
+  s.hideSubInputWindows();
+  s.hideSubInputWindows();
+  assert.equal(calls.length, 4, 'closed windows are left alone');
+  assert.equal(s.extra, 3, 'the rest of the function still runs');
+  assert.equal(said.length, 1);
+  s._enemyWindow.show();
+  s._enemyWindow.active = true;
+  s._enemyWindow.select(1);
+  calls.length = 0;
+  s.hideSubInputWindows();
+  assert.deepEqual(calls, ['enemy.select'], 'an opened window is closed again');
+  assert.equal(s._enemyWindow.visible, false);
+  assert.equal(s._enemyWindow._index, null);
+  s._skillWindow._index = 3;
+  calls.length = 0;
+  s.hideSubInputWindows();
+  assert.deepEqual(calls, ['skill.select'], 'a changed selection too');
+  s._itemWindow.deactivate();
+  assert.equal(calls.length, 2, 'other callers are not affected');
+  console.log('[PASS] Battle windows that are closed already are not closed again');
+}
+
 // --- The pointer over the black bars: the bars are cleaned (overlay.ts)
 {
   const vp = { x: 240, y: 0, w: 1440, h: 1080 };
@@ -9862,7 +9973,7 @@ for (const kind of ['MV', 'MZ']) {
 
 // --- MZ: database files a plugin adds after the early load (mz-main.ts)
 {
-  const src = readFileSync(join(loaderDir, 'src', 'mz-main.ts'), 'utf8');
+  const src = readFileSync(join(loaderDir, 'src', 'mz-main.ts'), 'utf8').replace(/\r\n/g, '\n'); // a checkout on Windows has CRLF
   const at = src.indexOf('export function skipPreloadedDatabase');
   const body = src.slice(at, src.indexOf('\n}\n', at) + 3).replace('export ', '')
     .replace('(DM: any, files: Array<{ name: string; src: string }>): void', '(DM, files)')
@@ -9905,4 +10016,40 @@ for (const kind of ['MV', 'MZ']) {
   console.log('[PASS] PictureSpine models of a game\'s own class are updated');
 }
 
+// TYA_SwitchControl: "all self switches off" only touches those that are on, with the plugin's own result
+{
+  const plugin = `(function () {
+    var _p = Game_Interpreter.prototype.pluginCommand;
+    Game_Interpreter.prototype.pluginCommand = function (command, args) {
+        _p.call(this, command, args);
+
+        if (command === 'TYA_SelfSwitchAll') {
+          for (var mi = 1; mi <= 1000; mi++) {
+            for (var ei = 1; ei <= 2500; ei++) {
+              $gameSelfSwitches.setValue([mi, ei, args[1]], eval(args[0]));
+            }
+          }
+        }
+    };
+})();`;
+  const patched = mod.patchSelfSwitchAll(plugin.split('\n').join('\r\n'));
+  assert.ok(patched.includes('__drClearSelfSwitches'));
+  assert.equal(mod.patchSelfSwitchAll('for (;;) {} // TYA_SelfSwitchAll'), 'for (;;) {} // TYA_SelfSwitchAll');
+  const run = (src, args) => {
+    const calls = [];
+    const sw = {
+      _data: { '12,3,D': true, '2,40,D': true, '2,5,D': true, '2,5,A': true, '1001,1,D': true, '1,2501,D': true, '3,4,Dx': true },
+      setValue(key, v) { if (!!this._data[key] !== v) calls.push(String(key)); if (v) this._data[key] = true; else delete this._data[key]; },
+    };
+    const GI = function () {};
+    GI.prototype.pluginCommand = function () {};
+    new Function('Game_Interpreter', '$gameSelfSwitches', src)(GI, sw);
+    new GI().pluginCommand('TYA_SelfSwitchAll', args);
+    return { data: sw._data, calls };
+  };
+  const small = (s) => s.replace('mi <= 1000', 'mi <= 20').replace('ei <= 2500', 'ei <= 50');
+  assert.deepEqual(run(patched, ['false', 'D']).calls, ['2,5,D', '2,40,D', '12,3,D']);
+  assert.deepEqual(run(mod.patchSelfSwitchAll(small(plugin)), ['false', 'D']), run(small(plugin), ['false', 'D']));
+  assert.deepEqual(run(mod.patchSelfSwitchAll(small(plugin)), ['true', 'B']), run(small(plugin), ['true', 'B']));
+}
 console.log('\nALL UNIVERSAL SW2RPGMGL TESTS PASSED!');

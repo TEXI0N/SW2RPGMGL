@@ -14,7 +14,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE   := SW2RPGMGL WOLF Engine
 APP_AUTHOR  := Texion
-APP_VERSION := 0.5.0
+APP_VERSION := 0.5.1
 APP_ICON    := ../loader/icon.jpg
 
 TARGET      := wolf-engine-switch2
@@ -72,10 +72,10 @@ all: $(BUILD)/$(TARGET).nro
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/main.o: src/main.cpp src/wolf_archive.h ../shared/sw2_json.h include/wasm-rt.h include/wolf_gamepad.h $(WASM2C_DIR)/woditor_wasm.h | $(BUILD)
+$(BUILD)/main.o: src/main.cpp src/wolf_archive.h ../shared/sw2_json.h ../shared/sw2_zipfs.h include/wasm-rt.h include/wolf_gamepad.h $(WASM2C_DIR)/woditor_wasm.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD)/wolf_archive.o: src/wolf_archive.cpp src/wolf_archive.h include/sjis_table.h | $(BUILD)
+$(BUILD)/wolf_archive.o: src/wolf_archive.cpp src/wolf_archive.h src/fast_png.h include/sjis_table.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD)/wasm_rt_switch2.o: src/wasm_rt_switch2.c include/wasm-rt.h | $(BUILD)

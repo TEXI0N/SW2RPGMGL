@@ -30,6 +30,10 @@
 #include "wolf_archive.h"
 #include "wolf_gamepad.h"
 #include "sw2_json.h"
+#ifdef __SWITCH__
+#define SW2ZIP_AUTOMOUNT  // a game in a .sw2zip: mounted before main()
+#include "sw2_zipfs.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -55,7 +59,7 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.5.0"
+#define SW2RPGMGL_VERSION "0.5.1"
 #endif
 
 namespace {
@@ -3568,6 +3572,9 @@ int main(int argc, char* argv[]) {
   logMsg("selfNro:     %s", g_selfNro.c_str());
   logMsg("launcherDir: %s", g_launcherDir.c_str());
   logMsg("gameDir:     %s", g_gameDir.c_str());
+#ifdef __SWITCH__
+  if (*sw2zip_status()) logMsg("%s", sw2zip_status());
+#endif
   loadButtonMap(g_gameDir);
   logMsg("returnNro:   %s", g_returnNro.c_str());
   logMsg("projectId:   %s", g_projectId.c_str());

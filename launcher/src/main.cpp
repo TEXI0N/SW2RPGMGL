@@ -21,6 +21,8 @@
 
 #include "exe_icon.h"
 #include "sw2_json.h"
+#include "sw2_zipfs.h"
+#include "game_delete.h"
 
 #include <algorithm>
 #include <cctype>
@@ -48,7 +50,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.5.0"
+#define SW2RPGMGL_VERSION "0.5.1"
 #endif
 
 namespace {
@@ -147,7 +149,7 @@ struct DirEntryInfo {
 
 std::vector<DirEntryInfo> listDirEntries(const std::string& dir) {
     std::vector<DirEntryInfo> out;
-    if (dir.compare(0, 5, "sdmc:") == 0) {
+    if (dir.compare(0, 5, "sdmc:") == 0 && !sw2zip_covers(dir.c_str())) {  // a game in a .sw2zip: readdir below
         FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc");
         std::string p = dir.substr(5);
         if (p.empty()) p = "/";
@@ -1089,7 +1091,7 @@ ImageRGBA loadGameIconRaw(const std::string& path) {
 // ============================================================================
 // Game Discovery & Metadata (Exact Parity with loader/src/games.ts)
 // ============================================================================
-enum class GameEngine { MV, MZ, VXAce, VX, XP, Wolf, EasyRPG, Packed, Unsupported };  // Packed: a .sw2zip, unpacked on first start  // new ones at the end: launcher.json keeps the numbers
+enum class GameEngine { MV, MZ, VXAce, VX, XP, Wolf, EasyRPG, Packed, Unsupported };  // Packed: a .sw2zip that cannot be played as it is  // new ones at the end: launcher.json keeps the numbers
 
 struct GameEntry {
     std::string id;
@@ -1107,9 +1109,9 @@ struct GameEntry {
     long long lastPlayed = 0;  // 0 = never started from the launcher
     bool hidden = false;       // hidden from the list (shown with ZL)
     std::string baseTitle;     // the name without the one set in sw2rpgmgl.json
-    std::vector<std::string> packParts;  // Packed: the archive files (part order)
-    uint64_t packBytes = 0;              // Packed: their size
-    std::string unsupportedWhy;          // Unsupported: why it cannot run (shown in the list)
+    std::vector<std::string> packParts;  // a game in a .sw2zip: the archive files (part order), else empty
+    uint64_t packBytes = 0;              // their size
+    std::string unsupportedWhy;          // why it cannot run (shown in the list); Packed: empty when unpacking helps
 
     // Lazily decoded icon cache
     bool iconAttempted = false;
@@ -1146,7 +1148,7 @@ const char* engineFullLabel(GameEngine e) {
         case GameEngine::XP: return "RPG Maker XP (mkxp-z)";
         case GameEngine::Wolf: return "WOLF RPG Editor (Woditor ARM64)";
         case GameEngine::EasyRPG: return "RPG Maker 2000 / 2003 (EasyRPG)";
-        case GameEngine::Packed: return "Packed game (unpacked on first start)";
+        case GameEngine::Packed: return "Packed game (has to be unpacked)";
         case GameEngine::Unsupported: return "Not supported";
     }
     return "RPG Maker MV";
@@ -1456,7 +1458,9 @@ bool tryInspectFolder(const std::string& id, const std::string& folderName,
     }
 
     bool hasRgssAssets = hasRgss3a || hasRgss2a || hasRgssad || hasScripts3 || hasScripts2 || hasScripts1;
-    if (iniInfo.valid || hasRgssAssets) {
+    // (a changed Game.ini beside the kept saves of a deleted .sw2zip is no game)
+    const bool leftover = !hasRgssAssets && isRegularFile(gameDir + "/" + sw2zip::kMarker) && !sw2zip_covers(gameDir.c_str());
+    if ((iniInfo.valid && !leftover) || hasRgssAssets) {
         GameEntry g;
         g.id = id;
         g.folderName = folderName;
@@ -1580,7 +1584,9 @@ bool inspectUnsupported(const std::string& id, const std::string& folderName, co
     return true;
 }
 
-void scanGamesRoot(const std::string& rootDir, const std::string& idPrefix, std::vector<GameEntry>& games) {
+// skip: folder names (lower case) that belong to an archive
+void scanGamesRoot(const std::string& rootDir, const std::string& idPrefix, std::vector<GameEntry>& games,
+                   const std::set<std::string>& skip = {}) {
     if (!isDir(rootDir)) return;
     for (const auto& ent : listDirEntries(rootDir)) {
         if (g_cancelScan) return;
@@ -1588,7 +1594,8 @@ void scanGamesRoot(const std::string& rootDir, const std::string& idPrefix, std:
         const std::string& name = ent.name;
         if (name.empty() || name[0] == '.') continue;
         std::string lower = toLower(name);
-        if (IGNORED_DIRS.count(lower)) continue;
+        if (IGNORED_DIRS.count(lower) || skip.count(lower)) continue;
+        if (endsWithIgnoreCase(lower, ".sw2old")) continue;  // GameUnpacker's
         if (lower.size() > 10 && lower.compare(lower.size() - 10, 10, ".unpacking") == 0) continue;  // GameUnpacker's
         std::string dir = rootDir + "/" + name;
 
@@ -1667,22 +1674,53 @@ std::vector<PackedGame> findPackedGames(const std::string& launcherDir) {
 
 std::vector<GameEntry> discoverGames(const std::string& launcherDir) {
     std::vector<GameEntry> games;
+    // Games in a .sw2zip are played straight from it (sw2_zipfs.h): the archive is mounted at games/<Game>/, where the
+    // game's saves and settings go. A normal folder of that name (no marker file) wins, and the archive is left out.
+    std::vector<PackedGame> packs = findPackedGames(launcherDir);
+    std::set<std::string> packDirs;
+    for (size_t i = 0; i < packs.size();) {
+        if (sw2zip::isUnpacked(launcherDir + "/games/" + packs[i].name)) {
+            logMsg("[games] %s.sw2zip skipped: the folder games/%s exists already", packs[i].name.c_str(), packs[i].name.c_str());
+            packs.erase(packs.begin() + static_cast<long>(i));
+        } else {
+            packDirs.insert(toLower(packs[i++].name));
+        }
+    }
     // Primary location: <launcherDir>/games/
-    scanGamesRoot(launcherDir + "/games", "games", games);
-    // Packed games are in the list too (unpacked when first started), unless their folder is there already
-    for (PackedGame& p : findPackedGames(launcherDir)) {
+    scanGamesRoot(launcherDir + "/games", "games", games, packDirs);
+    for (PackedGame& p : packs) {
         if (g_cancelScan) break;
         const std::string dir = launcherDir + "/games/" + p.name;
-        if (isDir(dir)) {
-            logMsg("[games] %s.sw2zip skipped: the folder games/%s exists already", p.name.c_str(), p.name.c_str());
-            continue;
+        const std::string id = "games/" + p.name;
+        std::string why;
+        const uint64_t t0 = armGetSystemTick();
+        if (sw2zip::mount(dir, p.parts, &why)) {
+            GameEntry z;
+            bool found = tryInspectFolder(id, p.name, dir, z);
+            for (const auto& sub : found ? std::vector<DirEntryInfo>() : listDirEntries(dir)) {  // one folder deeper
+                if (!sub.isDir || sub.name[0] == '.' || IGNORED_DIRS.count(toLower(sub.name))) continue;
+                if ((found = tryInspectFolder(id + "/" + sub.name, p.name, dir + "/" + sub.name, z))) break;
+            }
+            if (found) {
+                z.packParts = std::move(p.parts);
+                z.packBytes = p.archiveBytes;
+                logMsg("[games] + '%s' [%s] (from %s.sw2zip, %zu part(s), %llu MB, %.0f ms)", z.title.c_str(),
+                       engineBadgeLabel(z.engine), p.name.c_str(), z.packParts.size(), (unsigned long long)(z.packBytes >> 20),
+                       static_cast<double>(armTicksToNs(armGetSystemTick() - t0)) / 1e6);
+                games.push_back(std::move(z));
+                continue;
+            }
+            why = "no game found in it";
+            sw2zip::unmount(dir);
         }
+        logMsg("[games] %s.sw2zip cannot be played as it is: %s", p.name.c_str(), why.c_str());
         GameEntry g;
-        g.id = "games/" + p.name;
+        g.id = id;
         g.folderName = p.name;
         g.title = g.baseTitle = p.name;
         g.engine = GameEngine::Packed;
         g.gameDir = dir;
+        if (why.find("compressed") == std::string::npos && why != "no game found in it") g.unsupportedWhy = "not complete: still being copied? (X: Rescan SD Card)";
         g.packParts = std::move(p.parts);
         g.packBytes = p.archiveBytes;
         logMsg("[games] + '%s' [PACKED] (%zu part(s), %llu MB)", g.title.c_str(), g.packParts.size(),
@@ -1766,7 +1804,7 @@ bool sameGames(const std::vector<GameEntry>& a, const std::vector<GameEntry>& b)
         if (o.title != g.title || o.baseTitle != g.baseTitle || o.engine != g.engine || o.gameDir != g.gameDir ||
             o.wwwRoot != g.wwwRoot || o.saveDir != g.saveDir || o.iconPath != g.iconPath ||
             o.pluginCount != g.pluginCount || o.saveCount != g.saveCount || o.encrypted != g.encrypted ||
-            o.folderName != g.folderName || o.packParts != g.packParts || o.packBytes != g.packBytes)
+            o.folderName != g.folderName || o.packParts != g.packParts || o.packBytes != g.packBytes || o.unsupportedWhy != g.unsupportedWhy)
             return false;
     }
     return true;
@@ -1929,6 +1967,7 @@ GameEntry scanDetailsOnly(const GameEntry& g) {
     c.id = g.id; c.folderName = g.folderName; c.engine = g.engine; c.title = g.title; c.baseTitle = g.baseTitle;
     c.gameDir = g.gameDir; c.wwwRoot = g.wwwRoot; c.saveDir = g.saveDir; c.iconPath = g.iconPath;
     c.pluginCount = g.pluginCount; c.saveCount = g.saveCount; c.encrypted = g.encrypted;
+    c.packParts = g.packParts; c.packBytes = g.packBytes;
     return c;
 }
 
@@ -1970,6 +2009,13 @@ void writeLauncherStore(const std::string& launcherDir) {
             jsonSet(d, "plugins", jNum(g.pluginCount));
             jsonSet(d, "saves", jNum(g.saveCount));
             jsonSet(d, "encrypted", jBool(g.encrypted));
+            if (!g.packParts.empty()) {
+                JVal a;
+                a.type = JVal::Arr;
+                for (const auto& p : g.packParts) a.arr.push_back(jStr(p));
+                jsonSet(d, "archives", std::move(a));
+                jsonSet(d, "archiveBytes", jNum(static_cast<long long>(g.packBytes)));
+            }
             jsonSet(e, "scan", std::move(d));
         }
         jsonSet(games, id, std::move(e));
@@ -2044,6 +2090,11 @@ void loadLauncherStore(const std::string& launcherDir) {
                     g.pluginCount = static_cast<int>(jGetNum(*d, "plugins"));
                     g.saveCount = static_cast<int>(jGetNum(*d, "saves"));
                     g.encrypted = jGetBool(*d, "encrypted");
+                    const JVal* packs = jsonGet(*d, "archives");
+                    if (packs && packs->type == JVal::Arr) {
+                        for (const auto& p : packs->arr) if (p.type == JVal::Str) g.packParts.push_back(p.s);
+                        g.packBytes = static_cast<uint64_t>(jGetNum(*d, "archiveBytes"));
+                    }
                     g_store.cache.push_back(std::move(g));
                 }
             }
@@ -2095,7 +2146,14 @@ void saveGameHistory(const std::string& launcherDir, const std::map<std::string,
 bool loadGameCache(const std::string& launcherDir, std::vector<GameEntry>& games) {
     loadLauncherStore(launcherDir);
     if (!g_store.hasCache) return false;
-    games = g_store.cache;
+    games.clear();
+    for (const GameEntry& g : g_store.cache) {
+        if (!g.packParts.empty()) {  // its archive again, so it can be started right away
+            const std::string dir = launcherDir + "/games/" + g.folderName;
+            if (sw2zip::isUnpacked(dir) || !sw2zip::mount(dir, g.packParts, nullptr)) continue;  // the scan sorts it out
+        }
+        games.push_back(g);
+    }
     logMsg("[games] %zu game(s) from launcher.json; scanning the SD card in the background", games.size());
     return true;
 }
@@ -2345,6 +2403,9 @@ std::vector<SettingDef> settingDefsFor(GameEngine e, const std::string& gameDir 
                      {{nullptr, "Default (Sharp)", false}, {"sharp", "Sharp", false}, {"bilinear", "Smooth", false},
                       {"nearest", "Crisp", false}, {"bicubic", "Bicubic", false}, {"lanczos", "Lanczos3", false},
                       {"xbrz", "xBRZ", false}}});
+        // Text and windows drawn at 2x (mkxp-z's high-res mode, patch_sharp_text)
+        d.push_back({SettingDef::Choice, "Sharp Text", "sharpText",
+                     {{nullptr, "Default (Off)", false}, {"true", "On", true}, {"false", "Off", true}}});
     }
     if (e == GameEngine::Wolf) {
         // What the game sees: a keyboard (default) or a gamepad (also in the Quick Menu): wolf-engine loadInputMode
@@ -3207,10 +3268,22 @@ public:
 
     static std::vector<Pack> find(const std::string& launcherDir) { return findPackedGames(launcherDir); }
 
-    // Left over from an interrupted run: games/<Game>.unpacking
+    // Left over from an interrupted run: games/<Game>.unpacking, and games/<Game>.sw2old (the saves of a game that was
+    // played from its archive: see run())
     static void removeLeftovers(const std::string& launcherDir) {
         const std::string dir = launcherDir + "/games";
         for (const auto& e : listDirEntries(dir)) {
+            if (e.isDir && e.name.size() > 7 && e.name.compare(e.name.size() - 7, 7, ".sw2old") == 0) {
+                const std::string old = dir + "/" + e.name, game = old.substr(0, old.size() - 7);
+                if (isDir(game)) {
+                    logMsg("[unpack] removing %s", e.name.c_str());
+                    removeTree(old);
+                } else {
+                    logMsg("[unpack] %s back in place", e.name.c_str());
+                    rename(old.c_str(), game.c_str());
+                }
+                continue;
+            }
             const std::string suffix = ".unpacking";
             if (e.isDir && e.name.size() > suffix.size() &&
                 e.name.compare(e.name.size() - suffix.size(), suffix.size(), suffix) == 0) {
@@ -3292,6 +3365,35 @@ private:
             const std::string part = rel->substr(start, end - start);
             if (part == "." || part == ".." || (part.empty() && end != rel->size())) return false;
             start = end + 1;
+        }
+        return true;
+    }
+    static bool copyFile(const std::string& from, const std::string& to) {
+        FILE* a = fopen(from.c_str(), "rb");
+        if (!a) return false;
+        remove(to.c_str());
+        FILE* b = fopen(to.c_str(), "wb");
+        bool ok = b != nullptr;
+        std::vector<char> buf(256 * 1024);
+        size_t n;
+        while (ok && (n = fread(buf.data(), 1, buf.size(), a)) > 0) ok = fwrite(buf.data(), 1, n, b) == n;
+        if (ferror(a)) ok = false;
+        fclose(a);
+        if (b && fclose(b) != 0) ok = false;
+        return ok;
+    }
+    // The saves and changes of a game that was played from its archive, into the unpacked copy. Copied, not moved:
+    // the originals stay until the unpacked game is in place.
+    static bool copyOwnFiles(const std::string& from, const std::string& to, bool top = true) {
+        for (const auto& e : listDirEntries(from)) {
+            if (top && (e.name == sw2zip::kMarker || e.name == sw2zip::kDeleted)) continue;
+            const std::string a = from + "/" + e.name, b = to + "/" + e.name;
+            if (e.isDir) {
+                mkdir(b.c_str(), 0777);
+                if (!copyOwnFiles(a, b, false)) return false;
+            } else if (!copyFile(a, b)) {
+                return false;
+            }
         }
         return true;
     }
@@ -3503,7 +3605,8 @@ private:
             }
             const std::string target = gamesDir + "/" + pack.name;
             const std::string tmp = target + ".unpacking";
-            if (isDir(target)) {
+            const bool played = isRegularFile(target + "/" + sw2zip::kMarker);  // only its saves and changes are in there
+            if (isDir(target) && !played) {
                 addError(pack.name + ": a folder with this name already exists (delete it first)");
                 continue;
             }
@@ -3528,12 +3631,29 @@ private:
                 logMsg("[unpack] %s: %s after %.1f s; archives kept", pack.name.c_str(), cancel_ ? "cancelled" : "failed", secs);
                 continue;
             }
+            const std::string old = target + ".sw2old";
+            if (played) {
+                std::istringstream gone(readTextFile(target + "/" + sw2zip::kDeleted, 16 * 1024 * 1024));
+                for (std::string rel; std::getline(gone, rel);) {
+                    const std::string p = tmp + "/" + rel;
+                    if (!rel.empty() && remove(p.c_str()) != 0) rmdir(p.c_str());
+                }
+                if (!copyOwnFiles(target, tmp) || rename(target.c_str(), old.c_str()) != 0) {
+                    addError(pack.name + ": its saves could not be copied (SD card full?); nothing was changed");
+                    removeTree(tmp);
+                    continue;
+                }
+            }
             if (rename(tmp.c_str(), target.c_str()) != 0) {
+                if (played) rename(old.c_str(), target.c_str());
                 addError(pack.name + ": cannot rename the unpacked folder (errno " + std::to_string(errno) + ")");
                 removeTree(tmp);
                 continue;
             }
-            for (const std::string& part : pack.parts) remove(part.c_str());
+            for (const std::string& part : pack.parts) {
+                if (remove(part.c_str()) != 0) addError(part.substr(part.rfind('/') + 1) + " could not be deleted: delete it yourself");
+            }
+            if (played) removeTree(old);
             okCount_ += 1;
             logMsg("[unpack] %s: %llu files, %.0f MB in %.1f s (%.0f files/s, %.1f MB/s, %d at once)", pack.name.c_str(),
                    (unsigned long long)files.load(), static_cast<double>(bytes.load()) / 1048576.0, secs,
@@ -3565,7 +3685,9 @@ private:
 class GameDeleter {
 public:
     enum State { Idle, Running, Done };
-    bool start(const std::string& launcherDir, const std::vector<std::string>& paths, const std::string& title) {
+    // keep: what stays of the folders among the paths (archives always go)
+    bool start(const std::string& launcherDir, const std::vector<std::string>& paths, const std::string& title,
+               gamedelete::Keep keep) {
         if (state_ == Running) return false;
         if (work_.joinable()) work_.join();
         const std::string games = launcherDir + "/games/";
@@ -3586,25 +3708,34 @@ public:
         }
         paths_ = paths;
         title_ = title;
-        files_ = 0;
-        failed_ = 0;
+        count_.files = 0;
+        count_.failed = 0;
+        kept_ = false;
+        askedToKeep_ = keep != gamedelete::Keep::Nothing;
         state_ = Running;
-        work_ = std::thread([this]() {
+        work_ = std::thread([this, keep, games]() {
             const uint64_t t0 = armGetSystemTick();
             for (const std::string& p : paths_) {
                 struct stat st {};
                 if (stat(p.c_str(), &st) != 0) continue;
-                if (S_ISDIR(st.st_mode)) removeTree(p);
-                else if (remove(p.c_str()) == 0) files_ += 1;
-                else failed_ += 1;
+                if (!S_ISDIR(st.st_mode)) {
+                    if (remove(p.c_str()) == 0) count_.files += 1;
+                    else count_.failed += 1;
+                } else if (!gamedelete::removeTree(p, keep, count_) && keep != gamedelete::Keep::Nothing) {
+                    kept_ = true;
+                    // the marker of a folder with saves only: a .sw2zip of this name copied later uses them
+                    if (p.find('/', games.size()) == std::string::npos) {
+                        if (FILE* f = fopen((p + "/" + sw2zip::kMarker).c_str(), "ab")) fclose(f);
+                    }
+                }
             }
             for (const std::string& p : paths_) {
                 struct stat st {};
-                if (stat(p.c_str(), &st) == 0) failed_ += 1;  // still there
+                if (stat(p.c_str(), &st) == 0 && !(kept_ && S_ISDIR(st.st_mode))) count_.failed += 1;  // still there
             }
-            logMsg("[delete] '%s': %llu files removed in %.1f s%s", title_.c_str(), (unsigned long long)files_.load(),
+            logMsg("[delete] '%s': %llu files removed in %.1f s%s%s", title_.c_str(), (unsigned long long)count_.files.load(),
                    static_cast<double>(armTicksToNs(armGetSystemTick() - t0)) / 1e9,
-                   failed_ ? " (some could not be removed)" : "");
+                   kept_ ? ", saves kept" : keep == gamedelete::Keep::Nothing ? ", everything" : ", no saves found to keep", count_.failed ? " (some could not be removed)" : "");
             state_ = Done;
         });
         return true;
@@ -3614,49 +3745,27 @@ public:
         state_ = Idle;
     }
     int state() const { return state_; }
-    uint64_t files() const { return files_; }
-    bool failed() const { return failed_ > 0; }
+    uint64_t files() const { return count_.files; }
+    bool failed() const { return count_.failed > 0; }
+    bool askedToKeep() const { return askedToKeep_; }
+    bool kept() const { return kept_; }  // saves were there and stayed
     const std::string& title() const { return title_; }
     ~GameDeleter() {
         if (work_.joinable()) work_.join();
     }
 
 private:
-    // The folder is listed first and changed afterwards (removing entries while reading a folder can skip some).
-    // Any name works the same way: UTF-8 (Japanese, accents, ...) and names starting with '.' (.git, .DS_Store).
-    // A name the card refuses is counted as failed, never fatal; the rest is still deleted.
-    void removeTree(const std::string& path, int depth = 0) {
-        std::vector<std::pair<std::string, bool>> entries;  // name, is a folder
-        if (DIR* d = opendir(path.c_str())) {
-            while (struct dirent* e = readdir(d)) {
-                const std::string name = e->d_name;
-                if (name.empty() || name == "." || name == "..") continue;
-                bool dir = e->d_type == DT_DIR;
-                if (e->d_type == DT_UNKNOWN) {
-                    struct stat st {};
-                    dir = stat((path + "/" + name).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-                }
-                entries.emplace_back(name, dir);
-            }
-            closedir(d);
-        }
-        for (const auto& [name, dir] : entries) {
-            const std::string p = path + "/" + name;
-            if (dir && depth < 64) removeTree(p, depth + 1);
-            else if (remove(p.c_str()) == 0) files_ += 1;
-            else if (rmdir(p.c_str()) != 0) failed_ += 1;  // a folder the listing did not mark as one
-        }
-        if (rmdir(path.c_str()) != 0) failed_ += 1;
-    }
     std::vector<std::string> paths_;
     std::string title_;
     std::thread work_;
     std::atomic<int> state_{Idle};
-    std::atomic<uint64_t> files_{0};
-    std::atomic<int> failed_{0};
+    std::atomic<bool> kept_{false};
+    bool askedToKeep_ = false;
+    gamedelete::Count count_;
 };
 
 int main(int argc, char* argv[]) {
+    sw2zip::install();  // before any file is opened (sw2_zipfs.h)
     g_bootTicks = armGetSystemTick();
 
     std::string selfNro = (argc > 0 && argv[0] && argv[0][0])
@@ -3673,11 +3782,12 @@ int main(int argc, char* argv[]) {
     Updater::recoverOldFiles(launcherDir);
     Updater updater(launcherDir);  // asks GitHub for a newer release on its own thread; never waited for
     updater.startCheck();
-    // Packed games (<Game>.sw2zip in games/): in the list, unpacked when first started (A) or all at once (X menu)
+    // Games in a .sw2zip are played from it; the X menu unpacks one or all of them
     GameUnpacker::removeLeftovers(launcherDir);
     GameUnpacker unpacker;
     GameDeleter deleter;
     bool delOpen = false;
+    bool delRescan = false;          // a full scan is needed after the delete
     std::string delId;               // the game asked about
     std::vector<std::string> delPaths;
     std::string delWhat;             // folder / archive names shown in the dialog
@@ -3828,6 +3938,22 @@ int main(int argc, char* argv[]) {
     std::string nextLoadPath;
     std::string nextLoadArgs;
 
+    auto packOf = [](const GameEntry& g) {
+        PackedGame pg;
+        pg.name = g.folderName;
+        pg.parts = g.packParts;
+        pg.archiveBytes = g.packBytes;
+        return pg;
+    };
+    auto canUnpack = [](const GameEntry& g) {
+        return !g.packParts.empty() && (g.engine != GameEngine::Packed || g.unsupportedWhy.empty());
+    };
+    auto askUnpack = [&](const GameEntry& g) {
+        if (unpacker.state() != GameUnpacker::Idle) return;
+        unpPacks = {packOf(g)};
+        unpLaunchId = g.id;
+        unpOpen = true;
+    };
     auto tryLaunchSelected = [&]() {
         if (games.empty() || selected < 0 || selected >= static_cast<int>(games.size())) return;
         GameEntry& g = games[selected];
@@ -3836,14 +3962,15 @@ int main(int argc, char* argv[]) {
             return;
         }
         if (g.engine == GameEngine::Packed) {  // unpacked (asked); A starts it afterwards
-            if (unpacker.state() != GameUnpacker::Idle) return;
-            PackedGame pg;
-            pg.name = g.folderName;
-            pg.parts = g.packParts;
-            pg.archiveBytes = g.packBytes;
-            unpPacks = {pg};
-            unpLaunchId = g.id;
-            unpOpen = true;
+            if (!g.unsupportedWhy.empty()) {
+                showToast("This archive is " + g.unsupportedWhy, 3500.0);
+                return;
+            }
+            askUnpack(g);
+            return;
+        }
+        if (!g.packParts.empty() && !sw2zip::makeFolder(launcherDir + "/games/" + g.folderName)) {
+            showToast("Cannot make games/" + g.folderName + "/ for the saves (SD card full?)", 4000.0);
             return;
         }
         state.lastGameId = g.id;
@@ -3917,13 +4044,18 @@ int main(int argc, char* argv[]) {
         }
     };
 
-    auto rescan = [&]() {
-        if (scanThread.joinable()) {  // a background scan still running: stop it, it is redone here
+    auto stopScan = [&]() {
+        if (scanThread.joinable()) {
             g_cancelScan = true;
             scanThread.join();
             g_cancelScan = false;
         }
         scanDone = false;
+    };
+    // An archive has to be closed before it is unpacked or deleted (a rescan follows both)
+    auto closeArchivesOf = [&](const std::string& folderName) { sw2zip::unmount(launcherDir + "/games/" + folderName); };
+    auto rescan = [&]() {
+        stopScan();  // a background scan still running is redone here
         iconLoader.clear();  // an icon file may have been replaced
         iconCache.clear();
         iconCacheDirty = false;
@@ -3998,7 +4130,7 @@ int main(int argc, char* argv[]) {
     int updDragY = -1;
     int updDragAccum = 0;
     // Launcher menu (X): game settings, hide, hidden games, sort, rescan, update check, exit
-    enum MenuItem { MenuSettings, MenuHide, MenuDelete, MenuShowHidden, MenuSort, MenuJit, MenuLog, MenuRescan,
+    enum MenuItem { MenuSettings, MenuHide, MenuUnpack, MenuDelete, MenuShowHidden, MenuSort, MenuJit, MenuLog, MenuRescan,
                     MenuUnpackAll, MenuUpdate, MenuExit, MenuCount };
     // Log detail for all games (a game's own Log setting wins): "log" in <launcherDir>/sw2rpgmgl.json, read by
     // every engine when the game's sw2rpgmgl.json has none
@@ -4343,18 +4475,28 @@ int main(int argc, char* argv[]) {
         if (delOpen) {
             const int ds = deleter.state();
             if (ds == GameDeleter::Idle) {
-                if (kDown & HidNpadButton_Y) {
+                if (kDown & (HidNpadButton_Y | HidNpadButton_X)) {  // Y: everything, X: not the saves
+                    const bool keepSaves = !(kDown & HidNpadButton_Y);
+                    delRescan = scanThread.joinable();  // that scan is stopped here: done again afterwards
+                    gamedelete::Keep keep = keepSaves ? gamedelete::Keep::Saves : gamedelete::Keep::Nothing;
+                    stopScan();
+                    for (const auto& g : allGames) {
+                        if (g.id != delId || g.packParts.empty()) continue;
+                        closeArchivesOf(g.folderName);
+                        if (keepSaves) keep = gamedelete::Keep::OwnFiles;
+                    }
                     std::string title;
                     for (const auto& g : allGames) if (g.id == delId) title = g.title;
-                    if (!deleter.start(launcherDir, delPaths, title)) {
+                    if (!deleter.start(launcherDir, delPaths, title, keep)) {
                         delOpen = false;
+                        rescan();  // its archive is open again
                         showToast("This game's folder is not inside games/: not deleted", 3200.0);
                     }
                 } else if (kDown & (HidNpadButton_B | HidNpadButton_A | HidNpadButton_Plus)) {
-                    delOpen = false;  // A does not delete: only Y does
+                    delOpen = false;  // A does not delete: only Y and X do
                 }
             } else if (ds == GameDeleter::Done) {
-                const bool failed = deleter.failed();
+                const bool failed = deleter.failed(), kept = deleter.kept();
                 const std::string title = deleter.title();
                 deleter.finish();
                 delOpen = false;
@@ -4362,9 +4504,16 @@ int main(int argc, char* argv[]) {
                 std::string keep;
                 if (selected + 1 < static_cast<int>(games.size())) keep = games[selected + 1].id;
                 else if (selected > 0) keep = games[selected - 1].id;
-                rescan();
+                if (failed || delRescan) {
+                    rescan();
+                } else {
+                    allGames.erase(std::remove_if(allGames.begin(), allGames.end(), [&](const GameEntry& g) { return g.id == delId; }),
+                                   allGames.end());
+                    saveGameCache(launcherDir, allGames);
+                    rebuildView("");
+                }
                 if (!keep.empty()) rebuildView(keep);
-                showToast(failed ? "Deleted " + title + " (some files could not be removed)" : "Deleted: " + title, 2600.0);
+                showToast(failed ? "Deleted " + title + " (some files could not be removed)" : "Deleted: " + title + (kept ? "   (saves kept)" : deleter.askedToKeep() ? "   (it had no saves)" : ""), 2600.0);
             }
             frameChanged = true;
             kDown = 0;  // nothing else gets input while the dialog is open
@@ -4375,6 +4524,8 @@ int main(int argc, char* argv[]) {
             const int us = unpacker.state();
             if (us == GameUnpacker::Idle) {
                 if (kDown & HidNpadButton_A) {
+                    stopScan();
+                    for (const auto& p : unpPacks) closeArchivesOf(p.name);
                     unpacker.start(launcherDir, unpPacks);
                 } else if (kDown & (HidNpadButton_B | HidNpadButton_Plus)) {
                     unpOpen = false;
@@ -4401,7 +4552,8 @@ int main(int argc, char* argv[]) {
         if (unpRescan) {
             rescan();  // keeps the selection: a packed game becomes the unpacked one (same id)
             if (!unpLaunchId.empty()) {
-                if (selectedId() == unpLaunchId && !games.empty() && games[selected].engine != GameEngine::Packed) {
+                if (!games.empty() && games[selected].packParts.empty() &&
+                    (selectedId() == unpLaunchId || selectedId().rfind(unpLaunchId + "/", 0) == 0)) {
                     showToast("Unpacked: " + games[selected].title + "   (A starts it)", 3000.0);
                 } else {
                     showToast("The unpacked game was not found as a game in games/", 4000.0);
@@ -4502,7 +4654,10 @@ int main(int argc, char* argv[]) {
         const bool menuWasOpen = menuOpen;
         if (menuOpen) {
             const bool hasGame = !games.empty();
-            auto enabled = [&](int i) { return hasGame || (i != MenuSettings && i != MenuHide && i != MenuDelete); };
+            auto enabled = [&](int i) {
+                if (i == MenuUnpack) return hasGame && canUnpack(games[selected]);
+                return hasGame || (i != MenuSettings && i != MenuHide && i != MenuDelete);
+            };
             auto step = [&](int d) {
                 for (int k = 0; k < MenuCount; k++) {
                     menuSel = (menuSel + d + MenuCount) % MenuCount;
@@ -4529,12 +4684,14 @@ int main(int argc, char* argv[]) {
                 switch (menuSel) {
                     case MenuSettings: menuOpen = false; openSettings(); break;
                     case MenuHide: menuOpen = false; toggleHidden(); break;
+                    case MenuUnpack: menuOpen = false; askUnpack(games[selected]); break;
                     case MenuDelete: {
                         const GameEntry& g = games[selected];
                         delPaths.clear();
                         delWhat.clear();
-                        if (g.engine == GameEngine::Packed) {
+                        if (!g.packParts.empty()) {  // the archives, and the folder with the saves (when there is one)
                             delPaths = g.packParts;
+                            delPaths.push_back(launcherDir + "/games/" + g.folderName);
                             for (const auto& part : g.packParts) {
                                 delWhat += (delWhat.empty() ? "" : ", ") + part.substr(part.rfind('/') + 1);
                             }
@@ -4555,12 +4712,7 @@ int main(int argc, char* argv[]) {
                     case MenuUnpackAll: {
                         std::vector<PackedGame> packs;
                         for (const auto& g : allGames) {
-                            if (g.engine != GameEngine::Packed) continue;
-                            PackedGame pg;
-                            pg.name = g.folderName;
-                            pg.parts = g.packParts;
-                            pg.archiveBytes = g.packBytes;
-                            packs.push_back(std::move(pg));
+                            if (!g.packParts.empty() && (g.engine != GameEngine::Packed || g.unsupportedWhy.empty())) packs.push_back(packOf(g));
                         }
                         if (packs.empty()) {
                             showToast("No packed games (.sw2zip) in games/", 2600.0);
@@ -5029,8 +5181,9 @@ int main(int argc, char* argv[]) {
                     snprintf(metaBuf, sizeof(metaBuf), "%s/   \xE2\x80\xA2   not supported: %s", g.folderName.c_str(),
                              g.unsupportedWhy.c_str());
                 } else if (g.engine == GameEngine::Packed) {
-                    snprintf(metaBuf, sizeof(metaBuf), "%s.sw2zip   \xE2\x80\xA2   %.1f GB   \xE2\x80\xA2   unpacked when first started",
-                             g.folderName.c_str(), static_cast<double>(g.packBytes) / (1024.0 * 1024.0 * 1024.0));
+                    snprintf(metaBuf, sizeof(metaBuf), "%s.sw2zip   \xE2\x80\xA2   %.1f GB   \xE2\x80\xA2   %s",
+                             g.folderName.c_str(), static_cast<double>(g.packBytes) / (1024.0 * 1024.0 * 1024.0),
+                             g.unsupportedWhy.empty() ? "has to be unpacked" : g.unsupportedWhy.c_str());
                 } else if (g.engine == GameEngine::MV || g.engine == GameEngine::MZ) {
                     if (g.saveCount > 0) {
                         snprintf(metaBuf, sizeof(metaBuf), "%s/   \xE2\x80\xA2   %d save%s   \xE2\x80\xA2   %d plugin%s",
@@ -5064,6 +5217,10 @@ int main(int argc, char* argv[]) {
                         snprintf(metaBuf, sizeof(metaBuf), "%s/   \xE2\x80\xA2   no saves yet   \xE2\x80\xA2   mkxp-z runtime",
                                  g.folderName.c_str());
                     }
+                }
+                if (!g.packParts.empty() && g.engine != GameEngine::Packed) {  // "<Game>/ ..." -> "<Game>.sw2zip ..."
+                    const std::string rest = std::string(metaBuf).substr(std::min(strlen(metaBuf), g.folderName.size() + 1));
+                    snprintf(metaBuf, sizeof(metaBuf), "%s.sw2zip%s", g.folderName.c_str(), rest.c_str());
                 }
                 font.drawText(canvas, font.truncate(metaBuf, 14, listW - (textX - padX) - 20),
                               textX, cy + 46, 14, isSel ? hexColor(0x9eb4e8) : hexColor(0x73809e));
@@ -5104,7 +5261,7 @@ int main(int argc, char* argv[]) {
                 font.drawText(canvas, font.truncate(sel.title, 21, dMaxW),
                               detailX + detailW / 2, biy + bigIcon + 18, 21, hexColor(0xffffff),
                               FontRenderer::Align::Center);
-                font.drawText(canvas, font.truncate("Folder: " + sel.folderName + "/", 14, dMaxW),
+                font.drawText(canvas, font.truncate(sel.packParts.empty() ? "Folder: " + sel.folderName + "/" : "Plays from: " + sel.folderName + ".sw2zip", 14, dMaxW),
                               detailX + detailW / 2, biy + bigIcon + 50, 14, hexColor(0x8294be),
                               FontRenderer::Align::Center);
 
@@ -5139,7 +5296,7 @@ int main(int argc, char* argv[]) {
                     rows = {
                         {"Status", "Packed (.sw2zip)"},
                         {"Size", sizeStr},
-                        {"Start", "A unpacks it, then starts it"},
+                        {"Start", sel.unsupportedWhy.empty() ? "A unpacks it, then starts it" : "Not possible: archive not complete"},
                         {"All at once", "X menu: Unpack All Packed Games"},
                     };
                 } else if (sel.engine == GameEngine::MV) {
@@ -5216,7 +5373,7 @@ int main(int argc, char* argv[]) {
                 playBtnRect = {detailX + dPad, contentY + contentH - 74, detailW - dPad * 2, 50};
                 canvas.drawRoundedRect(playBtnRect.x, playBtnRect.y, playBtnRect.w, playBtnRect.h,
                                        10, engineReady ? hexColor(0x4c6ef5) : hexColor(0x4a3040));
-                font.drawText(canvas, sel.engine == GameEngine::Packed ? "A   Unpack"
+                font.drawText(canvas, sel.engine == GameEngine::Packed ? (sel.unsupportedWhy.empty() ? "A   Unpack" : "Not Complete")
                                      : sel.engine == GameEngine::Unsupported ? "Not Supported"
                                      : engineReady ? "A   Launch Game" : "Engine NRO Missing",
                               playBtnRect.x + playBtnRect.w / 2, playBtnRect.y + playBtnRect.h / 2,
@@ -5320,7 +5477,8 @@ int main(int argc, char* argv[]) {
                 const Rect rr {bx + 20, ry, boxW - 40, rowHM - 6};
                 menuRowRects.push_back(rr);
                 const bool on = k == menuSel;
-                const bool en = hasGame || (k != MenuSettings && k != MenuHide && k != MenuDelete);
+                const bool en = k == MenuUnpack ? hasGame && canUnpack(games[selected])
+                                                : hasGame || (k != MenuSettings && k != MenuHide && k != MenuDelete);
                 canvas.drawRoundedRect(rr.x, rr.y, rr.w, rr.h, 8, on ? hexColor(0x1f2942) : hexColor(0x171d2c),
                                        on ? 2 : 1, on ? hexColor(0x6c8cff) : hexColor(0x232c43));
                 std::string label, value;
@@ -5330,6 +5488,7 @@ int main(int argc, char* argv[]) {
                         label = hasGame && games[selected].hidden ? "Unhide This Game" : "Hide This Game";
                         value = "(-)";
                         break;
+                    case MenuUnpack: label = "Unpack This Game"; value = en ? ".sw2zip" : ""; break;
                     case MenuDelete: label = "Delete This Game"; break;
                     case MenuShowHidden: label = "Show Hidden Games"; value = showHidden ? "On" : "Off"; break;
                     case MenuSort: label = "Sort By"; value = sortModeLabel(state.sort); break;
@@ -5339,7 +5498,7 @@ int main(int argc, char* argv[]) {
                     case MenuUnpackAll: {
                         label = "Unpack All Packed Games";
                         int n = 0;
-                        for (const auto& g : allGames) n += g.engine == GameEngine::Packed ? 1 : 0;
+                        for (const auto& g : allGames) n += canUnpack(g) ? 1 : 0;
                         value = n ? std::to_string(n) : "None";
                         break;
                     }
@@ -5514,7 +5673,7 @@ int main(int argc, char* argv[]) {
 
         if (delOpen) {
             canvas.fillRect(0, 0, SCREEN_W, SCREEN_H, hexColor(0x05070c, 200));
-            const int boxW = 760, boxH = 260;
+            const int boxW = 760, boxH = 280;
             const int bx = (SCREEN_W - boxW) / 2, by = (SCREEN_H - boxH) / 2;
             canvas.drawRoundedRect(bx, by, boxW, boxH, 16, hexColor(0x141926), 2, hexColor(0xe0566e));
             std::string title, hint;
@@ -5523,10 +5682,10 @@ int main(int argc, char* argv[]) {
                 font.drawText(canvas, font.truncate("Delete " + title + "?", 24, boxW - 64), bx + 32, by + 26, 24,
                               hexColor(0xffffff));
                 font.drawText(canvas, font.truncate(delWhat, 16, boxW - 64), bx + 32, by + 70, 16, hexColor(0x9db4ff));
-                font.drawText(canvas, "Everything in it is deleted from the SD card, its saves too.", bx + 32, by + 104, 15,
-                              hexColor(0xffb3c1));
-                font.drawText(canvas, "This cannot be undone.", bx + 32, by + 130, 15, hexColor(0xffb3c1));
-                hint = "Y: Delete   \xE2\x80\xA2   B: Cancel";
+                font.drawText(canvas, "X   Delete the game, keep its saves and settings", bx + 32, by + 112, 17, hexColor(0xe5edff));
+                font.drawText(canvas, "Y   Delete everything, its saves too", bx + 32, by + 144, 17, hexColor(0xffb3c1));
+                font.drawText(canvas, "This cannot be undone.", bx + 32, by + 184, 15, hexColor(0x9aa8c7));
+                hint = "X: Keep saves   \xE2\x80\xA2   Y: Delete everything   \xE2\x80\xA2   B: Cancel";
             } else {
                 font.drawText(canvas, font.truncate("Deleting " + title + "\xE2\x80\xA6", 24, boxW - 64), bx + 32, by + 26, 24,
                               hexColor(0xffffff));
@@ -5666,6 +5825,7 @@ int main(int argc, char* argv[]) {
     if (iconCacheDirty) saveIconDiskCache(launcherDir, iconCache);
     updater.stop();
     unpacker.stop();  // a running unpack stops after its current file; the archives stay
+    sw2zip::closeArchives();
 
     // Clean Switch 2 teardown before exiting or chain-loading engine NRO
     framebufferClose(&fb);

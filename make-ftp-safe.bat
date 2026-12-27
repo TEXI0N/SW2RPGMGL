@@ -7,7 +7,7 @@ if "%~1"=="" (
     echo.
     echo It makes a Switch-safe copy in a "switch-safe" folder next to each game.
     echo make-ftp-safe-pack.bat packs that copy into one .sw2zip file per game: much faster over FTP,
-    echo the launcher unpacks it on the Switch.
+    echo the launcher plays the game straight from it.
     echo The files only Windows needs are left out; to keep them: %~nx0 /all "C:\path\to\GameFolder"
     pause
     exit /b 1
@@ -32,7 +32,7 @@ exit /b %SW2_RC%
 #
 # make-ftp-safe-pack.bat is the same file under another name: it then packs each copy into <Game>.sw2zip
 # (uncompressed zip, with Windows' tar.exe; games over 3.5 GB as <Game>.part1.sw2zip, .part2...). One big file moves
-# over FTP far faster than thousands of small ones; the launcher unpacks it into games/<Game>/ on the Switch.
+# over FTP far faster than thousands of small ones; the launcher plays it from the archive (which needs "stored" files: shared/sw2_zipfs.h) or unpacks it.
 #
 # The browser runtime MV / MZ games bring along for Windows (nw.dll and the files that belong to it,
 # 100-250 MB) is left out of the copy, unless /all is given. Such a copy does not start on a PC.
@@ -449,7 +449,7 @@ function New-SwitchCopy([string]$path) {
     if ($script:Pack) {
         foreach ($z in $zips) { Write-Host ('  Packed: {0} ({1:N0} MB)' -f $z, ((New-Object IO.FileInfo $z).Length / 1MB)) }
         Write-Host '  Copy the .sw2zip file(s) to sdmc:/switch/SW2RPGMGL/games/'
-        Write-Host '  The launcher unpacks them on the next start (or Rescan SD Card in its menu).'
+        Write-Host '  The launcher lists them on the next start (or Rescan SD Card in its menu); A plays them.'
     } else {
         Write-Host "  Switch-safe copy: $dst"
         Write-Host '  Copy this folder to sdmc:/switch/SW2RPGMGL/games/'

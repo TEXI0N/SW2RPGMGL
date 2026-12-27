@@ -14,7 +14,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE   := SW2RPGMGL
 APP_AUTHOR  := Texion
-APP_VERSION := 0.5.0
+APP_VERSION := 0.5.1
 APP_ICON    := ../loader/icon.jpg
 
 TARGET      := SW2RPGMGL
@@ -54,7 +54,7 @@ all: $(BUILD)/$(TARGET).nro
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/main.o: src/main.cpp src/exe_icon.h ../shared/sw2_json.h Makefile | $(BUILD)
+$(BUILD)/main.o: src/main.cpp src/exe_icon.h ../shared/sw2_json.h ../shared/sw2_zipfs.h src/game_delete.h Makefile | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD)/$(TARGET).elf: $(OBJS)

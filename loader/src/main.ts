@@ -523,6 +523,9 @@ async function boot(): Promise<void> {
     return;
   }
 
+  const zipStatus = (globalThis as any).__drNative?.zipStatus?.();
+  if (zipStatus) log(zipStatus);
+
   // Direct-launch mode (invoked by SW2RPGMGL.nro with gameDir + returnNro).
   // Inspect before acquiring screen.getContext('2d') so Live2D MV games can use Hardware WebGL2!
   if (directGameDir) {

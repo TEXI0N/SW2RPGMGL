@@ -967,6 +967,12 @@ void apply_gradient_wipe_mask(const FunctionCallbackInfo<Value> &info) {
 
 } // namespace
 
+extern "C" const char *sw2zip_status(void); // zipfs-switch.cc
+// "" for a game in a normal folder, else one line about the .sw2zip it is played from
+void zip_status(const FunctionCallbackInfo<Value> &info) {
+	info.GetReturnValue().Set(nx_str(info.GetIsolate(), sw2zip_status()));
+}
+
 // `globalThis.__drNative`: the runtime deletes `$` before user code runs, so the loader cannot use that.
 void nx_init_pixels(Isolate *iso, Local<Context> context, Local<Object> global) {
 	Local<Object> helpers = Object::New(iso);
@@ -1005,5 +1011,6 @@ void nx_init_pixels(Isolate *iso, Local<Context> context, Local<Object> global) 
 	NX_SET_FUNC(helpers, "zlibDeflateUtf8ToLatin1", zlib_deflate_utf8_to_latin1);
 	NX_SET_FUNC(helpers, "zlibInflateLatin1ToUtf8", zlib_inflate_latin1_to_utf8);
 	NX_SET_FUNC(helpers, "applyGradientWipeMask", apply_gradient_wipe_mask);
+	NX_SET_FUNC(helpers, "zipStatus", zip_status);
 	global->Set(context, nx_str(iso, "__drNative"), helpers).Check();
 }

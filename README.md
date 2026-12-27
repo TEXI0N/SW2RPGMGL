@@ -20,6 +20,7 @@
 
 - One launcher for all your games, with icons, sorting, hiding and per-game settings.
 - Runs games in **1080p**, with saves that work on PC and Switch alike.
+- Plays games from a normal folder or straight from one packed file (`.sw2zip`), see [Copying large games](#copying-large-games-ftp).
 - Opens game files directly; nothing in your game folders needs changing (only non-ASCII file names need converting, see [Japanese file names](#japanese-file-names)).
 - MV / MZ games now use a **JIT**: their scripts run as compiled code, so games with heavy scripts run clearly faster, see [JIT for MV / MZ](#jit-for-mv--mz).
 - A **Quick Menu** in every game: display options, button mapping, performance HUD, soft reset and more (2000 / 2003 games use EasyRPG's own menu).
@@ -58,7 +59,7 @@ The Switch doesn't handle file or folder names with Japanese (or other non-ASCII
 
 ### Copying large games (FTP)
 
-Over FTP, every file costs time, so a game with thousands of small files copies slowly even when it isn't big. **For games over about 1 GB or with more than about 1,000 files, use [`make-ftp-safe-pack.bat`](make-ftp-safe-pack.bat):** it works like `make-ftp-safe.bat`, but packs the game into one `.sw2zip` file (several parts for games over 3.5 GB). Copy it straight into `games/`; the launcher lists it as **PACKED** and unpacks it when you press **A** on it (press **A** again to start it), or all packed games at once from the menu (**X**). Unpacking on the Switch takes about 30 seconds per GB (longer for games with very many small files). Details: [Faster copying](docs/SETUP-SWITCH2.md#japanese-file-names) in the setup guide.
+Over FTP, every file costs time, so a game with thousands of small files copies slowly even when it isn't big. **For games over about 1 GB or with more than about 1,000 files, use [`make-ftp-safe-pack.bat`](make-ftp-safe-pack.bat):** it works like `make-ftp-safe.bat`, but packs the game into one `.sw2zip` file (several parts for games over 3.5 GB). Copy it straight into `games/` and press **A**: the game plays directly from that file, without unpacking. Its saves and settings go into a normal folder, `games/<Game>/`. You can still unpack it from the menu (**X**); that takes about 30 seconds per GB. Details: [Faster copying](docs/SETUP-SWITCH2.md#japanese-file-names) in the setup guide.
 
 ---
 
@@ -70,7 +71,7 @@ Over FTP, every file costs time, so a game with thousands of small files copies 
 |---|---|
 | **D-Pad / Stick / Touch** | Browse |
 | **A** / tap | Start the game |
-| **X** | Menu: game settings, hide, delete a game, hidden games, sort, JIT for MV / MZ, log for all games, rescan the SD card, unpack packed games, check for updates, exit |
+| **X** | Menu: game settings, hide, delete a game, hidden games, sort, JIT for MV / MZ, log for all games, rescan the SD card, unpack `.sw2zip` games, check for updates, exit |
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
@@ -96,7 +97,7 @@ The Quick Menu has:
 
 ## Per-game settings
 
-Press **ZR** in the launcher to change a game's name, controls, display, input, output (MV / MZ: 1080p or 720p), **Sharp Text** (MV / MZ) and log. They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit on a PC. 2000 / 2003 games keep their settings from EasyRPG's menu in the same file. All options: [Game settings](docs/SETUP-SWITCH2.md#game-settings) in the setup guide.
+Press **ZR** in the launcher to change a game's name, controls, display, input, output (MV / MZ: 1080p or 720p), **Sharp Text** and log. They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit on a PC. 2000 / 2003 games keep their settings from EasyRPG's menu in the same file. All options: [Game settings](docs/SETUP-SWITCH2.md#game-settings) in the setup guide.
 
 ### JIT for MV / MZ
 

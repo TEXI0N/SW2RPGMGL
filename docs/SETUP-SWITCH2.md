@@ -68,7 +68,7 @@ The first start of a big game can take a little while; a loading screen shows th
 |---|---|
 | **D-Pad / Stick / Touch** | Browse |
 | **A** / tap | Start the game |
-| **X** | Menu: game settings, hide, delete a game, hidden games, sort, JIT for MV / MZ, log for all games, rescan the SD card, unpack packed games, check for updates, exit |
+| **X** | Menu: game settings, hide, delete a game, hidden games, sort, JIT for MV / MZ, log for all games, rescan the SD card, unpack `.sw2zip` games, check for updates, exit |
 | **Y** | Sort: name, last played, recently added or engine |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
@@ -120,7 +120,7 @@ Press **ZR** in the launcher to change a game's settings. They apply from the ne
 - **Name** and **Controls**
 - **Scaling Filter** and other display options (VX Ace / VX / XP and WOLF default to **Sharp**, which keeps pixels crisp without uneven sizes; VX Ace / VX / XP also offer Bicubic, Lanczos3 and xBRZ)
 - **Output** (MV / MZ): 1080p (default) or 720p for slow games
-- **Sharp Text** (MV / MZ, on by default): window text and text pictures are drawn at twice the resolution, so it stays sharp on the big screen
+- **Sharp Text** (MV / MZ: on by default; VX Ace / VX / XP: off by default): text is drawn at twice the resolution, so it stays sharp on the big screen
 - **Input** (MV / MZ / WOLF): gamepad (WOLF: keyboard or gamepad) or **Mouse (Right Stick)** / **Mouse (Left Stick)** / **Mouse (Joy-Con)**, see [Games made for the mouse](#games-made-for-the-mouse)
 - **Mouse Pointer**: Shown (default) or Hidden, for games that draw their own
 - **Start As** (MV / MZ, only for games with several `Game*.exe` files): the exe the game thinks it was started with. Some games pick their language that way (for example `Game_E.exe` for English)
@@ -164,6 +164,8 @@ Saves are kept inside each game's folder, in the same format as on PC, so you ca
 | VX Ace / VX / XP | `<game>/` (`Save*.rvdata2` and similar) |
 | WOLF RPG Editor | `<game>/Save/` |
 
+For a game played from a `.sw2zip`, `<game>` is the folder `games/<Game>/` that the launcher makes next to the archive.
+
 ---
 
 ## Japanese file names
@@ -184,7 +186,16 @@ The Switch doesn't handle file or folder names with Japanese (or other non-ASCII
 
 Your original game folder isn't changed. The renamed files are listed in `_jp_map.txt` in the copy, so the game still finds them. The copy's folder (and archive) name keeps only letters, digits, spaces and `- _ . ( ) [ ] + ,`: other marks such as `'` or `&` are left out, since some FTP programs mishandle them (`Mia's Game` becomes `Mias Game`). To convert a game again, delete its copy in `switch-safe` first.
 
-**Faster copying (packed games):** a game with thousands of small files takes ages over FTP. Use the pack version for games over about 1 GB or with more than about 1,000 files. [`make-ftp-safe-pack.bat`](../make-ftp-safe-pack.bat) works like `make-ftp-safe.bat` (drag game folders onto it), but packs each Switch-safe copy into one file: `<Game>.sw2zip` (games over 3.5 GB as `<Game>.part1.sw2zip`, `.part2.sw2zip`, ...). Copy those files straight into `switch/SW2RPGMGL/games/` (next to the game folders, not into one). The launcher lists each packed game with a **PACKED** badge; **A** unpacks it into its own folder (the game stays selected: **A** again starts it). To unpack all of them at once, choose **Unpack All Packed Games** in the menu (**X**). A game needs about twice its size on the SD card while it's unpacked (more for games with very many small files: each file takes up at least one storage block); its archive is deleted as soon as that game is unpacked. The launcher checks the free space before each game and stops when less than 256 MB would be left, so the SD card never fills up completely. If unpacking is cancelled, fails or stops for lack of space, the archive stays and nothing is half done.
+**Faster copying (packed games):** a game with thousands of small files takes ages over FTP. Use the pack version for games over about 1 GB or with more than about 1,000 files. [`make-ftp-safe-pack.bat`](../make-ftp-safe-pack.bat) works like `make-ftp-safe.bat` (drag game folders onto it), but packs each Switch-safe copy into one file: `<Game>.sw2zip` (games over 3.5 GB as `<Game>.part1.sw2zip`, `.part2.sw2zip`, ...). Copy those files straight into `switch/SW2RPGMGL/games/` (next to the game folders, not into one). They show up in the list like any other game, and **A** plays them straight from the archive: nothing is unpacked, and no extra space is needed.
+
+- **Saves and settings** go into a normal folder, `games/<Game>/` (with a small marker file, `.sw2zip`; leave it there). To bring your PC saves along, start the game once, then copy them into that folder, to the same place as on the PC.
+- **Updating a game:** replace the `.sw2zip` with a newer one of the same name. The saves stay. Files the game changed itself also stay as they are in `games/<Game>/`.
+- **Normal folder and archive with the same name:** the normal folder is used and the archive is ignored.
+- **Only archives from `make-ftp-safe-pack.bat`** play directly (the files in them are not compressed). Others get a **PACKED** badge and have to be unpacked: **A** does it.
+
+**Unpacking:** choose **Unpack This Game** or **Unpack All Packed Games** in the menu (**X**). Saves and settings are taken along. A game needs about twice its size on the SD card while it's unpacked (more for games with very many small files: each file takes up at least one storage block); its archive is deleted as soon as that game is unpacked. The launcher checks the free space before each game and stops when less than 256 MB would be left, so the SD card never fills up completely. If unpacking is cancelled, fails or stops for lack of space, the archive stays and nothing is half done.
+
+**Deleting a game (menu, X):** the launcher asks whether to keep the saves. **X** deletes the game but leaves its saves and settings in `games/<Game>/`; **Y** deletes everything. Copy the game back later under the same name (as a folder or as a `.sw2zip`) and it finds its saves again.
 
 **Hidden files:** files and folders whose names start with `.` (such as `.git`, `.gitignore` or `.DS_Store`) cause problems on the Switch too. They are never game data, so they're always left out of the copy. If you copy a game without converting it, delete them first.
 
@@ -200,6 +211,7 @@ Your original game folder isn't changed. The renamed files are listed in `_jp_ma
 - **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR** on the game list). This helps games that draw a lot; games that are slow because of their own scripts don't get faster from it: for those, see the JIT (next point).
 - **An MV / MZ game crashes, misbehaves or is slow because of its scripts:** MV and MZ games now use a JIT, which runs their scripts as compiled code. It is on by default and still new (about 40 games tested so far). If a game crashes or misbehaves, set **JIT (All MV / MZ Games)** to **Off** in the menu (**X**) and start the game again; if a game is slow, check that it is **On**. Loading and map changes can still stutter. The setting is kept as `jit` (`on` / `off`) in `switch/SW2RPGMGL/sw2rpgmgl.json` and stays after updates. In applet mode, or with a kaiHEN version without JIT support, games run without it.
 - **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor, `easyrpg.log` is 2000 / 2003 and `launcher.log` is the game list. Include the matching log when you report a problem. For a full log, set **Log (All Games)** in the menu (**X**), or **Log** in one game's settings, to **Advanced** and start the game again.
+- **A downloaded `.zip` doesn't show up:** the launcher only plays normal folders and `.sw2zip` files. Unpack the `.zip` on the PC first, then copy the folder or pack it with `make-ftp-safe-pack.bat`.
 - **A WOLF game closes right away:** it probably uses newer WOLF 3.x encryption. Unpacking the game on PC often helps.
 
 Compatibility is still a work in progress, so some games may have glitches, run slowly, or not start at all.

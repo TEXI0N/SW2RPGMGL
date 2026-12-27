@@ -15,6 +15,7 @@
 // command calls such as `{ p a, b }`) and the element count is even.
 #pragma once
 
+#include <utility>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -569,6 +570,14 @@ struct Frame {
     bool spaceCall = false;      // `name (` : Ruby 1.8 command call with spaced parentheses
     size_t wsStart = 0;          // start of the blanks between name and '(' in `out`
     size_t openPos = 0;          // position of '(' in `out`
+    char block = 0;              // 'p' = proc { }, 'l' = lambda { }
+    size_t procAt = 0;           // proc { }: start of the word `proc` in the source
+    size_t bodyAt = 0;           // proc { }: just after the '{' in the source
+    bool hasReturn = false;      // proc { }: `return` directly in its body
+};
+
+struct ProcBlock {
+    size_t procAt, bodyAt;
 };
 
 inline bool isNoCallKeyword(const std::string &w) {
@@ -584,7 +593,7 @@ inline bool isNoCallKeyword(const std::string &w) {
 
 // One lexer pass. stripN: only drop the Ruby 1.8 /n flag from regexps without byte escapes.
 inline std::string rewritePass(const std::string &src, bool stripN, int &hfOut, int &wfOut, int &rfOut,
-                               int &cfOut) {
+                               int &cfOut, std::vector<ProcBlock> *returnProcs = nullptr) {
     std::string out;
     out.reserve(src.size() + 256);
     std::vector<Frame> st;
@@ -592,6 +601,8 @@ inline std::string rewritePass(const std::string &src, bool stripN, int &hfOut, 
     size_t i = 0;
     char prevSig = '\n';    // last significant char ('a' = identifier/number, '"' = literal)
     std::string prevWord;
+    size_t prevWordAt = 0;
+    bool prevWordCall = false;  // the word follows '.' (a method of something)
     bool space = false;     // whitespace since the last token
     bool lineStart = true;
     bool whenOn = false, whenTern = false;
@@ -798,7 +809,16 @@ inline std::string rewritePass(const std::string &src, bool stripN, int &hfOut, 
             }
             // `key: value` label (Ruby 1.9 hash) -> leave this brace alone
             if (j < n && src[j] == ':' && (j + 1 >= n || src[j + 1] != ':') && !whenOn) disqTop();
+            if (returnProcs && w == "return" && prevSig != '.' && prevSig != ':') {
+                for (size_t k = st.size(); k-- > 0;) {
+                    if (!st[k].block) continue;
+                    st[k].hasReturn = true;
+                    break;
+                }
+            }
             out.append(w);
+            prevWordAt = i;
+            prevWordCall = prevSig == '.' || prevSig == ':';
             i = j;
             prevSig = 'a';
             prevWord = w;
@@ -809,6 +829,11 @@ inline std::string rewritePass(const std::string &src, bool stripN, int &hfOut, 
             noteToken(0);
             Frame f;
             f.open = c;
+            if (c == '{' && prevSig == 'a' && !prevWordCall && (prevWord == "proc" || prevWord == "lambda")) {
+                f.block = prevWord == "proc" ? 'p' : 'l';
+                f.procAt = prevWordAt;
+                f.bodyAt = i + 1;
+            }
             // Ruby 1.8 `obj.method (a, b)`: Ruby 1.9+ parses "(a, b)" as one (invalid) expression.
             if (c == '(' && prevSig == 'a' && space && !prevWord.empty() && !isNoCallKeyword(prevWord) &&
                 !std::isdigit((unsigned char)prevWord[0]) && prevWord[0] != '@' && prevWord[0] != '$') {
@@ -831,6 +856,8 @@ inline std::string rewritePass(const std::string &src, bool stripN, int &hfOut, 
             if (!st.empty()) {
                 Frame f = st.back();
                 st.pop_back();
+                if (returnProcs && f.block == 'p' && f.hasReturn && c == '}')
+                    returnProcs->push_back({f.procAt, f.bodyAt});
                 if (!stripN && f.open == '(' && c == ')' && f.spaceCall && f.anyComma && f.openPos <= out.size()) {
                     size_t delta = f.openPos - f.wsStart;
                     out.erase(f.wsStart, delta);
@@ -979,6 +1006,35 @@ inline std::string stripRegexN(const std::string &src, int *count = nullptr) {
     std::string out = rewritePass(src, true, h, w, r, c);
     if (count) *count = r;
     return r > 0 ? out : src;
+}
+
+// In Ruby 1.8 `proc { }` made a lambda: `return` in it ends only the block. Since 1.9 it ends the method around
+// the block, or raises LocalJumpError when there is none (Pokemon Uranium: A on any map tile). Blocks with their
+// own `return` become `lambda { }`; one without parameters takes any arguments, as in 1.8.
+inline std::string procReturns(const std::string &src, int *count = nullptr) {
+    int h = 0, w = 0, r = 0, c = 0;
+    std::vector<ProcBlock> blocks;
+    rewritePass(src, true, h, w, r, c, &blocks);
+    if (count) *count = (int)blocks.size();
+    if (blocks.empty()) return src;
+    std::vector<std::pair<size_t, std::pair<size_t, const char *>>> edits;  // position, (length, new text)
+    for (const ProcBlock &b : blocks) {
+        edits.push_back({b.procAt, {4, "lambda"}});
+        size_t k = b.bodyAt;
+        while (k < src.size() && std::isspace((unsigned char)src[k])) ++k;
+        if (k < src.size() && src[k] != '|') edits.push_back({b.bodyAt, {0, "|*|"}});
+    }
+    std::sort(edits.begin(), edits.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    std::string out = src;
+    for (const auto &e : edits) out.replace(e.first, e.second.first, e.second.second);
+    return out;
+}
+
+// Scripts written for the newer Ruby of mkxp-z (its `return` rules are the ones they were tested with).
+inline bool writtenForNewRuby(const std::string &src) {
+    for (const char *w : {"force_encoding", "mkxp", "MKXP", "RUBY_VERSION"})
+        if (src.find(w) != std::string::npos) return true;
+    return false;
 }
 
 }  // namespace switch2_rgss18

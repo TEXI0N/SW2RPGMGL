@@ -7,6 +7,7 @@
  * SD card saves in `<gameDir>/Save/`.
  */
 #include "wolf_archive.h"
+#include "fast_png.h"
 #include "sjis_table.h"
 
 #include <algorithm>
@@ -44,7 +45,7 @@ namespace {
 constexpr uint32_t DIR_ATTR = 0x10;
 constexpr uint32_t MAX_U32_VAL = 0xFFFFFFFFu;
 constexpr uint64_t MAX_U64_VAL = 0xFFFFFFFFFFFFFFFFULL;
-constexpr size_t MAX_CACHE_BYTES = 96ULL * 1024 * 1024; // 96 MiB decoded asset cache
+constexpr size_t MAX_CACHE_BYTES = 160ULL * 1024 * 1024; // 160 MiB decoded asset cache
 
 uint16_t readU16LE(const uint8_t* p) {
   return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -132,6 +133,10 @@ std::string baseNameOf(const std::string& rel) {
   return (pos == std::string::npos) ? rel : rel.substr(pos + 1);
 }
 
+#ifdef __SWITCH__
+extern "C" int sw2zip_covers(const char* path);  // shared/sw2_zipfs.h: a folder of a game in a .sw2zip
+#endif
+
 struct HostEntry {
   std::string name;
   bool dir;
@@ -144,7 +149,7 @@ struct HostEntry {
 std::vector<HostEntry> listHostEntries(const std::string& dir) {
   std::vector<HostEntry> out;
 #ifdef __SWITCH__
-  if (dir.compare(0, 5, "sdmc:") == 0) {
+  if (dir.compare(0, 5, "sdmc:") == 0 && !sw2zip_covers(dir.c_str())) {
     FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc");
     std::string p = dir.substr(5);
     if (p.empty()) p = "/";
@@ -1492,7 +1497,7 @@ struct WolfVfs::Impl {
     if (!decoded) return nullptr;
 
     size_t sz = decoded->size();
-    if (sz <= 32 * 1024 * 1024) {
+    if (sz <= 64 * 1024 * 1024) {  // WAV music of over 30 MB: the game opens it twice
       while (!lruOrder.empty() && cachedBytes + sz > MAX_CACHE_BYTES) {
         std::string evictKey = lruOrder.back();
         lruOrder.pop_back();
@@ -1507,6 +1512,46 @@ struct WolfVfs::Impl {
       cachedBytes += sz;
     }
     return decoded;
+  }
+
+  // Big PNGs, unpacked for the game (fast_png.h) and kept: maps switch between the same few pictures
+  static constexpr uint64_t kBigPng = 512 * 1024;
+  static constexpr size_t kMaxUnpacked = 64 * 1024 * 1024, kMaxUnpackedAll = 256 * 1024 * 1024;
+  std::unordered_map<std::string, std::shared_ptr<std::vector<uint8_t>>> unpacked;  // null: stays as it is
+  std::list<std::string> unpackedOrder;  // newest first
+  size_t unpackedBytes = 0;
+
+  std::shared_ptr<std::vector<uint8_t>> unpackedPng(const std::string& lowRel) {
+    if (lowRel.size() < 5 || lowRel.compare(lowRel.size() - 4, 4, ".png") != 0) return nullptr;
+    auto known = unpacked.find(lowRel);
+    if (known != unpacked.end()) {
+      if (known->second) {
+        auto it = std::find(unpackedOrder.begin(), unpackedOrder.end(), lowRel);
+        unpackedOrder.splice(unpackedOrder.begin(), unpackedOrder, it);
+      }
+      return known->second;
+    }
+    auto hit = hostFiles.find(lowRel);
+    if (hit == hostFiles.end() || hit->second.size < kBigPng || archiveFiles.count(lowRel)) return nullptr;
+    auto& slot = unpacked[lowRel];
+    try {
+      std::vector<uint8_t> packed;
+      auto out = std::make_shared<std::vector<uint8_t>>();
+      if (!readWholeHostFile(hit->second.hostFullPath, packed) || !unpackPng(packed, kMaxUnpacked, *out)) return nullptr;
+      slot = out;
+    } catch (const std::bad_alloc&) {
+      return nullptr;
+    }
+    auto res = slot;
+    unpackedOrder.push_front(lowRel);
+    unpackedBytes += res->size();
+    while (unpackedBytes > kMaxUnpackedAll && unpackedOrder.size() > 1) {
+      auto old = unpacked.find(unpackedOrder.back());
+      unpackedBytes -= old->second->size();
+      unpacked.erase(old);
+      unpackedOrder.pop_back();
+    }
+    return res;
   }
 
   enum class RouteKind { RootAssets, GameCacheAssets, WorkingSave, PersistSave, Data0Root };
@@ -1901,6 +1946,7 @@ bool WolfVfs::statPath(const std::string& normVPath, VfsStat& out) {
   auto hfit = impl_->hostFiles.find(r.lowRel);
   if (hfit != impl_->hostFiles.end()) {
     out = {r.dev, Impl::inodeFor(r, false), false, hfit->second.size, 1700000000};
+    if (auto png = impl_->unpackedPng(r.lowRel)) out.size = png->size();  // the size the game will read
     return true;
   }
   return false;
@@ -2026,6 +2072,7 @@ std::shared_ptr<std::vector<uint8_t>> WolfVfs::readFile(const std::string& normV
   if (mfit != impl_->memFiles.end()) return mfit->second.data;
 
   if (r.kind == Impl::RouteKind::WorkingSave) return nullptr;
+  if (auto png = impl_->unpackedPng(r.lowRel)) return png;
   auto loaded = impl_->getCachedOrLoad(r.lowRel);
   static const std::string kGameDat = "basicdata/game.dat";
   if (loaded && r.lowRel.size() >= kGameDat.size() &&

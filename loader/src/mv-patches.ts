@@ -644,6 +644,38 @@ export function installFastBitmapFillRect(runtime: Record<string, any>): boolean
   return true;
 }
 
+/**
+ * TYA_SwitchControl "TYA_SelfSwitchAll false D" (used when resting) sets 1000 maps x 2500 events = 2.5 million
+ * self switches one by one, with an eval each: 5.4 s on the Switch. Only the ones that are on can change,
+ * so only those are turned off, through the same setValue and in the same order. "true" stays as it is.
+ */
+export function clearSelfSwitches(switches: any, maps: number, events: number, letter: any): boolean {
+  const data = switches?._data;
+  if (!data || typeof data !== 'object' || typeof switches.setValue !== 'function' || !/^[A-Z]$/.test(String(letter))) return false;
+  const on: [number, number][] = [];
+  for (const key of Object.keys(data)) {
+    const m = /^([1-9]\d*),([1-9]\d*),([A-Z])$/.exec(key);
+    if (m && m[3] === letter && Number(m[1]) <= maps && Number(m[2]) <= events) on.push([Number(m[1]), Number(m[2])]);
+  }
+  on.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  for (const [map, event] of on) switches.setValue([map, event, letter], false);
+  if (!(clearSelfSwitches as any).logged) {
+    (clearSelfSwitches as any).logged = true;
+    log(`[compat] TYA_SelfSwitchAll: only the self switches that are on are turned off (${on.length})`);
+  }
+  return true;
+}
+
+export function patchSelfSwitchAll(source: string): string {
+  return source.replace(
+    /for \(var mi = 1; mi <= (\d+); mi\+\+\) \{\s*for \(var ei = 1; ei <= (\d+); ei\+\+\) \{\s*\$gameSelfSwitches\.setValue\(\[mi, ei, args\[1\]\], eval\(args\[0\]\)\);\s*\}\s*\}/,
+    (loop, maps, events) => {
+      (globalThis as any).__drClearSelfSwitches = clearSelfSwitches;
+      return `if (!(args[0] === 'false' && globalThis.__drClearSelfSwitches($gameSelfSwitches, ${maps}, ${events}, args[1]))) ${loop}`;
+    },
+  );
+}
+
 export function installBatchedMinimap(runtime: Record<string, any>): boolean {
   const proto = runtime.Sprite_Minimap?.prototype ?? runtime.__drMinimapProto;
   if (!proto || typeof proto.drawMapForeground !== 'function' || proto.__drBatchedMinimap) return false;

@@ -32,6 +32,7 @@ def patch(name, reps, append=""):
 for f in sorted((HERE / "source").iterdir()):
     shutil.copyfile(f, SRC / f.name)
     print(f"[copied] {f.name}")
+shutil.copyfile(HERE.parent / "shared" / "sw2_zipfs.h", SRC / "sw2_zipfs.h")  # used by zipfs-switch.cc
 
 patch("async.h", [(
     "// Create a Promise, queue `work_cb`",

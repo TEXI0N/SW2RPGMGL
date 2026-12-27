@@ -5,7 +5,7 @@
 # --- Structured MKXP-Z diagnostic summary written to sdmc:/switch/SW2RPGMGL/log/mkxpz.log at boot
 begin
 	module SW2Diag
-		VERSION = "0.5.0"
+		VERSION = "0.5.1"
 		RGSS_NAMES = {
 			1 => "RPG Maker XP (RGSS1)",
 			2 => "RPG Maker VX (RGSS2)",
@@ -204,6 +204,30 @@ end
 SW2PathFix.wrap(File, [:open, :new, :exist?, :exists?, :file?, :directory?, :size, :size?, :zero?,
 	:readable?, :writable?, :read, :readlines, :binread, :foreach, :mtime, :atime, :ctime, :stat, :lstat,
 	:binwrite, :write])
+# File.rename onto an existing file: Windows Ruby replaces it, the Switch SD card driver refuses. Pokemon Essentials saves
+# to "<save>.temp" and renames it over the old save / backup: only the first save worked (Pokemon Uranium: "Save failed.").
+# The old file waits as "<file>.sw2bak" until the new one is in place, and comes back if that fails.
+module SW2RenameOver
+	def rename(from, to)
+		super
+	rescue SystemCallError
+		src = from.to_s
+		dst = to.to_s
+		raise if src.casecmp?(dst) || !File.file?(src) || !File.file?(dst)
+		bak = "#{dst}.sw2bak"
+		File.delete(bak) if File.exist?(bak)
+		super(dst, bak)
+		begin
+			super(src, dst)
+		rescue SystemCallError
+			super(bak, dst) rescue nil
+			raise
+		end
+		File.delete(bak) rescue nil
+		0
+	end
+end
+File.singleton_class.prepend(SW2RenameOver)
 SW2PathFix.wrap(File, [:delete, :unlink, :rename, :utime], true)
 SW2PathFix.wrap(Dir, [:mkdir, :exist?, :exists?, :entries, :glob, :[], :rmdir, :delete, :unlink, :chdir,
 	:foreach, :children, :each_child, :empty?])

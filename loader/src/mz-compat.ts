@@ -3,6 +3,7 @@
  * for Nintendo Switch 2 (kaiHEN / nx.js).
  */
 import { farSpriteCheck, installStillEvents } from './still-events';
+import { installMirrorCheck } from './mirror-check';
 import { fastSceneryComposite, skipOffscreenSurround } from './scenery-composite';
 import { hasNativeZlib, nativeInflate } from './native-zlib';
 import { installNativeApng } from './apng-native';
@@ -25,6 +26,7 @@ import { installFastPathfinding } from './path-find';
 import { rewriteUnsupportedUnicodeProps } from './unicode-props';
 import { decodeWoffToSfnt, hasWoff2Decoder } from './woff';
 import { installFastBattle } from './mz-battle';
+import { installClosedBattleWindows } from './battle-windows';
 import { addAnimated, installMzIncrementalTilemap } from './mz-tilemap';
 import { isSceneHiddenForGc } from './mv-compat';
 import { foldObfuscatedStringTable, hoistTopLevelLexicals, stripTopLevelUseStrict } from './script-source';
@@ -2070,6 +2072,7 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
     }
   }
 
+  installMirrorCheck(runtime, log);
   installStillEvents(runtime, log);
 
   // 7. Empty / transparent & static unchanged Sprite_Character fast-path
@@ -2597,6 +2600,7 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
 
   // 12b. Work for invisible things in VisuStella / NEO battles
   installFastBattle(runtime);
+  installClosedBattleWindows(runtime, log);
 
   // 13. VisuMZ_3_WeaknessDisplay (196 sprites in Scene_Battle): skip unchanged icon setFrame & hidden containers
   const SwiProto = runtime.Sprite_WeaknessIcon?.prototype;

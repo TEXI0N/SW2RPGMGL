@@ -58,6 +58,7 @@ echo "=== Patching EasyRPG Player ==="
 git -C "$W/player" checkout -q -- .
 git -C "$W/player" clean -fdq
 cp -f "$PROJECT_DIR/shared/sw2_json.h" "$W/player/src/sw2_json.h"  # settings in sw2rpgmgl.json (game_config.cpp)
+cp -f "$PROJECT_DIR/shared/sw2_zipfs.h" "$W/player/src/sw2_zipfs.h"  # games in a .sw2zip (platform/switch/main.cpp)
 python3 "$PROJECT_DIR/scripts/patch-easyrpg-switch2.py" "$W/player"
 
 echo "=== EasyRPG Player ==="

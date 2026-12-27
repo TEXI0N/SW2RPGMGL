@@ -316,8 +316,31 @@ def patch_no_empty_folders() -> None:
     )
 
 
+def patch_play_from_zip() -> None:
+    # A game in a .sw2zip is mounted before main() (shared/sw2_zipfs.h, copied by wsl-build-easyrpg.sh)
+    patch_file(
+        "src/platform/switch/main.cpp",
+        "// [sw2rpgmgl-zip]",
+        [
+            (
+                "#include \"output.h\"\n",
+                "#include \"output.h\"\n"
+                "// [sw2rpgmgl-zip] a game in a .sw2zip: mounted before main()\n"
+                "#define SW2ZIP_AUTOMOUNT\n"
+                "#include \"sw2_zipfs.h\"\n",
+            ),
+            (
+                "\tromfsInit();\n",
+                "\tif (*sw2zip_status()) Output::Debug(\"{}\", sw2zip_status());\n"
+                "\tromfsInit();\n",
+            ),
+        ],
+    )
+
+
 if __name__ == "__main__":
     patch_launcher_handoff()
+    patch_play_from_zip()
     patch_full_screen()
     patch_minus_opens_menu()
     patch_settings_in_game_json()

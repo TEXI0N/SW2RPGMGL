@@ -23,6 +23,7 @@ import {
   executeTintSkippingNoOps, flushPendingTints, installBatchedMinimap, installBatchedTextRuns, installFastBitmapFillRect,
   installFastMapLights, installFastRetrySnapshot, installGameoverSkinVariableGuard, installLazyExMessageWindows,
   installSplashOnce, isStockEncounterEffectSpeed, isStockExecuteTint, keepScreenAlpha, scriptCommandKind, updateRendersItself,
+  patchSelfSwitchAll,
 } from './mv-patches';
 import { exposeTopLevelLexicals, foldObfuscatedStringTable, stripTopLevelUseStrict } from './script-source';
 import { installFastPathfinding } from './path-find';
@@ -129,6 +130,7 @@ export function createScriptPreparer(extraSkipPlugins?: string[]): ScriptFilter 
         ';(globalThis.__drMinimapProto = Sprite_Minimap.prototype), Sprite_Minimap.prototype.drawMapForeground = function',
       );
     }
+    if (stripped.includes('TYA_SelfSwitchAll')) stripped = patchSelfSwitchAll(stripped);
     // Deduplicate & lazily load Yanfly.PreloadedMaps[mapId] in YEP_EventCopier / Morpher / Spawner
     // (stock Yanfly sets `Yanfly.PreloadedMaps[mapId] = null` before async XHR/fs.readFile, queuing
     // 250+ duplicate multi-MB map reads, and in OMORI eagerly decrypting 18 Map*.KEL files on boot).

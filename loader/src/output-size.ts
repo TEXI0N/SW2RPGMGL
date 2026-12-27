@@ -5,7 +5,7 @@
  * (`"output": "720p"` in the game's sw2rpgmgl.json); the default is 1080p. The Quick Menu, HUD and loading screens are
  * laid out for 1280x720 and scaled with `uiScale`.
  */
-import { log } from './log';
+import { allowConsole, log } from './log';
 
 declare const screen: any;
 
@@ -23,6 +23,7 @@ export function applyOutputSize(game?: OutputSize): OutputSize {
     } catch { /* stays 1280x720 */ }
     if (!(screen?.width === 1920 && screen?.height === 1080)) active = '720p';
   }
+  allowConsole();
   log(`[output] ${active} (${screen?.width}x${screen?.height})${game ? ' from the game settings' : ''}`);
   return active;
 }

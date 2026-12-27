@@ -2723,6 +2723,90 @@ def patch_rgss1_source_fixups_v4() -> None:
     )
 
 
+def patch_rgss18_proc_return() -> None:
+    # Ruby 1.8 `proc { return }` (RGSS1 / RGSS2): see procReturns() in switch2-rgss18-compat.h.
+    patch_file(
+        "binding/binding-mri.cpp",
+        "// [switch2-rgss18-proc-return]",
+        [
+            (
+                "            // [switch2-rgss1-source-fixups-v4]\n",
+                "            // [switch2-rgss18-proc-return]\n"
+                "            if (rgssVer <= 2) {\n"
+                "                static int sw2OldRuby = -1;\n"
+                "                if (sw2OldRuby < 0) {\n"
+                "                    sw2OldRuby = 1;\n"
+                "                    for (long k = 0; k < scriptCount && sw2OldRuby; ++k) {\n"
+                "                        VALUE src = rb_ary_entry(rb_ary_entry(scriptArray, k), 3);\n"
+                "                        if (switch2_rgss18::writtenForNewRuby(std::string(RSTRING_PTR(src), RSTRING_LEN(src))))\n"
+                "                            sw2OldRuby = 0;\n"
+                "                    }\n"
+                "                }\n"
+                "                std::string fx(RSTRING_PTR(string), RSTRING_LEN(string));\n"
+                "                if (sw2OldRuby && fx.find(\"proc\") != std::string::npos) {\n"
+                "                    int nFixes = 0;\n"
+                "                    std::string out = switch2_rgss18::procReturns(fx, &nFixes);\n"
+                "                    if (nFixes > 0) {\n"
+                "                        Debug() << \"[rgss18]\" << buf << \": return ends only the block in\" << nFixes << \"proc(s)\";\n"
+                "                        string = newStringUTF8(out.c_str(), out.size());\n"
+                "                        rb_ary_store(script, 3, string);\n"
+                "                    }\n"
+                "                }\n"
+                "            }\n"
+                "            // [switch2-rgss1-source-fixups-v4]\n",
+            ),
+        ],
+    )
+
+
+def patch_texpool_stale_hires() -> None:
+    # A texture given back to the pool kept its pointer to the high-resolution copy of its old bitmap (deleted by then).
+    # The next bitmap of that size without such a copy (a picture from a file) was then drawn from whatever was there:
+    # black battle background, wrong battler (Pokemon Uranium with Sharp Text).
+    patch_file(
+        "src/display/gl/texpool.cpp",
+        "// [switch2-texpool-stale-hires]",
+        [
+            (
+                "\t\treturn cnode.obj;\n",
+                "\t\tcnode.obj.selfHires = nullptr; // [switch2-texpool-stale-hires]\n"
+                "\t\treturn cnode.obj;\n",
+            ),
+        ],
+    )
+
+
+def patch_essentials_snap_to_bitmap() -> None:
+    # Pokemon Essentials replaces Graphics.snap_to_bitmap with one that lets rubyscreen.dll write a file: always nil
+    # here (Pokemon Uranium: error when a trainer battle starts). Its version gets another name, the engine's stays.
+    # A later script (PSystem_Controls) puts in one that only returns nil when it finds no screen resizing: also renamed.
+    patch_file(
+        "binding/binding-mri.cpp",
+        "// [switch2-essentials-snap]",
+        [
+            (
+                "            // [switch2-rgss18-proc-return]\n",
+                "            // [switch2-essentials-snap]\n"
+                "            if (rgssVer == 1) {\n"
+                "                std::string fx(RSTRING_PTR(string), RSTRING_LEN(string));\n"
+                "                static const std::string kDef = \"def self.snap_to_bitmap\";\n"
+                "                static const std::string kNone = \"def self.snap_to_bitmap; return nil; end\";\n"
+                "                const size_t none = fx.find(kNone);\n"
+                "                const size_t at = none == std::string::npos ? fx.find(kDef) : none;\n"
+                "                const size_t dll = at == std::string::npos ? at : fx.find(\"\\\"rubyscreen.dll\\\",\\\"TakeScreenshot\\\"\", at);\n"
+                "                if (none != std::string::npos || (dll != std::string::npos && dll - at < 1000)) {\n"
+                "                    fx.replace(at, kDef.size(), \"def self.sw2_dll_snap_to_bitmap\");\n"
+                "                    Debug() << \"[compat]\" << buf << \": Graphics.snap_to_bitmap stays the engine's own\";\n"
+                "                    string = newStringUTF8(fx.c_str(), fx.size());\n"
+                "                    rb_ary_store(script, 3, string);\n"
+                "                }\n"
+                "            }\n"
+                "            // [switch2-rgss18-proc-return]\n",
+            ),
+        ],
+    )
+
+
 def patch_switch_controls_keyboard() -> None:
     # Quick Menu "Open Keyboard": the Switch software keyboard is shown when a game switches text input on;
     # if it's dismissed while the game still waits for text (Pokemon Reborn's name entry), there was no way
@@ -7443,6 +7527,230 @@ def patch_switch2_fsdirread_v0313() -> None:
     )
 
 
+def patch_play_from_zip() -> None:
+    # A game in a .sw2zip is mounted before main(): shared/sw2_zipfs.h, in a source file of its own (libnx and mkxp
+    # use some of the same type names). Its folders are listed with readdir: fsDirRead only sees the SD card.
+    header = Path(__file__).resolve().parent.parent / "shared" / "sw2_zipfs.h"
+    write_if_changed(ROOT / "src" / "sw2_zipfs.h", header.read_text(encoding="utf-8"))
+    write_if_changed(
+        ROOT / "src" / "sw2_zipfs.cpp",
+        "// Games in a .sw2zip (scripts/patch-mkxpz-switch2.py, patch_play_from_zip)\n"
+        "#define SW2ZIP_AUTOMOUNT\n"
+        "#include \"sw2_zipfs.h\"\n",
+    )
+    patch_file(
+        "src/meson.build",
+        "sw2_zipfs.cpp",
+        [("main_source = files(\n    'main.cpp',\n", "main_source = files(\n    'main.cpp',\n    'sw2_zipfs.cpp',\n")],
+    )
+    patch_file(
+        "src/main.cpp",
+        "// [switch2-play-from-zip]",
+        [
+            (
+                "int main(int argc, char *argv[]) {\n",
+                "// [switch2-play-from-zip]\n"
+                "extern \"C\" const char *sw2zip_status(void);\n\n"
+                "int main(int argc, char *argv[]) {\n",
+            ),
+            (
+                "    switch_enable_logging();\n",
+                "    switch_enable_logging();\n"
+                "    if (*sw2zip_status()) Debug() << sw2zip_status();\n",
+            ),
+        ],
+    )
+    patch_file(
+        "src/filesystem/filesystem.cpp",
+        "// [switch2-play-from-zip]",
+        [
+            (
+                "// [switch2-fsdirread-v0313]\n#ifdef __SWITCH__\n",
+                "// [switch2-fsdirread-v0313]\n#ifdef __SWITCH__\n"
+                "extern \"C\" int sw2zip_covers(const char *path); // [switch2-play-from-zip]\n",
+            ),
+            (
+                "      if (absDir.compare(0, 5, \"sdmc:\") == 0) {\n        FsFileSystem *fs",
+                "      if (absDir.compare(0, 5, \"sdmc:\") == 0 && !sw2zip_covers(absDir.c_str())) {\n        FsFileSystem *fs",
+            ),
+        ],
+    )
+
+
+def patch_sharp_text() -> None:
+    # "sharpText": true in sw2rpgmgl.json: mkxp-z's high-res mode, only for bitmaps the game makes itself (text,
+    # window contents). They and the screen get twice the resolution; pictures stay as they are.
+    patch_file(
+        "src/config.cpp",
+        "// [switch2-sharp-text]",
+        [
+            (
+                "namespace json = json5pp;\n",
+                "namespace json = json5pp;\n"
+                "\n"
+                "// [switch2-sharp-text] \"sharpText\": true in the game's sw2rpgmgl.json\n"
+                "bool sw2SharpText = false;\n"
+                "#ifdef __SWITCH__\n"
+                "static bool sw2ReadSharpText() {\n"
+                "    std::ifstream in(\"sw2rpgmgl.json\", std::ios::binary);\n"
+                "    if (!in) return false;\n"
+                "    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());\n"
+                "    try {\n"
+                "        json::value v = json::parse5(text);\n"
+                "        if (!v.is_object()) return false;\n"
+                "        auto &o = v.as_object();\n"
+                "        auto it = o.find(\"sharpText\");\n"
+                "        return it != o.end() && it->second.is_boolean() && it->second.as_boolean();\n"
+                "    } catch (...) {\n"
+                "        return false;\n"
+                "    }\n"
+                "}\n"
+                "#endif\n",
+            ),
+            (
+                "    SET_OPT(atlasScalingFactor, number);\n",
+                "    SET_OPT(atlasScalingFactor, number);\n"
+                "#ifdef __SWITCH__\n"
+                "    if (!enableHires && sw2ReadSharpText()) {\n"
+                "        sw2SharpText = true;\n"
+                "        enableHires = true;\n"
+                "        textureScalingFactor = 2.0;\n"
+                "        framebufferScalingFactor = 2.0;\n"
+                "        atlasScalingFactor = 1.0;\n"
+                "        Debug() << \"[output] sharp text: 2x\";\n"
+                "    }\n"
+                "#endif\n",
+            ),
+        ],
+    )
+    # no search for a "Hires/" copy of every picture
+    patch_file(
+        "src/display/bitmap.cpp",
+        "// [switch2-sharp-text]",
+        [
+            (
+                "    if (shState->config().enableHires && filenameStd.compare(0, hiresPrefix.size(), hiresPrefix) != 0) {\n",
+                "    extern bool sw2SharpText; // [switch2-sharp-text] config.cpp\n"
+                "    if (shState->config().enableHires && !sw2SharpText && filenameStd.compare(0, hiresPrefix.size(), hiresPrefix) != 0) {\n",
+            ),
+        ],
+    )
+    # Quick Menu / Performance display: what was drawn is in the high-res copy; same size on the screen
+    patch_file(
+        "src/display/graphics.cpp",
+        "// [switch2-sharp-text]",
+        [
+            (
+                "    TEXFBO &t = b->getGLTypes();\n"
+                "    const IntRect dst = fullScreen ? IntRect(0, winSize.y, winSize.x, -winSize.y)\n"
+                "                                   : IntRect(0, winSize.y, t.width, -t.height);\n",
+                "    TEXFBO &t = b->hasHires() ? b->getHires()->getGLTypes() : b->getGLTypes(); // [switch2-sharp-text]\n"
+                "    const IntRect dst = fullScreen ? IntRect(0, winSize.y, winSize.x, -winSize.y)\n"
+                "                                   : IntRect(0, winSize.y, b->width(), -b->height());\n",
+            ),
+        ],
+    )
+    # Window skin parts (arrows, selection box) are drawn smoothed: at 2x the edge would mix in the pixels beside
+    # the part (a thin line at the message arrow), so the source is a quarter pixel smaller on each side.
+    patch_file(
+        "src/display/gl/quad.h",
+        "// [switch2-sharp-text]",
+        [
+            (
+                "struct Quad\n{\n",
+                "// [switch2-sharp-text] config.cpp\n"
+                "extern bool sw2SharpText;\n"
+                "inline FloatRect sw2Inset(const FloatRect &r)\n"
+                "{\n"
+                "\treturn sw2SharpText ? FloatRect(r.x + 0.25f, r.y + 0.25f, r.w - 0.5f, r.h - 0.5f) : r;\n"
+                "}\n"
+                "\n"
+                "struct Quad\n{\n",
+            ),
+        ],
+    )
+    arrows = [(f"scrollArrowSrc.{d}, ", f"sw2Inset(scrollArrowSrc.{d}), ") for d in "ltrb"]
+    patch_file(
+        "src/display/windowvx.cpp",
+        "sw2Inset(",
+        arrows
+        + [
+            ("pauseSrc[0], pausePos", "sw2Inset(pauseSrc[0]), pausePos"),
+            (
+                "Quad::setTexRect(pauseVert, pauseSrc[pauseQuad[pauseQuadIdx]]);",
+                "Quad::setTexRect(pauseVert, sw2Inset(pauseSrc[pauseQuad[pauseQuadIdx]]));",
+            ),
+            ("src.bg, bgPos", "sw2Inset(src.bg), bgPos"),
+        ]
+        + [(f"src.corners.{k}, ", f"sw2Inset(src.corners.{k}), ") for k in ("tl", "tr", "bl", "br")]
+        + [(f"src.border.{k}, ", f"sw2Inset(src.border.{k}), ") for k in "lrtb"],
+    )
+    patch_file(
+        "src/display/window.cpp",
+        "sw2Inset(",
+        arrows
+        + [
+            (
+                "Quad::setTexPosRect(&vert[i*4], pauseAniSrc[pauseAniQuad[pauseAniQuadIdx]],",
+                "Quad::setTexPosRect(&vert[i*4], sw2Inset(pauseAniSrc[pauseAniQuad[pauseAniQuadIdx]]),",
+            ),
+            (
+                "Quad::setTexRect(pauseAniVert.vert, frameRect);",
+                "Quad::setTexRect(pauseAniVert.vert, sw2Inset(frameRect));",
+            ),
+            # frame and background: drawn once at normal size, as without Sharp Text
+            ("useBaseTex = opacity < 255;", "useBaseTex = opacity < 255 || sw2SharpText;"),
+        ],
+    )
+    patch_file(
+        "src/display/gl/tilequad.cpp",
+        "sw2Inset(",
+        [("\t\tQuad::setTexRect(&vert[i*4], quadRects[i]);\n", "\t\tQuad::setTexRect(&vert[i*4], sw2Inset(quadRects[i]));\n")],
+    )
+    # Copies from a high-res bitmap read its low-res texture (empty) with high-res coordinates: map graphics a game
+    # puts together itself, clone / dup. A clone also gets its own high-res copy.
+    patch_file(
+        "src/display/gl/gl-meta.cpp",
+        "// [switch2-sharp-text]",
+        [
+            (
+                "\t\tgl.BindFramebuffer(GL_READ_FRAMEBUFFER, source.fbo.gl);\n",
+                "\t\t// [switch2-sharp-text]\n"
+                "\t\tgl.BindFramebuffer(GL_READ_FRAMEBUFFER, source.selfHires ? source.selfHires->fbo.gl : source.fbo.gl);\n",
+            ),
+        ],
+    )
+    patch_file(
+        "src/display/bitmap.cpp",
+        "// [switch2-sharp-text-clone]",
+        [
+            (
+                "    if (other.hasHires()) {\n"
+                "        Debug() << \"BUG: High-res Bitmap from animation not implemented\";\n"
+                "    }\n",
+                "    if (other.hasHires() && other.isAnimated()) {\n"
+                "        Debug() << \"BUG: High-res Bitmap from animation not implemented\";\n"
+                "    }\n",
+            ),
+            (
+                "            p->animation.frames.push_back(newframe);\n"
+                "        }\n"
+                "    }\n"
+                "    \n",
+                "            p->animation.frames.push_back(newframe);\n"
+                "        }\n"
+                "    }\n"
+                "    // [switch2-sharp-text-clone]\n"
+                "    if (other.hasHires() && !other.isAnimated() && !p->megaSurface) {\n"
+                "        setHires(new Bitmap(*other.getHires(), frame));\n"
+                "        p->gl.selfHires = &p->selfHires->getGLTypes();\n"
+                "    }\n"
+                "    \n",
+            ),
+        ],
+    )
+
+
 if __name__ == "__main__":
     patch_switch_main()
     patch_gamepicker()
@@ -7474,6 +7782,9 @@ if __name__ == "__main__":
     patch_rgss1_source_fixups_v2()
     patch_rgss1_source_fixups_v3()
     patch_rgss1_source_fixups_v4()
+    patch_rgss18_proc_return()
+    patch_essentials_snap_to_bitmap()
+    patch_texpool_stale_hires()
     patch_font_win_metrics()
     patch_resize_screen_recalc()
     patch_resize_screen_log()
@@ -7511,5 +7822,7 @@ if __name__ == "__main__":
     patch_switch2_fsdirread_v0313()
     patch_fsdirread_resolve_dots()
     patch_rtp_scan_entry_types()
+    patch_play_from_zip()
+    patch_sharp_text()
     write_switch2_cross_files()
     print("[done] mkxp-z Switch 2 patches applied cleanly")

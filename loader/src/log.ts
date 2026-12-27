@@ -14,7 +14,7 @@ export function errorText(err: unknown): string {
   return err.message && stack.includes(err.message) ? stack : `${head}\n${stack}`;
 }
 
-export const SW2RPGMGL_VERSION = '0.5.0';
+export const SW2RPGMGL_VERSION = '0.5.1';
 
 export interface SwitchApi {
   argv?: string[];
@@ -220,7 +220,7 @@ let launchDetails: string[] = [];
 /** Tags written in Basic mode. Any line that reports a problem is written in both modes. */
 const BASIC_TAGS = new Set([
   'diag', 'output', 'saves', 'exit', 'mz-exit', 'overlay', 'mz-overlay', 'alert', 'confirm',
-  'error', 'mz-error', 'unhandledrejection', 'mz-unhandledrejection', 'handoff', 'select', 'log',
+  'error', 'mz-error', 'unhandledrejection', 'mz-unhandledrejection', 'handoff', 'select', 'log', 'zip',
 ]);
 const PROBLEM_RE = /error|exception|fail|fatal|crash|unhandled|warn|abort|missing|not found|found but|invalid|timed? ?out|rejected/i;
 
@@ -249,11 +249,21 @@ export function setAdvancedLog(on: boolean): void {
   }
 }
 
+let consoleReady = false;
+
+/**
+ * nx.js draws console.log on the screen canvas, and the first line creates that canvas in the size it has then.
+ * Before the output size is set that is 1280x720, and a 1080p game would show only its top left part.
+ */
+export function allowConsole(): void {
+  consoleReady = true;
+}
+
 export function log(msg: string): void {
   const line = `[${Math.round(performance.now())}ms] ${msg}`;
   memoryLog.push(line);
   if (memoryLog.length > MAX_MEM_LOG) memoryLog.shift();
-  try { console.log(line); } catch { /* ignore */ }
+  if (consoleReady) try { console.log(line); } catch { /* ignore */ }
   if (!logReady) return;
   if (!advancedLog && !isBasicLogLine(msg)) return;
   const sw = getSwitch();
