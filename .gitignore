@@ -17,6 +17,7 @@ wolf-engine/romfs/
 **/__pycache__/
 *.pyc
 scripts/.*.rf.sh
+scripts/*.local
 *.log
 *.tmp
 

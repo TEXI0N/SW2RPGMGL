@@ -14,10 +14,10 @@ SRC = Path(__file__).resolve().parent.parent / "upstream" / "nx.js" / "source"
 MARK = "[switch2-audio]"
 
 
-def patch(name, reps):
+def patch(name, reps, mark=MARK):
     p = SRC / name
     s = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
-    if MARK in s:
+    if mark in s:
         print(f"[ok] {name} already patched")
         return
     for old, new in reps:
@@ -448,3 +448,46 @@ void alpha_merge(nx_media *m, const AVFrame *frame, uint8_t *bgra) {
         assert t.count(old) == 1, (name, t.count(old))
         q.write_text(t.replace(old, new), encoding="utf-8", newline="\n")
         print(f"[patched] {name} (transparent movies)")
+
+# [switch2-volume] One volume for all sound of the game, movies too (Quick Menu; __drNative.setMasterVolume)
+patch("audio-sink.h", [(
+    "void nx_audio_sink_detach(nx_audio_sink_t *sink);",
+    """void nx_audio_sink_detach(nx_audio_sink_t *sink);
+
+// [switch2-volume] 0..1, for every sink, also those attached later.
+void nx_audio_sink_set_volume(float volume);""",
+)], "[switch2-volume]")
+patch("audio-sink-audren.cc", [
+    ("	bool stop;\n} g;\n",
+     """	bool stop;
+} g;
+
+// [switch2-volume]
+float g_volume = 1.0f;
+
+// Caller holds g.mutex.
+void apply_volume(int voice_id) {
+	audrvVoiceSetMixFactor(&g.drv, voice_id, g_volume, 0, 0);
+	audrvVoiceSetMixFactor(&g.drv, voice_id, 0.0f, 0, 1);
+	audrvVoiceSetMixFactor(&g.drv, voice_id, 0.0f, 1, 0);
+	audrvVoiceSetMixFactor(&g.drv, voice_id, g_volume, 1, 1);
+}
+"""),
+    ("""	audrvVoiceSetMixFactor(&g.drv, voice_id, 1.0f, 0, 0);
+	audrvVoiceSetMixFactor(&g.drv, voice_id, 0.0f, 0, 1);
+	audrvVoiceSetMixFactor(&g.drv, voice_id, 0.0f, 1, 0);
+	audrvVoiceSetMixFactor(&g.drv, voice_id, 1.0f, 1, 1);
+""", "	apply_volume(voice_id);\n"),
+    ("} // namespace\n\nnx_audio_sink_t *nx_audio_sink_attach(",
+     """} // namespace
+
+void nx_audio_sink_set_volume(float volume) { // [switch2-volume]
+	mutexLock(&g.mutex);
+	g_volume = volume;
+	for (nx_audio_sink *sink : g.sinks)
+		apply_volume(sink->voice_id); // the render thread sends it with its next audrvUpdate
+	mutexUnlock(&g.mutex);
+}
+
+nx_audio_sink_t *nx_audio_sink_attach("""),
+], "[switch2-volume]")

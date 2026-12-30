@@ -1783,6 +1783,7 @@ bool WolfVfs::init(const std::string& gameDir, const std::string& romfsDir, cons
                    impl_->tryMountLegacy1To5(fp, sz, mountPfx, indexedFilesCount_);
     if (!mounted) {
       fclose(fp);
+      unreadable_.push_back(inDataSub ? "Data/" + baseName : baseName);
       return;
     }
     // Hide the raw archive once its contents are mounted: Woditor otherwise finds e.g.

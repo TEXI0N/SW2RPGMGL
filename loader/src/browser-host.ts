@@ -2942,7 +2942,19 @@ export function createBrowserHost(
       return wrapper;
     }
 
-    toDataURL(): string { return ''; }
+    // Save pictures of some plugins. The screen itself (WebGL or direct) can't be read this way.
+    toDataURL(type?: string, quality?: number): string {
+      if (this.direct) return '';
+      if (this._w <= 0 || this._h <= 0) return 'data:,';
+      const surface = this.surface();
+      if (typeof surface?.toDataURL !== 'function') return '';
+      try {
+        return surface.toDataURL(type, typeof quality === 'number' ? quality : 0.92);
+      } catch (e) {
+        log(`[canvas] toDataURL failed: ${String(e)}`);
+        return '';
+      }
+    }
     captureStream(): any {
       return {
         getTracks: () => [],

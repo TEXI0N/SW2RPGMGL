@@ -4,6 +4,7 @@
  */
 import { farSpriteCheck, installStillEvents } from './still-events';
 import { installMirrorCheck } from './mirror-check';
+import { installSaveThumbs } from './save-thumbs';
 import { fastSceneryComposite, skipOffscreenSurround } from './scenery-composite';
 import { hasNativeZlib, nativeInflate } from './native-zlib';
 import { installNativeApng } from './apng-native';
@@ -2073,6 +2074,7 @@ function installMzRuntimeFastPaths(runtime: Record<string, any>): void {
   }
 
   installMirrorCheck(runtime, log);
+  installSaveThumbs(runtime, log);
   installStillEvents(runtime, log);
 
   // 7. Empty / transparent & static unchanged Sprite_Character fast-path

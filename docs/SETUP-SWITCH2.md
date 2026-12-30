@@ -66,13 +66,16 @@ The first start of a big game can take a little while; a loading screen shows th
 
 | Button | What it does |
 |---|---|
-| **D-Pad / Stick / Touch** | Browse |
+| **D-Pad Up / Down, Stick, Touch** | Browse |
 | **A** / tap | Start the game |
-| **X** | Menu: game settings, hide, delete a game, hidden games, sort, JIT for MV / MZ, log for all games, rescan the SD card, unpack `.sw2zip` games, check for updates, exit |
+| **X** | Menu: game settings, favorite, hide, delete a game, hidden games, search, engine filter, sort, log for all games, rescan the SD card, unpack `.sw2zip` games, check for updates, exit |
 | **Y** | Sort: name, last played, recently added or engine |
+| **D-Pad Left / Right** | Show only one engine: MV, MZ, VX Ace / VX / XP, WOLF or 2000 / 2003 |
+| **L3** (press the left stick) | Search for a game or folder name. **B** shows all games again |
+| **R3** (press the right stick) | Add the game to the favorites, or remove it: favorites are at the top of the list |
 | **− (Minus)** | Hide or unhide the game |
 | **ZL** | Show the hidden games |
-| **ZR** | Game settings: name, controls, input, display, output and log |
+| **ZR** | Game settings: name, controls, input, display, output, log and advanced options |
 | **+ (Plus)** | Back to hbmenu |
 
 Want a different icon for a game? Put an `icon.png` in the game folder (for MV / MZ: `www/icon/icon.png`) and choose **Rescan SD Card** in the menu (**X**). Rescan there after adding games too.
@@ -88,6 +91,7 @@ In most games **A** confirms, **B** cancels, **X** opens the menu, **Y** dashes 
 **Hold − (Minus)** for half a second to open the **Quick Menu** (a short tap still goes to the game):
 
 - **Display** options: screen mode, scaling filter
+- **Volume** of the whole game, 0 to 100 % (Left / Right; A: mute). Saved per game; the game's own volume settings stay as they are
 - **Controls:** change what each button does in this game (**Controller** view), or which keyboard key it presses (**Keyboard** view; switch views with **L / R**). **X** sets a button back to default. The short tap of − can be changed too
 - **Input:** gamepad (keyboard in WOLF games) or a mouse pointer moved by a stick or a Joy-Con
 - **Performance HUD:** Off, Basic (FPS) or Pro (more details)
@@ -125,6 +129,10 @@ Press **ZR** in the launcher to change a game's settings. They apply from the ne
 - **Mouse Pointer**: Shown (default) or Hidden, for games that draw their own
 - **Start As** (MV / MZ, only for games with several `Game*.exe` files): the exe the game thinks it was started with. Some games pick their language that way (for example `Game_E.exe` for English)
 - **Log**: Default (the menu's **Log (All Games)**, Basic unless changed), Basic or Advanced
+- **Advanced** (MV / MZ): options that are rarely needed:
+  - **JIT**: on by default. Turn it off when a game crashes or misbehaves
+  - **Mouse Pointer**, **Start As** and **Log** (see above)
+  - **Audio Format** and **Fast Menu** (MV only), **Live2D / Spine Animation** (MZ: Spine only)
 
 They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit on a PC:
 
@@ -138,14 +146,16 @@ They are saved in `sw2rpgmgl.json` in the game folder, which you can also edit o
   "sharpText": false,
   "input": "mouse",
   "pointer": "hidden",
+  "volume": 70,
   "log": "advanced",
+  "jit": "off",
   "skipPlugins": ["SomeBrokenPCPlugin.js"]
 }
 ```
 
-`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` or `advanced`; without it, the game uses **Log (All Games)** from the menu (**X**), kept as `log` in `switch/SW2RPGMGL/sw2rpgmgl.json`. `input` is `mouse` (right stick), `mouse-left`, `mouse-joycon` or `gamepad`; WOLF games also take `keyboard` (their default). For MV / MZ, `displayMode` is the screen mode (`fit`, `pixel` or `stretch`).
+`skipPlugins` (MV / MZ) turns off PC-only plugins that break a game. `log` is `basic` or `advanced`; without it, the game uses **Log (All Games)** from the menu (**X**), kept as `log` in `switch/SW2RPGMGL/sw2rpgmgl.json`. `input` is `mouse` (right stick), `mouse-left`, `mouse-joycon` or `gamepad`; WOLF games also take `keyboard` (their default). `volume` is 0 to 100 (not for 2000 / 2003). For MV / MZ, `displayMode` is the screen mode (`fit`, `pixel` or `stretch`).
 
-A few rarely needed MV / MZ options are only in `sw2rpgmgl.json`, not in the launcher: `audioFormat` (`auto`, `ogg` or `m4a`), `nativeScripts` (`false` loads the game's scripts the older, slower way, for a game that only works like that), `live2dUpdateRate` (`auto`, `half` or `full`: how often Live2D (MV) and Spine (MV / MZ) characters are animated; `auto` uses every other frame when they are slow, `full` always every frame), and for MV `fastMenu` (`true` / `false`).
+More options of the **Advanced** page: `audioFormat` (MV: `auto`, `ogg` or `m4a`), `fastMenu` (MV: `true` / `false`) and `live2dUpdateRate` (`auto`, `half` or `full`: how often Live2D (MV) and Spine (MV / MZ) characters are animated; `auto` uses every other frame when they are slow, `full` always every frame). One option is only in the file: `nativeScripts` (MV / MZ: `false` loads the game's scripts the older, slower way, for a game that only works like that).
 
 For 2000 / 2003 games only **Name** is in the launcher; their other settings are made in EasyRPG's menu (**+** / **−**) and saved under `"easyrpg"` in the same file.
 
@@ -209,8 +219,8 @@ Your original game folder isn't changed. The renamed files are listed in `_jp_ma
 - **The buttons do the wrong thing:** change them with **Controls** in the Quick Menu, or **ZR** on the game list.
 - **A game only works with a mouse:** set **Input** to one of the mouse modes (see above).
 - **A game is slow (MV / MZ):** set **Output** to **720p** in the game's settings (**ZR** on the game list). This helps games that draw a lot; games that are slow because of their own scripts don't get faster from it: for those, see the JIT (next point).
-- **An MV / MZ game crashes, misbehaves or is slow because of its scripts:** MV and MZ games now use a JIT, which runs their scripts as compiled code. It is on by default and still new (about 40 games tested so far). If a game crashes or misbehaves, set **JIT (All MV / MZ Games)** to **Off** in the menu (**X**) and start the game again; if a game is slow, check that it is **On**. Loading and map changes can still stutter. The setting is kept as `jit` (`on` / `off`) in `switch/SW2RPGMGL/sw2rpgmgl.json` and stays after updates. In applet mode, or with a kaiHEN version without JIT support, games run without it.
-- **A game crashes or closes:** look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor, `easyrpg.log` is 2000 / 2003 and `launcher.log` is the game list. Include the matching log when you report a problem. For a full log, set **Log (All Games)** in the menu (**X**), or **Log** in one game's settings, to **Advanced** and start the game again.
+- **An MV / MZ game crashes, misbehaves or is slow because of its scripts:** MV and MZ games now use a JIT, which runs their scripts as compiled code. It is on by default and still new (about 40 games tested so far). If a game crashes or misbehaves, set **JIT** to **Off** in its settings (**ZR** on the game list, then **Advanced**) and start it again; if a game is slow, check that it is **On**. Loading and map changes can still stutter. The setting is kept as `jit` (`on` / `off`) in the game's `sw2rpgmgl.json` and stays after updates. In applet mode, or with a kaiHEN version without JIT support, games run without it.
+- **A game crashes or closes:** a WOLF game shows the reason on screen, and if the WOLF engine itself crashes, the launcher says so at its next start (details in `crash.log`). For more, look in `switch/SW2RPGMGL/log/` on the SD card. `mv.log` is RPG Maker MV, `mz.log` is MZ, `mkxpz.log` is VX Ace / VX / XP, `wolf.log` is WOLF RPG Editor, `easyrpg.log` is 2000 / 2003 and `launcher.log` is the game list. Include the matching log when you report a problem. For a full log, set **Log (All Games)** in the menu (**X**), or **Log** in one game's settings, to **Advanced** and start the game again.
 - **A downloaded `.zip` doesn't show up:** the launcher only plays normal folders and `.sw2zip` files. Unpack the `.zip` on the PC first, then copy the folder or pack it with `make-ftp-safe-pack.bat`.
 - **A WOLF game closes right away:** it probably uses newer WOLF 3.x encryption. Unpacking the game on PC often helps.
 

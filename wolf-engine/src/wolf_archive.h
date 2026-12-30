@@ -60,12 +60,15 @@ public:
 
   int indexedArchiveFiles() const { return indexedFilesCount_; }
   int ftpSafeAliases() const { return ftpSafeAliasCount_; }
+  // Archives that could not be read (unknown protection, or damaged)
+  const std::vector<std::string>& unreadableArchives() const { return unreadable_; }
 
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
   int indexedFilesCount_ = 0;
   int ftpSafeAliasCount_ = 0;
+  std::vector<std::string> unreadable_;
 };
 
 uint64_t fnv1a64(const std::string& s);

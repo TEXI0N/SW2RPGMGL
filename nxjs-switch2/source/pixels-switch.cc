@@ -1,6 +1,7 @@
 // Native helpers for the game loader. Per-pixel / per-bit JavaScript loops are very slow without a JIT.
 #include "pixels-switch.h"
 #include "asmjs-switch.h"
+#include "audio-sink.h"
 #include "crypto-switch.h"
 #include "lz-switch.h"
 #include "utf8-switch.h"
@@ -973,6 +974,12 @@ void zip_status(const FunctionCallbackInfo<Value> &info) {
 	info.GetReturnValue().Set(nx_str(info.GetIsolate(), sw2zip_status()));
 }
 
+// setMasterVolume(0..1): all sound of the game (audio-sink-audren.cc)
+void set_master_volume(const FunctionCallbackInfo<Value> &info) {
+	const double v = info[0]->IsNumber() ? info[0].As<Number>()->Value() : 1.0;
+	nx_audio_sink_set_volume(v >= 0.0 && v <= 1.0 ? (float)v : 1.0f);
+}
+
 // `globalThis.__drNative`: the runtime deletes `$` before user code runs, so the loader cannot use that.
 void nx_init_pixels(Isolate *iso, Local<Context> context, Local<Object> global) {
 	Local<Object> helpers = Object::New(iso);
@@ -1012,5 +1019,6 @@ void nx_init_pixels(Isolate *iso, Local<Context> context, Local<Object> global) 
 	NX_SET_FUNC(helpers, "zlibInflateLatin1ToUtf8", zlib_inflate_latin1_to_utf8);
 	NX_SET_FUNC(helpers, "applyGradientWipeMask", apply_gradient_wipe_mask);
 	NX_SET_FUNC(helpers, "zipStatus", zip_status);
+	NX_SET_FUNC(helpers, "setMasterVolume", set_master_volume);
 	global->Set(context, nx_str(iso, "__drNative"), helpers).Check();
 }

@@ -50,7 +50,7 @@
 #include <vector>
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.5.1"
+#define SW2RPGMGL_VERSION "0.5.2"
 #endif
 
 namespace {
@@ -291,8 +291,8 @@ GameCfgFile loadGameCfg(const std::string& gameDir) {
     return c;
 }
 
-// ---- JIT (MV / MZ): "jit" in <launcherDir>/sw2rpgmgl.json, copied into engines/nxjs.ini, which the engines read ----
-// Updates replace nxjs.ini, the JSON file stays: the ini follows it at every launcher start.
+// ---- JIT (MV / MZ): "jit" ("on" / "off", default on) in the game's sw2rpgmgl.json. The engines read it from
+// engines/nxjs.ini before any game file, so the launcher writes the game's choice there right before the start.
 // [ini-jit-begin]
 // The [v8] section's jit value in `text` ("" = none). With `set`, also changes it (or adds it) in `text`.
 std::string iniJit(std::string& text, const char* set = nullptr) {
@@ -356,19 +356,22 @@ bool setEngineJit(const std::string& launcherDir, bool on) {
 
 bool saveGameCfg(const std::string& gameDir, GameCfgFile& c);
 
-// Puts the menu's JIT choice into nxjs.ini and returns it. At launcher start and before every MV / MZ game: engine
-// files copied while the launcher is open bring their own nxjs.ini. Without a menu choice yet, nxjs.ini counts.
-bool syncEngineJit(const std::string& launcherDir) {
+// The game's JIT setting: on unless its sw2rpgmgl.json says "jit": "off".
+bool gameJitOn(const std::string& gameDir) {
+    const GameCfgFile c = loadGameCfg(gameDir);
+    const JVal* v = jsonGet(c.root, "jit");
+    if (!v) return true;
+    return !((v->type == JVal::Str && v->s == "off") || (v->type == JVal::Bool && !v->b));
+}
+
+// Puts `want` into nxjs.ini and returns what the engines will use. Before every MV / MZ game, and at launcher start
+// (on again after a game without it: an engine started without the launcher then has the default).
+bool syncEngineJit(const std::string& launcherDir, bool want) {
     const bool now = engineJitOn(launcherDir);
-    GameCfgFile c = loadGameCfg(launcherDir);
-    const JVal* jv = jsonGet(c.root, "jit");
-    if (!jv || jv->type != JVal::Str) return now;
-    const bool want = jv->s == "on";
-    if (want != now) {
-        if (setEngineJit(launcherDir, want)) logMsg("[settings] engines/nxjs.ini: jit = %s again (menu setting)", want ? "on" : "off");
-        else logMsg("[settings] could not write engines/nxjs.ini (errno %d)", errno);
-    }
-    return want;
+    if (want == now) return now;
+    if (setEngineJit(launcherDir, want)) return want;
+    logMsg("[settings] could not write engines/nxjs.ini (errno %d)", errno);
+    return engineJitOn(launcherDir);
 }
 
 bool saveGameCfg(const std::string& gameDir, GameCfgFile& c) {
@@ -1108,6 +1111,7 @@ struct GameEntry {
     long long firstSeen = 0;   // when the launcher first found it (or its folder date)
     long long lastPlayed = 0;  // 0 = never started from the launcher
     bool hidden = false;       // hidden from the list (shown with ZL)
+    bool favorite = false;     // at the top of the list in every sort order
     std::string baseTitle;     // the name without the one set in sw2rpgmgl.json
     std::vector<std::string> packParts;  // a game in a .sw2zip: the archive files (part order), else empty
     uint64_t packBytes = 0;              // their size
@@ -1892,9 +1896,58 @@ const char* sortModeLabel(SortMode m) {
     }
 }
 
+// Engine filter (Left / Right on the list). Archives that have to be unpacked first are only in All.
+enum class EngineFilter { All, MV, MZ, RGSS, Wolf, EasyRPG };
+constexpr int kEngineFilterCount = 6;
+
+const char* engineFilterKey(EngineFilter f) {
+    switch (f) {
+        case EngineFilter::MV: return "mv";
+        case EngineFilter::MZ: return "mz";
+        case EngineFilter::RGSS: return "rgss";
+        case EngineFilter::Wolf: return "wolf";
+        case EngineFilter::EasyRPG: return "2000";
+        default: return "all";
+    }
+}
+
+const char* engineFilterLabel(EngineFilter f) {
+    switch (f) {
+        case EngineFilter::MV: return "MV";
+        case EngineFilter::MZ: return "MZ";
+        case EngineFilter::RGSS: return "VX Ace / VX / XP";
+        case EngineFilter::Wolf: return "WOLF";
+        case EngineFilter::EasyRPG: return "2000 / 2003";
+        default: return "All";
+    }
+}
+
+bool engineFilterMatches(EngineFilter f, GameEngine e) {
+    switch (f) {
+        case EngineFilter::MV: return e == GameEngine::MV;
+        case EngineFilter::MZ: return e == GameEngine::MZ;
+        case EngineFilter::RGSS: return e == GameEngine::VXAce || e == GameEngine::VX || e == GameEngine::XP;
+        case EngineFilter::Wolf: return e == GameEngine::Wolf;
+        case EngineFilter::EasyRPG: return e == GameEngine::EasyRPG;
+        default: return true;
+    }
+}
+
+// Search: every word of `query` is in the game's name or its folder name (upper / lower case does not matter).
+bool searchMatches(const std::string& query, const std::string& title, const std::string& folder) {
+    const std::string t = toLower(title), f = toLower(folder);
+    std::istringstream words(toLower(query));
+    std::string w;
+    while (words >> w) {
+        if (t.find(w) == std::string::npos && f.find(w) == std::string::npos) return false;
+    }
+    return true;
+}
+
 struct LauncherState {
     std::string lastGameId;
     SortMode sort = SortMode::Name;
+    EngineFilter filter = EngineFilter::All;
     std::string updateDismissed;  // release tag left for later: no popup for it again, only the footer note
 };
 
@@ -1915,6 +1968,7 @@ struct GameHistory {
     long long firstSeen = 0;
     long long lastPlayed = 0;
     bool hidden = false;
+    bool favorite = false;
 };
 
 std::map<std::string, GameHistory> legacyLoadGameHistory(const std::string& launcherDir) {
@@ -1942,8 +1996,8 @@ std::map<std::string, GameHistory> legacyLoadGameHistory(const std::string& laun
 // ---- launcher.json: everything the launcher keeps (it replaces loader-state.json, game-history.txt and
 // game-cache.txt, which are moved into it once). Per game: its history and the last scan's details.
 // {
-//   "lastGameId": "games/X", "sortMode": "name",
-//   "games": { "games/X": { "firstSeen": 1733000000, "lastPlayed": 0, "hidden": false,
+//   "lastGameId": "games/X", "sortMode": "name", "engineFilter": "all",
+//   "games": { "games/X": { "firstSeen": 1733000000, "lastPlayed": 0, "hidden": false, "favorite": true,
 //                           "scan": { "title": "...", "engine": 0, "dir": "sdmc:/...", ... } } }
 // }
 struct LauncherStore {
@@ -1976,6 +2030,7 @@ void writeLauncherStore(const std::string& launcherDir) {
     root.type = JVal::Obj;
     jsonSet(root, "lastGameId", jStr(g_store.st.lastGameId));
     jsonSet(root, "sortMode", jStr(sortModeKey(g_store.st.sort)));
+    jsonSet(root, "engineFilter", jStr(engineFilterKey(g_store.st.filter)));
     if (!g_store.st.updateDismissed.empty()) jsonSet(root, "updateDismissed", jStr(g_store.st.updateDismissed));
     JVal games;
     games.type = JVal::Obj;
@@ -1992,6 +2047,7 @@ void writeLauncherStore(const std::string& launcherDir) {
             jsonSet(e, "firstSeen", jNum(h->second.firstSeen));
             jsonSet(e, "lastPlayed", jNum(h->second.lastPlayed));
             jsonSet(e, "hidden", jBool(h->second.hidden));
+            if (h->second.favorite) jsonSet(e, "favorite", jBool(true));
         }
         auto sc = scanned.find(id);
         if (sc != scanned.end()) {
@@ -2062,6 +2118,10 @@ void loadLauncherStore(const std::string& launcherDir) {
         for (int i = 0; i < kSortModeCount; i++) {
             if (sm == sortModeKey(static_cast<SortMode>(i))) g_store.st.sort = static_cast<SortMode>(i);
         }
+        const std::string ef = jGetStr(root, "engineFilter");
+        for (int i = 0; i < kEngineFilterCount; i++) {
+            if (ef == engineFilterKey(static_cast<EngineFilter>(i))) g_store.st.filter = static_cast<EngineFilter>(i);
+        }
         const JVal* games = jsonGet(root, "games");
         if (games && games->type == JVal::Obj) {
             for (const auto& [id, e] : games->obj) {
@@ -2071,6 +2131,7 @@ void loadLauncherStore(const std::string& launcherDir) {
                     h.firstSeen = jGetNum(e, "firstSeen");
                     h.lastPlayed = jGetNum(e, "lastPlayed");
                     h.hidden = jGetBool(e, "hidden");
+                    h.favorite = jGetBool(e, "favorite");
                     g_store.hist[id] = h;
                 }
                 const JVal* d = jsonGet(e, "scan");
@@ -2191,6 +2252,7 @@ void applyGameHistory(const std::string& launcherDir, std::map<std::string, Game
         g.firstSeen = it->second.firstSeen;
         g.lastPlayed = it->second.lastPlayed;
         g.hidden = it->second.hidden;
+        g.favorite = it->second.favorite;
     }
     if (changed) saveGameHistory(launcherDir, hist);
 }
@@ -2214,6 +2276,7 @@ int engineSortRank(GameEngine e) {
 void sortGames(std::vector<GameEntry>& games, SortMode mode) {
     auto byName = [](const GameEntry& a, const GameEntry& b) { return toLower(a.title) < toLower(b.title); };
     std::stable_sort(games.begin(), games.end(), [&](const GameEntry& a, const GameEntry& b) {
+        if (a.favorite != b.favorite) return a.favorite;  // favorites first
         switch (mode) {
             case SortMode::LastPlayed:
                 // played games newest first, then the ones never played by name
@@ -2261,7 +2324,7 @@ struct SettingChoice {
     bool isBool;
 };
 struct SettingDef {
-    enum Kind { Text, Choice, ResetAll, Controls, Button, ControlsView } kind = Choice;
+    enum Kind { Text, Choice, ResetAll, Controls, Button, ControlsView, Advanced } kind = Choice;
     std::string label;
     std::string key;
     std::vector<SettingChoice> choices;
@@ -2347,7 +2410,46 @@ std::vector<SettingDef> controlDefs() {
 // they were started as: Game_E.exe = English). Kept here: SettingChoice holds plain pointers.
 std::vector<std::string> g_startAsExes;
 
-std::vector<SettingDef> settingDefsFor(GameEngine e, const std::string& gameDir = "") {
+// Advanced page (MV / MZ): options that are rarely needed
+std::vector<SettingDef> advancedDefs(GameEngine e, const std::string& gameDir) {
+    std::vector<SettingDef> d;
+    // Compiled game scripts; the launcher copies it into engines/nxjs.ini before the game starts (syncEngineJit)
+    d.push_back({SettingDef::Choice, "JIT", "jit",
+                 {{nullptr, "Default (On)", false}, {"on", "On", false}, {"off", "Off", false}}});
+    d.push_back({SettingDef::Choice, "Mouse Pointer", "pointer",
+                 {{nullptr, "Default (Shown)", false}, {"shown", "Shown", false}, {"hidden", "Hidden", false}}});
+    // "exe": the name the game sees as the program it runs in (process.execPath), loader/src/node-compat.ts
+    g_startAsExes.clear();
+    if (!gameDir.empty()) {
+        for (const auto& ent : listDirEntries(gameDir)) {
+            const std::string l = toLower(ent.name);
+            if (ent.isDir || l == "game.exe" || l.size() < 9 || l.compare(0, 4, "game") != 0 ||
+                !endsWithIgnoreCase(l, ".exe")) continue;
+            g_startAsExes.push_back(ent.name);
+        }
+        std::sort(g_startAsExes.begin(), g_startAsExes.end());
+    }
+    if (!g_startAsExes.empty()) {
+        SettingDef sd {SettingDef::Choice, "Start As", "exe", {{nullptr, "Default (Game.exe)", false}}};
+        for (const auto& n : g_startAsExes) sd.choices.push_back({n.c_str(), n.c_str(), false});
+        d.push_back(std::move(sd));
+    }
+    if (e == GameEngine::MV) {
+        d.push_back({SettingDef::Choice, "Audio Format", "audioFormat",
+                     {{nullptr, "Default (Auto)", false}, {"auto", "Auto", false}, {"ogg", "OGG", false}, {"m4a", "M4A", false}}});
+        d.push_back({SettingDef::Choice, "Fast Menu", "fastMenu",
+                     {{nullptr, "Default (On)", false}, {"true", "On", true}, {"false", "Off", true}}});
+    }
+    d.push_back({SettingDef::Choice, e == GameEngine::MV ? "Live2D / Spine Animation" : "Spine Animation", "live2dUpdateRate",
+                 {{nullptr, "Default (Auto)", false}, {"auto", "Auto", false}, {"half", "Half Rate", false},
+                  {"full", "Full Rate", false}}});
+    d.push_back({SettingDef::Choice, "Log", "log",
+                 {{nullptr, "Default (All Games)", false}, {"basic", "Basic", false}, {"advanced", "Advanced", false}}});
+    d.push_back({SettingDef::ResetAll, "Reset Advanced to Default", "", {}});
+    return d;
+}
+
+std::vector<SettingDef> settingDefsFor(GameEngine e) {
     std::vector<SettingDef> d;
     d.push_back({SettingDef::Text, "Name", "title", {}});
     // EasyRPG (2000 / 2003) does not read sw2rpgmgl.json's controls and log setting yet: only the name
@@ -2368,8 +2470,6 @@ std::vector<SettingDef> settingDefsFor(GameEngine e, const std::string& gameDir 
                          {{nullptr, "Default (Auto)", false}, {"auto", "Auto", false}, {"nearest", "Crisp", false},
                           {"bilinear", "Smooth", false}}});
         }
-        // Not shown any more (the defaults fit every game so far), still read from sw2rpgmgl.json:
-        // "audioFormat" (auto / ogg / m4a), MV "fastMenu" (true / false), MV "live2dUpdateRate" (auto / half / full)
         // Window text drawn at 2x (loader/src/hires-text.ts)
         d.push_back({SettingDef::Choice, "Sharp Text", "sharpText",
                      {{nullptr, "Default (On)", false}, {"true", "On", true}, {"false", "Off", true}}});
@@ -2378,24 +2478,6 @@ std::vector<SettingDef> settingDefsFor(GameEngine e, const std::string& gameDir 
                      {{nullptr, "Default (Gamepad)", false}, {"gamepad", "Gamepad", false},
                       {"mouse", "Mouse (Right Stick)", false}, {"mouse-left", "Mouse (Left Stick)", false},
                       {"mouse-joycon", "Mouse (Joy-Con)", false}}});
-        d.push_back({SettingDef::Choice, "Mouse Pointer", "pointer",
-                     {{nullptr, "Default (Shown)", false}, {"shown", "Shown", false}, {"hidden", "Hidden", false}}});
-        // "exe": the name the game sees as the program it runs in (process.execPath), loader/src/node-compat.ts
-        g_startAsExes.clear();
-        if (!gameDir.empty()) {
-            for (const auto& ent : listDirEntries(gameDir)) {
-                const std::string l = toLower(ent.name);
-                if (ent.isDir || l == "game.exe" || l.size() < 9 || l.compare(0, 4, "game") != 0 ||
-                    !endsWithIgnoreCase(l, ".exe")) continue;
-                g_startAsExes.push_back(ent.name);
-            }
-            std::sort(g_startAsExes.begin(), g_startAsExes.end());
-        }
-        if (!g_startAsExes.empty()) {
-            SettingDef sd {SettingDef::Choice, "Start As", "exe", {{nullptr, "Default (Game.exe)", false}}};
-            for (const auto& n : g_startAsExes) sd.choices.push_back({n.c_str(), n.c_str(), false});
-            d.push_back(std::move(sd));
-        }
     }
     if (e == GameEngine::VXAce || e == GameEngine::VX || e == GameEngine::XP) {
         // Scaling filter (also in the Quick Menu): scripts/patch-mkxpz-switch2.py, patch_quickmenu_scaling_filter
@@ -2417,15 +2499,31 @@ std::vector<SettingDef> settingDefsFor(GameEngine e, const std::string& gameDir 
         d.push_back({SettingDef::Choice, "Mouse Pointer", "pointer",
                      {{nullptr, "Default (Shown)", false}, {"shown", "Shown", false}, {"hidden", "Hidden", false}}});
     }
-    // Log detail for this game's engine log (from the next start): Basic or Advanced
-    if (e != GameEngine::EasyRPG) {
+    // Log detail for this game's engine log (from the next start): Basic or Advanced (MV / MZ: on the Advanced page)
+    if (e != GameEngine::EasyRPG && e != GameEngine::MV && e != GameEngine::MZ) {
         // Default: the launcher-wide setting (X menu, "log" in switch/SW2RPGMGL/sw2rpgmgl.json)
         d.push_back({SettingDef::Choice, "Log", "log",
                      {{nullptr, "Default (All Games)", false}, {"basic", "Basic", false},
                       {"advanced", "Advanced", false}}});
     }
+    if (e == GameEngine::MV || e == GameEngine::MZ) {
+        d.push_back({SettingDef::Advanced, "Advanced", "", {}});
+    }
     d.push_back({SettingDef::ResetAll, "Reset All to Default", "", {}});
     return d;
+}
+
+// The options of the Advanced page
+const char* const kAdvancedKeys[] = {"jit", "pointer", "exe", "audioFormat", "fastMenu", "live2dUpdateRate", "log"};
+
+int changedAdvancedCount(const JVal& root) {
+    int n = 0;
+    for (const char* k : kAdvancedKeys) n += jsonGet(root, k) ? 1 : 0;
+    return n;
+}
+
+void resetAdvanced(JVal& root) {
+    for (const char* k : kAdvancedKeys) jsonRemove(root, k);
 }
 
 // Index of the current value in d.choices; -1 for a value the list does not have.
@@ -2444,8 +2542,8 @@ int currentChoice(const JVal& root, const SettingDef& d) {
 
 std::string settingValueText(const JVal& root, const SettingDef& d, const std::string& baseTitle) {
     if (d.kind == SettingDef::ResetAll) return "";
-    if (d.kind == SettingDef::Controls) {
-        const int n = changedButtonCount(root);
+    if (d.kind == SettingDef::Controls || d.kind == SettingDef::Advanced) {
+        const int n = d.kind == SettingDef::Controls ? changedButtonCount(root) : changedAdvancedCount(root);
         if (n == 0) return "Default  >";
         return std::to_string(n) + (n == 1 ? " change  >" : " changes  >");
     }
@@ -3894,6 +3992,15 @@ int main(int argc, char* argv[]) {
         for (const auto& g : allGames) n += g.hidden ? 1 : 0;
         return n;
     };
+    std::string search;  // what the list is searched for ("" = no search); not kept
+    auto inView = [&](const GameEntry& g, EngineFilter f) {
+        return (showHidden || !g.hidden) && engineFilterMatches(f, g.engine) &&
+               (search.empty() || searchMatches(search, g.title, g.folderName));
+    };
+    auto filterHasGames = [&](EngineFilter f) {
+        for (const auto& g : allGames) if (inView(g, f)) return true;
+        return false;
+    };
     // Rebuilds the list on screen and selects keepId, or the next game after it when it is not on screen.
     auto rebuildView = [&](const std::string& keepId) {
         for (auto& g : games) {  // keep icons already decoded
@@ -3908,6 +4015,8 @@ int main(int argc, char* argv[]) {
             }
         }
         if (!showHidden && !allGames.empty() && hiddenCount() == static_cast<int>(allGames.size())) showHidden = true;  // never an empty list
+        if (!search.empty() && !filterHasGames(state.filter)) search.clear();
+        if (state.filter != EngineFilter::All && !filterHasGames(state.filter)) state.filter = EngineFilter::All;
         games.clear();
         selected = 0;
         bool found = false;
@@ -3916,7 +4025,7 @@ int main(int argc, char* argv[]) {
                 found = true;
                 selected = static_cast<int>(games.size());
             }
-            if (showHidden || !a.hidden) games.push_back(a);
+            if (inView(a, state.filter)) games.push_back(a);
         }
         if (selected >= static_cast<int>(games.size())) selected = std::max(0, static_cast<int>(games.size()) - 1);
         scrollTop = selected >= visibleRows ? std::max(0, selected - visibleRows / 2) : 0;
@@ -3993,7 +4102,7 @@ int main(int argc, char* argv[]) {
             nextLoadArgs = "\"" + mvEnginePath + "\" \"" + mvEnginePath + "\" \"" +
                            g.gameDir + "\" \"" + selfNro + "\"";
             shouldLaunch = true;
-            logMsg("[launch] MV '%s' (JIT %s) -> %s", g.title.c_str(), syncEngineJit(launcherDir) ? "on" : "off",
+            logMsg("[launch] MV '%s' (JIT %s) -> %s", g.title.c_str(), syncEngineJit(launcherDir, gameJitOn(g.gameDir)) ? "on" : "off",
                    nextLoadArgs.c_str());
         } else if (g.engine == GameEngine::MZ) {
             mzEnginePath = findMzEngineNro(launcherDir);
@@ -4006,7 +4115,7 @@ int main(int argc, char* argv[]) {
             nextLoadArgs = "\"" + mzEnginePath + "\" \"" + mzEnginePath + "\" \"" +
                            g.gameDir + "\" \"" + selfNro + "\"";
             shouldLaunch = true;
-            logMsg("[launch] MZ '%s' (JIT %s) -> %s", g.title.c_str(), syncEngineJit(launcherDir) ? "on" : "off",
+            logMsg("[launch] MZ '%s' (JIT %s) -> %s", g.title.c_str(), syncEngineJit(launcherDir, gameJitOn(g.gameDir)) ? "on" : "off",
                    nextLoadArgs.c_str());
         } else if (g.engine == GameEngine::EasyRPG) {
             easyrpgEnginePath = findEasyRpgEngineNro(launcherDir);
@@ -4089,6 +4198,86 @@ int main(int argc, char* argv[]) {
         showToast(std::string("Sorted by: ") + sortModeLabel(state.sort), 1600.0);
     };
 
+    // Left / Right on the list: the next engine that has games
+    auto cycleFilter = [&](int d) {
+        const std::string prevId = selectedId();
+        int f = static_cast<int>(state.filter);
+        for (int k = 0; k < kEngineFilterCount; k++) {
+            f = (f + d + kEngineFilterCount) % kEngineFilterCount;
+            if (f == 0 || filterHasGames(static_cast<EngineFilter>(f))) break;
+        }
+        state.filter = static_cast<EngineFilter>(f);
+        rebuildView(prevId);
+        saveLauncherState(launcherDir, state);
+        logMsg("[filter] %s: %zu game(s)", engineFilterKey(state.filter), games.size());
+    };
+
+    // The Switch's keyboard; false when it was cancelled or is not available
+    auto askText = [&](const char* header, const char* guide, const std::string& initial, std::string& text) {
+        SwkbdConfig kbd;
+        if (R_FAILED(swkbdCreate(&kbd, 0))) {
+            showToast("The keyboard is not available here", 2500.0);
+            return false;
+        }
+        swkbdConfigMakePresetDefault(&kbd);
+        swkbdConfigSetHeaderText(&kbd, header);
+        swkbdConfigSetGuideText(&kbd, guide);
+        swkbdConfigSetInitialText(&kbd, initial.c_str());
+        swkbdConfigSetStringLenMax(&kbd, 120);
+        char out[512] = {0};
+        const Result rc = swkbdShow(&kbd, out, sizeof(out));
+        swkbdClose(&kbd);
+        if (R_FAILED(rc)) return false;
+        text = out;
+        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
+        size_t lead = 0;
+        while (lead < text.size() && std::isspace(static_cast<unsigned char>(text[lead]))) lead++;
+        text = text.substr(lead);
+        return true;
+    };
+    auto clearSearch = [&]() {
+        if (search.empty()) return;
+        search.clear();
+        rebuildView(selectedId());
+    };
+    auto askSearch = [&]() {
+        std::string text;
+        if (!askText("Search games", "Game or folder name", search, text)) return;
+        if (text.empty()) {
+            clearSearch();
+            return;
+        }
+        size_t shown = 0, hidden = 0;
+        for (const auto& g : allGames) {
+            if (searchMatches(text, g.title, g.folderName)) (g.hidden && !showHidden ? hidden : shown)++;
+        }
+        logMsg("[search] '%s': %zu game(s), %zu hidden", text.c_str(), shown, hidden);
+        if (shown == 0) {  // the list stays as it is
+            showToast(hidden ? "Only hidden games match. ZL shows them." : "No game found: " + text, 3000.0);
+            return;
+        }
+        const std::string prevId = selectedId();
+        search = text;
+        state.filter = EngineFilter::All;  // searches all engines; Left / Right narrows it down
+        rebuildView(prevId);
+    };
+
+    auto toggleFavorite = [&]() {
+        const std::string id = selectedId();
+        for (auto& a : allGames) {
+            if (id.empty() || a.id != id) continue;
+            a.favorite = !a.favorite;
+            history[id].favorite = a.favorite;
+            if (history[id].firstSeen == 0) history[id].firstSeen = a.firstSeen;
+            saveGameHistory(launcherDir, history);
+            logMsg("[favorite] %s '%s'", a.favorite ? "added" : "removed", a.title.c_str());
+            showToast((a.favorite ? "Added to favorites: " : "Removed from favorites: ") + a.title, 2200.0);
+            sortGames(allGames, state.sort);  // `a` is another game after this
+            rebuildView(id);
+            return;
+        }
+    };
+
     auto toggleHidden = [&]() {
         const std::string id = selectedId();
         if (id.empty()) return;
@@ -4129,8 +4318,8 @@ int main(int argc, char* argv[]) {
     double updHoldNext = 0.0;
     int updDragY = -1;
     int updDragAccum = 0;
-    // Launcher menu (X): game settings, hide, hidden games, sort, rescan, update check, exit
-    enum MenuItem { MenuSettings, MenuHide, MenuUnpack, MenuDelete, MenuShowHidden, MenuSort, MenuJit, MenuLog, MenuRescan,
+    // Launcher menu (X): game settings, favorite, hide, hidden games, search, engine filter, sort, rescan, update check, exit
+    enum MenuItem { MenuSettings, MenuFavorite, MenuHide, MenuUnpack, MenuDelete, MenuShowHidden, MenuSearch, MenuFilter, MenuSort, MenuLog, MenuRescan,
                     MenuUnpackAll, MenuUpdate, MenuExit, MenuCount };
     // Log detail for all games (a game's own Log setting wins): "log" in <launcherDir>/sw2rpgmgl.json, read by
     // every engine when the game's sw2rpgmgl.json has none
@@ -4155,25 +4344,34 @@ int main(int argc, char* argv[]) {
         logAllAdvanced = !logAllAdvanced;
         logMsg("[settings] log for all games: %s", logAllAdvanced ? "advanced" : "basic");
     };
-    bool jitOn = syncEngineJit(launcherDir);  // JIT for all MV / MZ games
-    logMsg("[settings] JIT for MV / MZ: %s", jitOn ? "on" : "off");
-    auto toggleJit = [&]() {
+    syncEngineJit(launcherDir, true);
+    {  // before 0.5.2 the JIT was one setting for all games: now it is in each game's settings
         GameCfgFile c = loadGameCfg(launcherDir);
-        if (!c.ok) {
-            showToast("switch/SW2RPGMGL/sw2rpgmgl.json is not valid JSON: not changed", 3000.0);
-            return;
+        const JVal* jv = c.ok ? jsonGet(c.root, "jit") : nullptr;
+        if (jv) {
+            const bool wasOff = jv->type == JVal::Str && jv->s == "off";
+            jsonRemove(c.root, "jit");
+            if (saveGameCfg(launcherDir, c)) {
+                logMsg("[settings] the JIT setting for all games is gone (it was %s): now per game, on by default", wasOff ? "off" : "on");
+                if (wasOff) showToast("The JIT is on again. Turn it off per game: ZR > Advanced", 7000.0);
+            }
         }
-        const bool want = !jitOn;
-        jsonSet(c.root, "jit", jStr(want ? "on" : "off"));
-        if (!setEngineJit(launcherDir, want) || !saveGameCfg(launcherDir, c)) {
-            jitOn = engineJitOn(launcherDir);
-            showToast("Could not save the JIT setting", 2600.0);
-            logMsg("[settings] could not save the JIT setting (errno %d)", errno);
-            return;
+    }
+    {  // left behind by an engine that crashed (wolf-engine/src/crash_log.h)
+        const std::string note = launcherDir + "/log/crashed.txt";
+        if (FILE* f = fopen(note.c_str(), "rb")) {
+            char buf[256] {};
+            const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            remove(note.c_str());
+            std::string what(buf, n);
+            while (!what.empty() && (what.back() == '\n' || what.back() == '\r')) what.pop_back();
+            if (!what.empty()) {
+                logMsg("[crash] %s", what.c_str());
+                showToast(what, 9000.0);
+            }
         }
-        jitOn = want;
-        logMsg("[settings] JIT for MV / MZ: %s", jitOn ? "on" : "off");
-    };
+    }
     bool menuOpen = false;
     bool menuExit = false;
     int menuSel = 0;
@@ -4187,7 +4385,7 @@ int main(int argc, char* argv[]) {
     GameCfgFile settingsCfg;
     std::vector<SettingDef> settingsDefs;
     int settingsSel = 0;
-    int settingsPage = 0;  // 0: game settings, 1: controls
+    int settingsPage = 0;  // 0: game settings, 1: controls, 2: advanced
     std::vector<Rect> settingsRowRects;
     Rect settingsBoxRect {};
     Rect settingsCloseRect {};
@@ -4220,7 +4418,7 @@ int main(int argc, char* argv[]) {
         }
         settingsCfg = std::move(c);
         settingsId = id;
-        settingsDefs = settingDefsFor(g->engine, g->gameDir);
+        settingsDefs = settingDefsFor(g->engine);
         settingsSel = 0;
         settingsPage = 0;
         settingsPrevTouch = false;
@@ -4312,25 +4510,8 @@ int main(int argc, char* argv[]) {
         if (!g) return;
         const JVal* t = jsonGet(settingsCfg.root, "title");
         const std::string cur = (t && t->type == JVal::Str) ? t->s : g->title;
-        SwkbdConfig kbd;
-        if (R_FAILED(swkbdCreate(&kbd, 0))) {
-            showToast("The keyboard is not available here", 2500.0);
-            return;
-        }
-        swkbdConfigMakePresetDefault(&kbd);
-        swkbdConfigSetHeaderText(&kbd, "Game name");
-        swkbdConfigSetGuideText(&kbd, "Leave empty for the default name");
-        swkbdConfigSetInitialText(&kbd, cur.c_str());
-        swkbdConfigSetStringLenMax(&kbd, 120);
-        char out[512] = {0};
-        const Result rc = swkbdShow(&kbd, out, sizeof(out));
-        swkbdClose(&kbd);
-        if (R_FAILED(rc)) return;  // cancelled
-        std::string name = out;
-        while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) name.pop_back();
-        size_t lead = 0;
-        while (lead < name.size() && std::isspace(static_cast<unsigned char>(name[lead]))) lead++;
-        name = name.substr(lead);
+        std::string name;
+        if (!askText("Game name", "Leave empty for the default name", cur, name)) return;
         if (name.empty() || name == g->baseTitle) {
             jsonRemove(settingsCfg.root, "title");
         } else {
@@ -4352,6 +4533,15 @@ int main(int argc, char* argv[]) {
             g_ctlView = 0;
             settingsDefs = controlDefs();
             settingsSel = 0;
+        } else if (d.kind == SettingDef::Advanced) {
+            const GameEntry* g = findGame(allGames, settingsId);
+            settingsPage = 2;
+            settingsDefs = advancedDefs(g ? g->engine : GameEngine::MV, g ? g->gameDir : std::string());
+            settingsSel = 0;
+        } else if (settingsPage == 2) {
+            resetAdvanced(settingsCfg.root);
+            commitSettings();
+            showToast("Advanced settings reset to default", 1800.0);
         } else if (settingsPage == 1) {
             if (g_ctlView == 0) jsonRemove(settingsCfg.root, "buttons");
             jsonRemove(settingsCfg.root, "keys");
@@ -4362,19 +4552,21 @@ int main(int argc, char* argv[]) {
             for (const auto& x : settingsDefs) if (!x.key.empty()) jsonRemove(settingsCfg.root, x.key);
             jsonRemove(settingsCfg.root, "buttons");
             jsonRemove(settingsCfg.root, "keys");
+            resetAdvanced(settingsCfg.root);
             commitSettings();
             showToast("Settings reset to default", 1800.0);
         }
     };
-    // B / Close: from the controls back to the game settings, from there out
+    // B / Close: from the controls or the advanced page back to the game settings, from there out
     auto backSettings = [&]() {
-        if (settingsPage == 1) {
+        if (settingsPage != 0) {
             GameEntry* g = findGame(allGames, settingsId);
+            const SettingDef::Kind from = settingsPage == 1 ? SettingDef::Controls : SettingDef::Advanced;
             settingsPage = 0;
-            settingsDefs = settingDefsFor(g ? g->engine : GameEngine::MV, g ? g->gameDir : std::string());
+            settingsDefs = settingDefsFor(g ? g->engine : GameEngine::MV);
             settingsSel = 0;
             for (size_t k = 0; k < settingsDefs.size(); k++) {
-                if (settingsDefs[k].kind == SettingDef::Controls) settingsSel = static_cast<int>(k);
+                if (settingsDefs[k].kind == from) settingsSel = static_cast<int>(k);
             }
         } else {
             settingsOpen = false;
@@ -4396,6 +4588,12 @@ int main(int argc, char* argv[]) {
             if (!jsonGet(settingsCfg.root, "buttons") && !jsonGet(settingsCfg.root, "keys")) return;
             jsonRemove(settingsCfg.root, "buttons");
             jsonRemove(settingsCfg.root, "keys");
+            commitSettings();
+            return;
+        }
+        if (d.kind == SettingDef::Advanced) {
+            if (changedAdvancedCount(settingsCfg.root) == 0) return;
+            resetAdvanced(settingsCfg.root);
             commitSettings();
             return;
         }
@@ -4434,6 +4632,8 @@ int main(int argc, char* argv[]) {
     Rect playBtnRect {};
     Rect rescanBtnRect {};
     Rect sortBtnRect {};
+    Rect filterBtnRect {};
+    Rect favBtnRect {};
     Rect hideBtnRect {};
     Rect settingsBtnRect {};
     Rect countRect {};
@@ -4656,7 +4856,7 @@ int main(int argc, char* argv[]) {
             const bool hasGame = !games.empty();
             auto enabled = [&](int i) {
                 if (i == MenuUnpack) return hasGame && canUnpack(games[selected]);
-                return hasGame || (i != MenuSettings && i != MenuHide && i != MenuDelete);
+                return hasGame || (i != MenuSettings && i != MenuFavorite && i != MenuHide && i != MenuDelete);
             };
             auto step = [&](int d) {
                 for (int k = 0; k < MenuCount; k++) {
@@ -4667,8 +4867,8 @@ int main(int argc, char* argv[]) {
             auto change = [&](int d) {  // Left / Right on a setting row
                 if (menuSel == MenuShowHidden) {
                     toggleShowHidden();
-                } else if (menuSel == MenuJit) {
-                    toggleJit();
+                } else if (menuSel == MenuFilter) {
+                    cycleFilter(d);
                 } else if (menuSel == MenuLog) {
                     toggleLogAll();
                 } else if (menuSel == MenuSort) {
@@ -4683,6 +4883,7 @@ int main(int argc, char* argv[]) {
                 if (!enabled(menuSel)) return;
                 switch (menuSel) {
                     case MenuSettings: menuOpen = false; openSettings(); break;
+                    case MenuFavorite: menuOpen = false; toggleFavorite(); break;
                     case MenuHide: menuOpen = false; toggleHidden(); break;
                     case MenuUnpack: menuOpen = false; askUnpack(games[selected]); break;
                     case MenuDelete: {
@@ -4705,9 +4906,10 @@ int main(int argc, char* argv[]) {
                         break;
                     }
                     case MenuShowHidden:
-                    case MenuJit:
+                    case MenuFilter:
                     case MenuLog:
                     case MenuSort: change(1); break;
+                    case MenuSearch: menuOpen = false; askSearch(); break;
                     case MenuRescan: menuOpen = false; rescan(); break;
                     case MenuUnpackAll: {
                         std::vector<PackedGame> packs;
@@ -4885,6 +5087,20 @@ int main(int argc, char* argv[]) {
         if ((kDown & HidNpadButton_Y) && !games.empty()) {
             cycleSort();
         }
+        // the D-Pad only: the stick scrolls the list and is easily pushed sideways
+        if ((kDown & (HidNpadButton_Left | HidNpadButton_Right)) && !games.empty()) {
+            cycleFilter(kDown & HidNpadButton_Left ? -1 : 1);
+        }
+        if ((kDown & HidNpadButton_StickL) && !allGames.empty()) {
+            askSearch();
+            frameChanged = true;
+        }
+        if (kDown & HidNpadButton_B) {
+            clearSearch();
+        }
+        if ((kDown & HidNpadButton_StickR) && !games.empty()) {
+            toggleFavorite();
+        }
         if ((kDown & HidNpadButton_Minus) && !games.empty()) {
             toggleHidden();
         }
@@ -4966,6 +5182,10 @@ int main(int argc, char* argv[]) {
                     rescan();
                 } else if (!games.empty() && sortBtnRect.contains(lastTouchX, lastTouchY)) {
                     cycleSort();
+                } else if (!games.empty() && filterBtnRect.contains(lastTouchX, lastTouchY)) {
+                    cycleFilter(1);
+                } else if (!games.empty() && favBtnRect.contains(lastTouchX, lastTouchY)) {
+                    toggleFavorite();
                 } else if (!games.empty() && hideBtnRect.contains(lastTouchX, lastTouchY)) {
                     toggleHidden();
                 } else if (!games.empty() && settingsBtnRect.contains(lastTouchX, lastTouchY)) {
@@ -5054,12 +5274,17 @@ int main(int argc, char* argv[]) {
         canvas.fillRect(0, headerH - 2, SCREEN_W, 2, hexColor(0x5c7cfa));
 
         font.drawText(canvas, "SW2RPGMGL v" SW2RPGMGL_VERSION, padX, 18, 28, hexColor(0xf1f5ff));
-        font.drawText(canvas, "Switch 2 RPG Maker & WOLF RPG Launcher (MV / MZ / VX Ace / WOLF)  \xE2\x80\xA2  Native Switch 2 UI",
+        font.drawText(canvas, "RPG Maker & WOLF RPG launcher for Switch 2",
                       padX, 56, 15, hexColor(0x8b98b8));
 
-        char countBuf[96];
+        char countBuf[320];
         const int nHidden = hiddenCount();
-        if (nHidden == 0) {
+        if (!search.empty()) {
+            snprintf(countBuf, sizeof(countBuf), "Search: %s  \xE2\x80\xA2  %zu of %zu Games", font.truncate(search, 17, 300).c_str(),
+                     games.size(), allGames.size());
+        } else if (state.filter != EngineFilter::All) {
+            snprintf(countBuf, sizeof(countBuf), "%zu of %zu Games", games.size(), allGames.size());
+        } else if (nHidden == 0) {
             snprintf(countBuf, sizeof(countBuf), "%zu Game%s Found", allGames.size(), allGames.size() == 1 ? "" : "s");
         } else if (showHidden) {
             snprintf(countBuf, sizeof(countBuf), "%zu Games  \xE2\x80\xA2  %d hidden shown (ZL)", allGames.size(), nHidden);
@@ -5073,6 +5298,8 @@ int main(int argc, char* argv[]) {
         playBtnRect = {};
         rescanBtnRect = {};
         sortBtnRect = {};
+        filterBtnRect = {};
+        favBtnRect = {};
         hideBtnRect = {};
         settingsBtnRect = {};
         if (games.empty()) {
@@ -5083,6 +5310,12 @@ int main(int argc, char* argv[]) {
             const int sw = 250, sh = 28;
             sortBtnRect = {SCREEN_W - padX - sw, 48, sw, sh};
             canvas.drawRoundedRect(sortBtnRect.x, sortBtnRect.y, sw, sh, 8, hexColor(0x1e2740), 1, hexColor(0x3a4a78));
+            const bool filtered = state.filter != EngineFilter::All;
+            filterBtnRect = {sortBtnRect.x - 10 - sw, 48, sw, sh};
+            canvas.drawRoundedRect(filterBtnRect.x, filterBtnRect.y, sw, sh, 8, hexColor(filtered ? 0x2b3a68 : 0x1e2740), 1,
+                                   hexColor(filtered ? 0x6c8cff : 0x3a4a78));
+            font.drawText(canvas, std::string("<  Engine: ") + engineFilterLabel(state.filter) + "  >", filterBtnRect.x + sw / 2,
+                          filterBtnRect.y + sh / 2, 14, hexColor(filtered ? 0xffffff : 0xc9d6ff), FontRenderer::Align::Center, true);
             font.drawText(canvas, sortText, sortBtnRect.x + sw / 2, sortBtnRect.y + sh / 2, 14, hexColor(0xc9d6ff),
                           FontRenderer::Align::Center, true);
         }
@@ -5164,16 +5397,22 @@ int main(int argc, char* argv[]) {
                 font.drawText(canvas, badge, badgeX + badgeW / 2, badgeY + badgeH / 2, 12,
                               badgeFg, FontRenderer::Align::Center, true);
                 if (g.hidden) {
-                    const int hw = 66;
-                    canvas.drawRoundedRect(badgeX, badgeY + badgeH + 8, hw, 22, 6, hexColor(0x3a2f45));
-                    font.drawText(canvas, "HIDDEN", badgeX + hw / 2, badgeY + badgeH + 19, 11, hexColor(0xd8b8ff),
+                    const int hw = 66, hx = padX + listW - hw - 16;  // right edge as the engine badge
+                    canvas.drawRoundedRect(hx, badgeY + badgeH + 8, hw, 22, 6, hexColor(0x3a2f45));
+                    font.drawText(canvas, "HIDDEN", hx + hw / 2, badgeY + badgeH + 19, 11, hexColor(0xd8b8ff),
                                   FontRenderer::Align::Center, true);
                 }
 
                 // Title & metadata line
                 int textX = ix + iconSize + 16;
                 int textMaxW = badgeX - textX - 12;
-                font.drawText(canvas, font.truncate(g.title, 20, textMaxW), textX, cy + 13, 20,
+                int titleX = textX;
+                if (g.favorite) {
+                    const std::string star = "\xE2\x98\x85 ";
+                    font.drawText(canvas, star, titleX, cy + 13, 20, hexColor(0xffd166));
+                    titleX += font.measureWidth(star, 20);
+                }
+                font.drawText(canvas, font.truncate(g.title, 20, textMaxW - (titleX - textX)), titleX, cy + 13, 20,
                               isSel ? hexColor(0xffffff) : (g.hidden ? hexColor(0x7d879f) : hexColor(0xdce4f7)));
 
                 char metaBuf[256];
@@ -5222,7 +5461,7 @@ int main(int argc, char* argv[]) {
                     const std::string rest = std::string(metaBuf).substr(std::min(strlen(metaBuf), g.folderName.size() + 1));
                     snprintf(metaBuf, sizeof(metaBuf), "%s.sw2zip%s", g.folderName.c_str(), rest.c_str());
                 }
-                font.drawText(canvas, font.truncate(metaBuf, 14, listW - (textX - padX) - 20),
+                font.drawText(canvas, font.truncate(metaBuf, 14, listW - (textX - padX) - (g.hidden ? 94 : 20)),
                               textX, cy + 46, 14, isSel ? hexColor(0x9eb4e8) : hexColor(0x73809e));
             }
 
@@ -5354,20 +5593,19 @@ int main(int argc, char* argv[]) {
                                   detailX + detailW - dPad, ry, 14, valCol, FontRenderer::Align::Right);
                 }
 
-                // Hide / unhide button
-                const int halfW = (detailW - dPad * 2 - 10) / 2;
-                hideBtnRect = {detailX + dPad, contentY + contentH - 116, halfW, 34};
-                settingsBtnRect = {detailX + dPad + halfW + 10, contentY + contentH - 116, halfW, 34};
-                canvas.drawRoundedRect(hideBtnRect.x, hideBtnRect.y, hideBtnRect.w, hideBtnRect.h, 8,
-                                       hexColor(0x1a2133), 1, hexColor(0x2f3a58));
-                font.drawText(canvas, sel.hidden ? "(-)  Unhide" : "(-)  Hide",
-                              hideBtnRect.x + hideBtnRect.w / 2, hideBtnRect.y + hideBtnRect.h / 2, 15,
-                              hexColor(0xaab6d6), FontRenderer::Align::Center, true);
-                canvas.drawRoundedRect(settingsBtnRect.x, settingsBtnRect.y, settingsBtnRect.w, settingsBtnRect.h, 8,
-                                       hexColor(0x1a2133), 1, hexColor(0x2f3a58));
-                font.drawText(canvas, "ZR  Settings", settingsBtnRect.x + settingsBtnRect.w / 2,
-                              settingsBtnRect.y + settingsBtnRect.h / 2, 15, hexColor(0xaab6d6),
-                              FontRenderer::Align::Center, true);
+                // Favorite, hide / unhide, settings
+                const int thirdW = (detailW - dPad * 2 - 16) / 3;
+                const int btnY = contentY + contentH - 116;
+                favBtnRect = {detailX + dPad, btnY, thirdW, 34};
+                hideBtnRect = {detailX + dPad + thirdW + 8, btnY, thirdW, 34};
+                settingsBtnRect = {detailX + dPad + (thirdW + 8) * 2, btnY, thirdW, 34};
+                auto smallBtn = [&](const Rect& br, const char* text, Color col) {
+                    canvas.drawRoundedRect(br.x, br.y, br.w, br.h, 8, hexColor(0x1a2133), 1, hexColor(0x2f3a58));
+                    font.drawText(canvas, text, br.x + br.w / 2, br.y + br.h / 2, 14, col, FontRenderer::Align::Center, true);
+                };
+                smallBtn(favBtnRect, "R3  Favorite", sel.favorite ? hexColor(0xffd166) : hexColor(0xaab6d6));
+                smallBtn(hideBtnRect, sel.hidden ? "(-)  Unhide" : "(-)  Hide", hexColor(0xaab6d6));
+                smallBtn(settingsBtnRect, "ZR  Settings", hexColor(0xaab6d6));
 
                 // Launch button
                 playBtnRect = {detailX + dPad, contentY + contentH - 74, detailW - dPad * 2, 50};
@@ -5397,6 +5635,7 @@ int main(int argc, char* argv[]) {
             canvas.drawRoundedRect(bx, by, boxW, boxH, 16, hexColor(0x141926), 2, hexColor(0x5c7cfa));
             font.drawText(canvas,
                           settingsPage == 0 ? "Game Settings"
+                          : settingsPage == 2 ? "Advanced Settings"
                                             : (g_ctlView == 0 ? "Controls - Controller" : "Controls - Keyboard"),
                           bx + 28, by + 22, 24, hexColor(0xffffff));
             if (sg) {
@@ -5406,13 +5645,15 @@ int main(int argc, char* argv[]) {
                                   ? std::string(g_ctlView == 0
                                                     ? "What each button does. Holding (-) always opens the Quick Menu."
                                                     : "A keyboard key the button presses instead.")
+                                  : settingsPage == 2
+                                  ? std::string("Rarely needed. The defaults fit almost every game.")
                                   : font.truncate(sg->folderName + "/" + kGameCfgName, 13, boxW - 56),
                               bx + 28, by + 84, 13, hexColor(0x6f7e9e));
             }
             settingsCloseRect = {bx + boxW - 118, by + 18, 96, 34};
             canvas.drawRoundedRect(settingsCloseRect.x, settingsCloseRect.y, settingsCloseRect.w, settingsCloseRect.h, 8,
                                    hexColor(0x1e2740), 1, hexColor(0x3a4a78));
-            font.drawText(canvas, settingsPage == 1 ? "B  Back" : "B  Close", settingsCloseRect.x + settingsCloseRect.w / 2,
+            font.drawText(canvas, settingsPage != 0 ? "B  Back" : "B  Close", settingsCloseRect.x + settingsCloseRect.w / 2,
                           settingsCloseRect.y + settingsCloseRect.h / 2, 14, hexColor(0xc9d6ff),
                           FontRenderer::Align::Center, true);
             for (size_t k = 0; k < settingsDefs.size(); k++) {
@@ -5437,6 +5678,7 @@ int main(int argc, char* argv[]) {
                 }
                 if (d.kind == SettingDef::ControlsView) isSet = true;
                 if (d.kind == SettingDef::Controls) isSet = changedButtonCount(settingsCfg.root) > 0;
+                if (d.kind == SettingDef::Advanced) isSet = changedAdvancedCount(settingsCfg.root) > 0;
                 std::string val = settingValueText(settingsCfg.root, d, sg ? sg->baseTitle : "");
                 if ((d.kind == SettingDef::Choice || d.kind == SettingDef::Button || d.kind == SettingDef::ControlsView) && on) {
                     val = "<  " + val + "  >";
@@ -5447,6 +5689,9 @@ int main(int argc, char* argv[]) {
             font.drawText(canvas,
                           settingsPage == 1
                               ? "L/R: Controller / Keyboard   \xE2\x80\xA2   Left/Right or A: Change   \xE2\x80\xA2   X: Default   "
+                                "\xE2\x80\xA2   B: Back"
+                              : settingsPage == 2
+                              ? "Up/Down: Select   \xE2\x80\xA2   Left/Right or A: Change   \xE2\x80\xA2   X: Default   "
                                 "\xE2\x80\xA2   B: Back"
                               : "Up/Down: Select   \xE2\x80\xA2   Left/Right or A: Change   \xE2\x80\xA2   A on Name: Keyboard   "
                                 "\xE2\x80\xA2   X: Default",
@@ -5478,12 +5723,16 @@ int main(int argc, char* argv[]) {
                 menuRowRects.push_back(rr);
                 const bool on = k == menuSel;
                 const bool en = k == MenuUnpack ? hasGame && canUnpack(games[selected])
-                                                : hasGame || (k != MenuSettings && k != MenuHide && k != MenuDelete);
+                                                : hasGame || (k != MenuSettings && k != MenuFavorite && k != MenuHide && k != MenuDelete);
                 canvas.drawRoundedRect(rr.x, rr.y, rr.w, rr.h, 8, on ? hexColor(0x1f2942) : hexColor(0x171d2c),
                                        on ? 2 : 1, on ? hexColor(0x6c8cff) : hexColor(0x232c43));
                 std::string label, value;
                 switch (k) {
                     case MenuSettings: label = "Game Settings"; value = "ZR"; break;
+                    case MenuFavorite:
+                        label = hasGame && games[selected].favorite ? "Remove From Favorites" : "Add to Favorites";
+                        value = "R3";
+                        break;
                     case MenuHide:
                         label = hasGame && games[selected].hidden ? "Unhide This Game" : "Hide This Game";
                         value = "(-)";
@@ -5492,7 +5741,8 @@ int main(int argc, char* argv[]) {
                     case MenuDelete: label = "Delete This Game"; break;
                     case MenuShowHidden: label = "Show Hidden Games"; value = showHidden ? "On" : "Off"; break;
                     case MenuSort: label = "Sort By"; value = sortModeLabel(state.sort); break;
-                    case MenuJit: label = "JIT (All MV / MZ Games)"; value = jitOn ? "On" : "Off"; break;
+                    case MenuSearch: label = "Search"; value = search.empty() ? "L3" : font.truncate(search, 15, 300); break;
+                    case MenuFilter: label = "Show Engine"; value = engineFilterLabel(state.filter); break;
                     case MenuLog: label = "Log (All Games)"; value = logAllAdvanced ? "Advanced" : "Basic"; break;
                     case MenuRescan: label = "Rescan SD Card"; break;
                     case MenuUnpackAll: {
@@ -5515,7 +5765,7 @@ int main(int argc, char* argv[]) {
                 font.drawText(canvas, label, rr.x + 16, cy, 16, en ? hexColor(0xe5edff) : hexColor(0x4a556e),
                               FontRenderer::Align::Left, true);
                 if (!value.empty()) {
-                    const bool setting = k == MenuShowHidden || k == MenuSort || k == MenuJit || k == MenuLog;
+                    const bool setting = k == MenuShowHidden || k == MenuFilter || k == MenuSort || k == MenuLog;
                     if (setting && on) value = "<  " + value + "  >";
                     const Color vc = !en ? hexColor(0x3a4560)
                                         : setting ? hexColor(0xffffff)
@@ -5800,15 +6050,17 @@ int main(int argc, char* argv[]) {
 
         const char* legend = games.empty()
             ? "X: Menu   \xE2\x80\xA2   +: Exit to hbmenu"
-            : "D-Pad: Browse  \xE2\x80\xA2  A: Launch  \xE2\x80\xA2  X: Menu  \xE2\x80\xA2  Y: Sort  \xE2\x80\xA2  (-): Hide  \xE2\x80\xA2  ZL: Hidden  \xE2\x80\xA2  ZR: Settings  \xE2\x80\xA2  +: Exit";
-        font.drawText(canvas, legend, padX, footerY + footerH / 2, 15,
+            : !search.empty()
+            ? "B: Clear Search  \xE2\x80\xA2  L3: Search Again  \xE2\x80\xA2  X: Menu  \xE2\x80\xA2  Left/Right: Engine  \xE2\x80\xA2  +: Exit"
+            : "X: Menu  \xE2\x80\xA2  L3: Search  \xE2\x80\xA2  Left/Right: Engine  \xE2\x80\xA2  ZL: Hidden Games  \xE2\x80\xA2  +: Exit";
+        font.drawText(canvas, font.truncate(legend, 15, SCREEN_W - padX * 2 - 240), padX, footerY + footerH / 2, 15,
                       hexColor(0x9aa8c7), FontRenderer::Align::Left, true);
         if (updater.state() == Updater::Available && !updOpen) {  // a newer release: installed from the menu (X)
             const std::string note = "Update " + updater.tag() + " available";
             font.drawText(canvas, note, SCREEN_W - padX, footerY + footerH / 2, 15, hexColor(0x7ee2b8),
                           FontRenderer::Align::Right, true);
         } else {
-            font.drawText(canvas, "In-game Quick Menu: Minus (-)", SCREEN_W - padX, footerY + footerH / 2, 15,
+            font.drawText(canvas, "In-Game Menu: Hold (-)", SCREEN_W - padX, footerY + footerH / 2, 15,
                           hexColor(0x6f7e9e), FontRenderer::Align::Right, true);
         }
 

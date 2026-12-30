@@ -59,8 +59,9 @@ struct w2c_env { int dummy; };
 struct w2c_wasi__snapshot__preview1 { int dummy; };
 
 #ifndef SW2RPGMGL_VERSION
-#define SW2RPGMGL_VERSION "0.5.1"
+#define SW2RPGMGL_VERSION "0.5.2"
 #endif
+#include "crash_log.h"
 
 namespace {
 
@@ -96,6 +97,9 @@ u32 g_mainLoopFn = 0;
 bool g_mainLoopPaused = false;
 bool g_shouldExit = false;
 bool g_returnToLauncher = false;
+std::string g_crashReason;   // the game stopped on an error: shown on screen before the engine closes
+bool g_gameShown = false;    // the game has drawn its first picture
+std::string g_lastGameMsg;   // the last message of the game's own runtime
 bool g_expectReset = false;  // Soft Reset from the Quick Menu (F12): the next game reset is not a Quit
 
 constexpr int MAX_JMP_DEPTH = 128;
@@ -144,6 +148,11 @@ void logMsg(const char* fmt, ...) {
   fflush(g_logFile);
 }
 
+// The game cannot go on: remember why (the first reason counts), the main loop then shows it.
+void setCrashReason(const std::string& why) {
+  if (g_crashReason.empty()) g_crashReason = why;
+}
+
 [[noreturn]] void unwindOrJump(JumpKind kind) {
   if (kind == JMP_MAIN_LOOP_UNWIND || kind == JMP_EXIT) {
     g_jmpDepth = 0;
@@ -157,6 +166,12 @@ void logMsg(const char* fmt, ...) {
     longjmp(g_topJmp, kind);
   }
   std::abort();
+}
+
+[[noreturn]] void failGame(const char* why) {
+  logMsg("[error] %s", why);
+  setCrashReason(why);
+  unwindOrJump(JMP_EXIT);
 }
 
 // ============================================================================
@@ -827,6 +842,46 @@ void renderBootLoadingFrame(float pct, const std::string& statusText, const std:
   glBindFramebuffer(GL_FRAMEBUFFER, g_wasmFbo ? g_wasmFbo : g_gameFbo);
 }
 
+// The game stopped on an error: say so instead of just closing. Any of A / B / + or a touch closes it.
+void drawCrashScreen() {
+  g_uiPixels.assign(static_cast<size_t>(SCREEN_W * SCREEN_H), 0xFF18100Du);
+  uint32_t* px = g_uiPixels.data();
+  fillOverlayRect(px, SCREEN_W, SCREEN_H, 0, 0, SCREEN_W, SCREEN_H, 0x0D1018FFu);
+  const int margin = 72;
+  g_font.draw(px, SCREEN_W, SCREEN_H, clipUtf8(g_loadingTitle, 36), margin, 76, 40, 0xF1F5FFFFu);
+  g_font.draw(px, SCREEN_W, SCREEN_H, "SW2RPGMGL v" SW2RPGMGL_VERSION "  \xE2\x80\xA2  WOLF RPG Editor",
+              margin, 130, 20, 0x6C8CFFFFu);
+  fillOverlayRect(px, SCREEN_W, SCREEN_H, margin, 204, SCREEN_W - margin * 2, 4, 0xE0566BFFu);
+  g_font.draw(px, SCREEN_W, SCREEN_H, g_gameShown ? "The game stopped because of an error" : "The game could not start",
+              margin, 232, 28, 0xFFFFFFFFu);
+  int y = 292;
+  auto line = [&](const std::string& text, uint32_t color) {
+    if (text.empty()) return;
+    g_font.draw(px, SCREEN_W, SCREEN_H, clipUtf8(text, 100), margin, y, 20, color);
+    y += 36;
+  };
+  line(g_crashReason, 0xFFB4BEFFu);
+  if (!g_gameShown && !g_vfs.unreadableArchives().empty()) {
+    std::string names;
+    for (const auto& n : g_vfs.unreadableArchives()) names += (names.empty() ? "" : ", ") + n;
+    line("Not readable (unknown protection, or damaged): " + names, 0xFFB4BEFFu);
+  }
+  if (!g_lastGameMsg.empty() && g_lastGameMsg.compare(0, 8, "warning:") != 0) line("Last message: " + g_lastGameMsg, 0xA8B5D1FFu);
+  y += 20;
+  line("Saves already written to the SD card are kept.", 0xA8B5D1FFu);
+  line("Details: " + g_launcherDir + "/log/wolf.log", 0xA8B5D1FFu);
+  g_font.draw(px, SCREEN_W, SCREEN_H, g_returnNro.empty() ? "A: Close" : "A: Back to the game list",
+              margin, SCREEN_H - 64, 20, 0xFFFFFFFFu);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_STENCIL_TEST);
+  glClearColor(0.05f, 0.06f, 0.09f, 1.0f);
+  glClear(GL_COLOR_BUFFER_BIT);
+  drawOverlayBuffer(SCREEN_W, SCREEN_H, -1.0f, -1.0f, 1.0f, 1.0f);
+  eglSwapBuffers(g_eglDpy, g_eglSurf);
+}
+
 double g_fpsLastMs = 0.0;
 int g_fpsFrames = 0;
 float g_fpsValue = 60.0f;
@@ -880,9 +935,11 @@ bool ensureSharpFbo(const ViewRect& vr) {
   return ok;
 }
 
-constexpr int QUICK_MENU_COUNT = 9;
+constexpr int QUICK_MENU_COUNT = 10;
+constexpr int QUICK_MENU_VOLUME = 3;  // the row with < >
 constexpr int QUICK_MENU_W = 560;
-constexpr int QUICK_MENU_H = 552;
+constexpr int QUICK_MENU_H = 600;
+extern int g_volume;
 // Controls page: one row per button, then "Reset" and "Back"
 constexpr int CONTROLS_ROW_H = 36;
 int g_quickMenuPage = 0;  // 0: main, 1: controls
@@ -981,7 +1038,6 @@ void drawPerfHud(const ViewRect& vr, double nowMsValue) {
 
 // Many WOLF games draw only black while they load their title data. Until the game shows something, keep
 // the loading screen up instead of black frames (at most 20 s).
-bool g_gameShown = false;
 double g_holdStartMs = 0.0;
 
 bool gameFboHasContent() {
@@ -1146,12 +1202,16 @@ void presentGameAndOverlay() {
         : g_inputMode == InputMode::MouseJoyCon ? "Input: Mouse (Joy-Con)" : "Input: Keyboard";
     const std::string hudLabelText = std::string("Performance HUD: ") + hudModeLabel();
     const char* hudLabel = hudLabelText.c_str();
+    const std::string volume = g_volume ? std::to_string(g_volume) + "%" : std::string("Off");
+    const std::string volumeText =
+        "Volume: " + (g_quickMenuSel == QUICK_MENU_VOLUME ? "<  " + volume + "  >" : volume);
 
     // Same order as in the other engines (executeQuickMenuAction uses these indices)
     const char* items[QUICK_MENU_COUNT] = {
         "Resume Game",
         scaleLabel,
         filtLabel,
+        volumeText.c_str(),
         inputLabel,
         "Controls...",
         hudLabel,
@@ -1170,8 +1230,11 @@ void presentGameAndOverlay() {
     }
 
     char foot[160];
-    snprintf(foot, sizeof(foot), "A: Confirm  \xE2\x80\xA2  B / Minus: Resume  \xE2\x80\xA2  %.0f FPS  \xE2\x80\xA2  Native %dx%d",
-             g_fpsValue, g_gameW, g_gameH);
+    if (g_quickMenuSel == QUICK_MENU_VOLUME)
+      snprintf(foot, sizeof(foot), "Left / Right: Volume  \xE2\x80\xA2  A: Mute  \xE2\x80\xA2  B / Minus: Resume");
+    else
+      snprintf(foot, sizeof(foot), "A: Confirm  \xE2\x80\xA2  B / Minus: Resume  \xE2\x80\xA2  %.0f FPS  \xE2\x80\xA2  Native %dx%d",
+               g_fpsValue, g_gameW, g_gameH);
     g_font.draw(g_uiPixels.data(), SCREEN_W, SCREEN_H, foot, mx + mw / 2, my + mh - 32, 14, 0x7D90B8FFu, 1);
 
     drawOverlayBuffer(SCREEN_W, SCREEN_H, -1.0f, -1.0f, 1.0f, 1.0f);
@@ -1662,6 +1725,84 @@ void saveInputMode() {
   writeGameSettings(root, source, "[input]");
 }
 
+// Shows drawCrashScreen until a button is pressed, then goes back to the game list.
+void showCrashScreen() {
+  logMsg("[error] shown on screen: %s", g_crashReason.c_str());
+  g_returnToLauncher = !g_returnNro.empty();
+  if (g_eglDpy == EGL_NO_DISPLAY || !g_padsInited) return;
+  const double since = nowMs();
+  bool touchBefore = true;
+  while (appletMainLoop()) {
+    drawCrashScreen();  // waits for the next frame
+    u64 down = 0;
+    for (auto& pad : g_pads) {
+      padUpdate(&pad);
+      down |= padGetButtonsDown(&pad);
+    }
+    HidTouchScreenState ts {};
+    const bool touch = hidGetTouchScreenStates(&ts, 1) > 0 && ts.count > 0;
+    const bool tapped = touch && !touchBefore;
+    touchBefore = touch;
+    // buttons hammered in the game must not close it before it was seen
+    if (nowMs() - since > 700.0 &&
+        (tapped || (down & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus)))) break;
+  }
+}
+
+// ---- Volume of all sound (Quick Menu), "volume" in the game's sw2rpgmgl.json: 0-100, 100 is not written ----
+int g_volume = 100;
+int g_volumeBeforeMute = 100;
+bool g_volumeChanged = false;
+
+void applyVolume() {
+  // squared: loudness is heard that way, so 50 sounds about half as loud
+  if (g_alCtx) alListenerf(AL_GAIN, (g_volume / 100.0f) * (g_volume / 100.0f));
+}
+
+void loadVolume() {
+  sw2json::JVal root;
+  std::string source;
+  const sw2json::JVal* v = readGameSettings(g_gameDir, root, source) ? sw2json::jsonGet(root, "volume") : nullptr;
+  if (v && v->type == sw2json::JVal::Num) g_volume = std::clamp(atoi(v->s.c_str()), 0, 100);
+  if (g_volume != 100) logMsg("[audio] volume: %d%%", g_volume);
+  applyVolume();
+}
+
+void changeVolume(int dir) {
+  g_volume = std::clamp((dir > 0 ? g_volume / 10 + 1 : (g_volume + 9) / 10 - 1) * 10, 0, 100);
+  g_volumeChanged = true;
+  applyVolume();
+}
+
+void toggleMute() {
+  if (g_volume > 0) g_volumeBeforeMute = g_volume;
+  g_volume = g_volume > 0 ? 0 : g_volumeBeforeMute;
+  g_volumeChanged = true;
+  applyVolume();
+}
+
+// Written when the row is left, not on every step.
+void saveVolume() {
+  if (!g_volumeChanged) return;
+  g_volumeChanged = false;
+  sw2json::JVal root;
+  std::string source;
+  if (!readGameSettings(g_gameDir, root, source)) {
+    logMsg("[audio] %s is not valid JSON; volume not saved", source.c_str());
+    return;
+  }
+  if (g_volume != 100) {
+    sw2json::JVal v;
+    v.type = sw2json::JVal::Num;
+    v.s = std::to_string(g_volume);
+    sw2json::jsonSet(root, "volume", std::move(v));
+  } else {
+    sw2json::jsonRemove(root, "volume");
+  }
+  writeGameSettings(root, source, "[audio]");
+  logMsg("[audio] volume -> %d%%", g_volume);
+}
+
 void toggleInputMode() {
   releaseAllHeldKeys();
   g_gamepad = {};
@@ -1679,34 +1820,36 @@ void toggleInputMode() {
 }
 
 void executeQuickMenuAction(int idx) {
+  if (idx != QUICK_MENU_VOLUME) saveVolume();
   switch (idx) {
     case 0: g_quickMenuOpen = false; break;
     case 1: g_scaleMode = static_cast<ScaleMode>((static_cast<int>(g_scaleMode) + 1) % 3); break;
     case 2: g_filterMode = static_cast<FilterMode>((static_cast<int>(g_filterMode) + 1) % 3); break;
-    case 3: toggleInputMode(); break;
-    case 4:
+    case QUICK_MENU_VOLUME: toggleMute(); break;
+    case 4: toggleInputMode(); break;
+    case 5:
       g_quickMenuPage = 1;
       g_controlsSel = 0;
       break;
-    case 5:
+    case 6:
       g_hudMode = (g_hudMode + 1) % 3;
       g_showPerfHud = g_hudMode != 0;
       g_hudKey.clear();
       break;
-    case 6:
+    case 7:
       g_quickMenuOpen = false;
       emitKeyEvent(true, 123, "F12", "F12", false, false);
       g_pendingF12ReleaseFrames = 3;
       g_expectReset = true;
       break;
-    case 7:
+    case 8:
       if (!g_returnNro.empty()) {
         g_returnToLauncher = true;
         g_shouldExit = true;
         g_quickMenuOpen = false;
       }
       break;
-    case 8:
+    case 9:
       g_returnToLauncher = false;
       g_shouldExit = true;
       g_quickMenuOpen = false;
@@ -2059,6 +2202,7 @@ void updateCustomKeys(u64 held, bool minusPulse) {
 
 void pollSwitchInput() {
   if (!g_padsInited) return;
+  if (!g_quickMenuOpen) saveVolume();  // closed with Minus
   u64 kDown = 0, kHeld = 0;
   HidAnalogStickState stickL {0, 0}, stickR {0, 0};
   for (int i = 0; i < 8; i++) {
@@ -2159,7 +2303,12 @@ void pollSwitchInput() {
       g_prevTouchDown = touchDown;
       return;
     }
-    if (rawDown & HidNpadButton_B) { g_quickMenuOpen = false; return; }
+    if (rawDown & HidNpadButton_B) { saveVolume(); g_quickMenuOpen = false; return; }
+    if (g_quickMenuSel == QUICK_MENU_VOLUME) {
+      if (rawDown & (HidNpadButton_Left | HidNpadButton_StickLLeft)) changeVolume(-1);
+      if (rawDown & (HidNpadButton_Right | HidNpadButton_StickLRight)) changeVolume(1);
+      if (rawDown & (HidNpadButton_Up | HidNpadButton_StickLUp | HidNpadButton_Down | HidNpadButton_StickLDown)) saveVolume();
+    }
     if (rawDown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
       g_quickMenuSel = (g_quickMenuSel + QUICK_MENU_COUNT - 1) % QUICK_MENU_COUNT;
     }
@@ -2174,7 +2323,8 @@ void pollSwitchInput() {
         int ry = my + 74 + i * 48;
         if (tx >= mx + 24 && tx <= mx + mw - 24 && ty >= ry && ty <= ry + 40) {
           g_quickMenuSel = i;
-          executeQuickMenuAction(i);
+          if (i == QUICK_MENU_VOLUME) changeVolume(tx < mx + mw / 2 ? -1 : 1);  // left half: quieter
+          else executeQuickMenuAction(i);
           break;
         }
       }
@@ -2267,7 +2417,9 @@ std::string g_textInputValue;
 
 extern "C" void wolf_on_wasm_trap(wasm_rt_trap_t code) {
   logMsg("[TRAP] wasm_rt_trap(%d): %s", static_cast<int>(code), wasm_rt_strerror(code));
+  setCrashReason(std::string("Error in the game program: ") + wasm_rt_strerror(code));
   g_shouldExit = true;
+  g_jmpDepth = 0;
   if (g_hasTopJmp) longjmp(g_topJmp, JMP_EXIT);
 }
 
@@ -2352,7 +2504,10 @@ void w2c_env_setWindowTextJS(struct w2c_env*, u32 ptr) {
   }
 }
 
-void w2c_env_passGameMessageJS(struct w2c_env*, u32 ptr) { logMsg("[gameMsg] %s", wasmCStr(ptr).c_str()); }
+void w2c_env_passGameMessageJS(struct w2c_env*, u32 ptr) {
+  g_lastGameMsg = wasmCStr(ptr);
+  logMsg("[gameMsg] %s", g_lastGameMsg.c_str());
+}
 void w2c_env_playMidiFile(struct w2c_env*, u32, u32, u32, u32) {}
 void w2c_env_stopMidiFile(struct w2c_env*) {}
 void w2c_env_setVolumeMidiFile(struct w2c_env*, f32) {}
@@ -2496,17 +2651,25 @@ u32 w2c_env_emscripten_set_wheel_callback_on_thread(struct w2c_env*, u32, u32, u
 
 void w2c_env_0x5Fabort_js(struct w2c_env*) {
   logMsg("[abort_js] called");
+  setCrashReason("The game program stopped itself (abort)");
   g_shouldExit = true;
   unwindOrJump(JMP_EXIT);
 }
 void w2c_env_0x5Femscripten_runtime_keepalive_clear(struct w2c_env*) {}
+// The game program ended itself: with an error, or (code 0) before it showed anything, for example without its data.
+static void noteGameExit(u32 code) {
+  if (code) setCrashReason("The game program ended with error code " + std::to_string(static_cast<int>(code)));
+  else if (!g_gameShown) setCrashReason("The game program ended while starting");
+}
 void w2c_env_exit(struct w2c_env*, u32 code) {
   logMsg("[exit] game exited with code %u", code);
+  noteGameExit(code);
   g_shouldExit = true;
   unwindOrJump(JMP_EXIT);
 }
 void w2c_wasi__snapshot__preview1_proc_exit(struct w2c_wasi__snapshot__preview1*, u32 code) {
   logMsg("[proc_exit] %u", code);
+  noteGameExit(code);
   g_shouldExit = true;
   unwindOrJump(JMP_EXIT);
 }
@@ -3364,7 +3527,7 @@ static u32 findMatchingCatchImpl(const u32* types, size_t n) {
 u32 w2c_env_llvm_eh_typeid_for(struct w2c_env*, u32 t) { return t; }
 
 void w2c_env_0x5F_cxa_throw(struct w2c_env*, u32 ptr, u32 type, u32 destructor) {
-  if (!validExcHeader(ptr)) unwindOrJump(JMP_EXIT);
+  if (!validExcHeader(ptr)) failGame("The game threw an invalid exception");
   std::string rttiName = type ? wasmCStr(readWasmU32(type + 4)) : "(null)";
   logMsg("[__cxa_throw] ptr=%u type=%s jmpDepth=%d", ptr, rttiName.c_str(), g_jmpDepth);
   excInitHeader(ptr, type, destructor);
@@ -3375,9 +3538,9 @@ void w2c_env_0x5F_cxa_throw(struct w2c_env*, u32 ptr, u32 type, u32 destructor) 
 }
 
 void w2c_env_0x5F_cxa_rethrow(struct w2c_env*) {
-  if (g_excCaught.empty()) unwindOrJump(JMP_EXIT);
+  if (g_excCaught.empty()) failGame("The game threw an exception again that is gone");
   u32 ptr = g_excCaught.back();
-  if (!validExcHeader(ptr)) unwindOrJump(JMP_EXIT);
+  if (!validExcHeader(ptr)) failGame("The game threw an invalid exception");
   u32 p = ptr - 24;
   wasmMem()[p + 13] = 1;
   wasmMem()[p + 12] = 0;
@@ -3429,7 +3592,7 @@ void w2c_env_0x5Femscripten_throw_longjmp(struct w2c_env*) { unwindOrJump(JMP_LO
 #define WOLF_INVOKE_VOID(NAME, PARAMS, ARGS)                                 \
   void w2c_env_invoke_##NAME(struct w2c_env*, u32 idx WOLF_UNPACK PARAMS) {  \
     volatile u32 sp = w2c_woditor_emscripten_stack_get_current(&g_inst);     \
-    if (g_jmpDepth >= MAX_JMP_DEPTH) abort();                                \
+    if (g_jmpDepth >= MAX_JMP_DEPTH) failGame("Too many nested calls");                               \
     int j = setjmp(g_jmpStack[g_jmpDepth++]);                                \
     if (j == 0) {                                                            \
       w2c_woditor_dynCall_##NAME(&g_inst, idx WOLF_UNPACK ARGS);             \
@@ -3443,7 +3606,7 @@ void w2c_env_0x5Femscripten_throw_longjmp(struct w2c_env*) { unwindOrJump(JMP_LO
 #define WOLF_INVOKE_RET(RTYPE, ZERO, NAME, PARAMS, ARGS)                     \
   RTYPE w2c_env_invoke_##NAME(struct w2c_env*, u32 idx WOLF_UNPACK PARAMS) { \
     volatile u32 sp = w2c_woditor_emscripten_stack_get_current(&g_inst);     \
-    if (g_jmpDepth >= MAX_JMP_DEPTH) abort();                                \
+    if (g_jmpDepth >= MAX_JMP_DEPTH) failGame("Too many nested calls");                               \
     int j = setjmp(g_jmpStack[g_jmpDepth++]);                                \
     if (j == 0) {                                                            \
       RTYPE r = w2c_woditor_dynCall_##NAME(&g_inst, idx WOLF_UNPACK ARGS);   \
@@ -3554,6 +3717,7 @@ int main(int argc, char* argv[]) {
 
   mkdirsHost(g_launcherDir + "/log");
   g_logFile = fopen((g_launcherDir + "/log/wolf.log").c_str(), "wb");
+  crashlog::init(g_launcherDir + "/log", g_loadingTitle);
   {
     // Basic / Advanced log, before anything else is written
     // the game's own setting, else the launcher-wide one (X menu "Log (All Games)": <launcherDir>/sw2rpgmgl.json)
@@ -3592,6 +3756,8 @@ int main(int argc, char* argv[]) {
 
   if (!initEglSwitch2()) {
     logMsg("[FATAL] initEglSwitch2 failed!");
+    crashlog::tellLauncher("the WOLF engine could not open the screen (log/wolf.log)");
+    if (!g_returnNro.empty() && envHasNextLoad()) envSetNextLoad(g_returnNro.c_str(), ("\"" + g_returnNro + "\"").c_str());
     g_font.shutdown();
     if (R_SUCCEEDED(plRc)) plExit();
     if (R_SUCCEEDED(romRc)) romfsExit();
@@ -3606,6 +3772,7 @@ int main(int argc, char* argv[]) {
   g_vfs.init(g_gameDir, "romfs:", g_projectId);
   logMsg("[vfs] Mounted %d archive file(s) from %s (zero SD extraction)",
          g_vfs.indexedArchiveFiles(), g_gameDir.c_str());
+  for (const auto& n : g_vfs.unreadableArchives()) logMsg("[vfs] WARNING: could not read %s (unknown protection, or damaged)", n.c_str());
   if (g_vfs.ftpSafeAliases() > 0) {
     logMsg("[vfs] _jp_map.txt: restored %d FTP-safe filename(s) to their original names", g_vfs.ftpSafeAliases());
   }
@@ -3614,6 +3781,7 @@ int main(int argc, char* argv[]) {
                          std::to_string(g_vfs.indexedArchiveFiles()) + " archive file(s) mounted from " + g_gameDir);
 
   initOpenAlHost();
+  loadVolume();
 
   wasm_rt_init();
   wasm2c_woditor_instantiate(&g_inst, &g_env, &g_wasi);
@@ -3631,7 +3799,9 @@ int main(int argc, char* argv[]) {
     logMsg("[wasm2c] Main loop registered (fn=%u); entering 60 Hz Switch 2 frame loop", g_mainLoopFn);
   } else {
     logMsg("[wasm2c] Early exit jump (%d)", bootJmp);
+    if (!g_shouldExit) setCrashReason("The game threw an error it did not handle");
   }
+  if (g_mainLoopFn == 0 && !g_shouldExit) setCrashReason("The game program ended while starting");
 
   while (appletMainLoop() && !g_shouldExit && g_mainLoopFn != 0) {
     pollSwitchInput();
@@ -3649,6 +3819,7 @@ int main(int argc, char* argv[]) {
       if (g_allowKeysAfterFrame) allowKeysAfterLoad();
     } else {
       logMsg("[wasm2c] Frame loop exited via jump (%d)", frameJmp);
+      if (!g_shouldExit) setCrashReason("The game threw an error it did not handle");
       break;
     }
     if (g_shouldExit) break;
@@ -3657,6 +3828,11 @@ int main(int argc, char* argv[]) {
   }
 
   g_hasTopJmp = false;
+  saveVolume();
+  if (!g_crashReason.empty()) {
+    if (g_alCtx) alListenerf(AL_GAIN, 0.0f);
+    showCrashScreen();
+  }
   logMsg("[shutdown] Cleaning up files, VFS, audio, and EGL (returnToLauncher=%d)...",
          g_returnToLauncher ? 1 : 0);
 

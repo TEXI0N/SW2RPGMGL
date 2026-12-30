@@ -47,6 +47,7 @@ const bundleRes = await build({
       export * from './src/visu-picture-text.ts';
       export * from './src/scene-probe.ts';
       export * from './src/mirror-check.ts';
+      export * from './src/save-thumbs.ts';
       export * from './src/battle-windows.ts';
       export * from './src/sprite-cull.ts';
       export * from './src/perf-hud.ts';
@@ -78,6 +79,7 @@ const bundleRes = await build({
       export * from './src/map-gen-skip.ts';
       export * from './src/name-keyboard.ts';
       export * from './src/stick-mouse.ts';
+      export * from './src/volume.ts';
       export * from './src/apng-native.ts';
       export * from './src/mz-saves.ts';
       export * from './src/native-zlib.ts';
@@ -4480,7 +4482,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
   const wolfMk = readFileSync(join(loaderDir, '..', 'wolf-engine', 'Makefile'), 'utf8');
   const mkxpzPreload = readFileSync(join(loaderDir, '..', 'scripts', 'mkxpz', 'preload-compat-v2.rb'), 'utf8');
 
-  assert.equal(mod.SW2RPGMGL_VERSION, '0.5.1', 'SW2RPGMGL_VERSION must be bumped to 0.5.1');
+  assert.equal(mod.SW2RPGMGL_VERSION, '0.5.2', 'SW2RPGMGL_VERSION must be bumped to 0.5.2');
   assert.equal(pkgJson.version, mod.SW2RPGMGL_VERSION, 'package.json version must match SW2RPGMGL_VERSION');
   assert.equal(pkgJson.nacp.version, mod.SW2RPGMGL_VERSION, 'package.json nacp.version must match SW2RPGMGL_VERSION');
   assert.match(launcherMk, new RegExp(`^APP_VERSION\\s*:=\\s*${mod.SW2RPGMGL_VERSION}\\b`, 'm'));
@@ -4570,7 +4572,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     // Secret encryption key itself must NEVER appear in the shareable log!
     const mvLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
     assert.ok(!mvLogText.includes('0123456789abcdef0123456789abcdef'), 'Raw encryptionKey must never leak into mv.log');
-    assert.ok(mvLogText.includes('SW2RPGMGL v0.5.1 — RPG Maker MV Engine (mv.log)'));
+    assert.ok(mvLogText.includes('SW2RPGMGL v0.5.2 — RPG Maker MV Engine (mv.log)'));
     assert.ok(!mvLogText.includes('YEP_CoreEngine, MOG_TitleParticles'), 'the plugin list is in the advanced log only');
     assert.match(mvLogText, /Plugins:\s+2 enabled \/ 3 total/, 'the basic log keeps the plugin count');
     mod.setAdvancedLog(true);
@@ -4609,7 +4611,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
 
     const mzLogText = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mz.log'));
     const mvLogAfterMz = new TextDecoder().decode(logSw.readFileSync('sdmc:/switch/SW2RPGMGL/log/mv.log'));
-    assert.ok(mzLogText.includes('SW2RPGMGL v0.5.1 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
+    assert.ok(mzLogText.includes('SW2RPGMGL v0.5.2 — RPG Maker MZ Engine (WebGL2) (mz.log)'));
     assert.ok(mzLogText.includes('Sample MZ Quest'));
     assert.ok(!mzLogText.includes('fedcba9876543210fedcba9876543210'), 'Raw encryptionKey must never leak into mz.log');
     assert.ok(mvLogAfterMz.includes('Sample MV Chronicle'), 'Launching MZ must preserve mv.log intact');
@@ -4618,7 +4620,7 @@ console.log('[PASS] Incremental tilemap painting with MPP_MapLight');
     globalThis.Switch = prevSwitch;
   }
 
-  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.5.1 sync');
+  console.log('[PASS] Per-engine logs (mv.log / mz.log / mkxpz.log), shareable encryption/plugin diagnostics & v0.5.2 sync');
 }
 
 // 22. Verify MZ .rmmzsave non-truncating UTF-8 save/load & OpenTypePixelFont OffscreenCanvas prototype sync
@@ -7947,6 +7949,72 @@ for (const [engine, filterModes] of [['MV', ['auto', 'nearest', 'bilinear', 'tri
 }
 console.log('[PASS] Shared Quick Menu (MV & MZ)');
 {
+  // Volume row: Left / Right change it, A mutes, it is saved once (when the row is left) and other settings stay
+  const g = 'sdmc:/switch/SW2RPGMGL/games/Loud';
+  const file = `${g}/sw2rpgmgl.json`;
+  const sw = createMockSwitch({ [file]: '{"log":"advanced"}' });
+  let writes = 0;
+  const write = sw.writeFileSync;
+  sw.writeFileSync = (...a) => { writes++; return write.apply(sw, a); };
+  const saved = () => JSON.parse(new TextDecoder().decode(sw.readFileSync(file)));
+  const old = { Switch: globalThis.Switch, native: globalThis.__drNative };
+  const gains = [];
+  globalThis.Switch = sw;
+  globalThis.__drNative = { ...old.native, setMasterVolume: (v) => gains.push(Number(v.toFixed(4))) };
+  try {
+    let pad = null;
+    mod.configureVolume(undefined);
+    assert.deepEqual(gains, [], '100% needs no call');
+    const menu = mod.createQuickMenu({
+      engine: 'MZ', filterModes: ['auto'], hint: 'h', accent: '#fff', highlight: '#000', runtime: {},
+      host: { getDisplayMode: () => 'fit', setDisplayMode: () => {}, getFilterMode: () => 'auto', setFilterMode: () => {} },
+      input: { setOverlayOpen: () => {}, pollGamepadRaw: () => pad },
+      game: { title: 'T', gameDir: g, saveDir: `${g}/save` },
+    });
+    const press = (button) => {
+      for (const on of [true, false]) {
+        pad = { axes: [0, 0], buttons: Array.from({ length: 20 }, (_, i) => ({ pressed: on && i === button, value: 0 })) };
+        menu.handleInput();
+      }
+    };
+    const [A, B, UP, DOWN, LEFT, RIGHT] = [1, 0, 12, 13, 14, 15];
+    menu.toggle();
+    press(-1);
+    press(LEFT);
+    assert.equal(mod.volume.percent, 100, 'Left does nothing on the other rows');
+    press(DOWN); press(DOWN); press(DOWN);
+    press(RIGHT);
+    assert.equal(mod.volume.percent, 100, 'not above 100');
+    press(LEFT); press(LEFT); press(LEFT);
+    assert.equal(mod.volume.percent, 70);
+    assert.equal(gains.at(-1), 0.49);
+    assert.ok(menu.key().includes('Volume: <  70%  >'));
+    assert.equal(writes, 0, 'not written on every step');
+    press(UP);
+    assert.ok(menu.key().includes('Volume: 70%'));
+    assert.deepEqual([writes, saved()], [1, { log: 'advanced', volume: 70 }]);
+    press(DOWN); press(A);
+    assert.deepEqual([mod.volume.percent, gains.at(-1)], [0, 0], 'A mutes');
+    press(LEFT);
+    assert.equal(mod.volume.percent, 0, 'not below 0');
+    press(A);
+    assert.equal(mod.volume.percent, 70, 'A again: as before');
+    press(RIGHT); press(RIGHT); press(RIGHT); press(B);
+    assert.deepEqual(saved(), { log: 'advanced' }, 'the default is not written');
+    mod.configureVolume(35);
+    mod.changeVolume(-1);
+    assert.equal(mod.volume.percent, 30);
+    mod.configureVolume(35);
+    mod.changeVolume(1);
+    assert.equal(mod.volume.percent, 40);
+  } finally {
+    mod.configureVolume(undefined);
+    globalThis.Switch = old.Switch;
+    if (old.native === undefined) delete globalThis.__drNative; else globalThis.__drNative = old.native;
+  }
+  console.log('[PASS] Quick Menu volume');
+}
+{
   // advanced log: opening and closing the Quick Menu is logged (a long frame right after is the menu time)
   const make = () => mod.createQuickMenu({
     engine: 'MZ', filterModes: ['auto'], hint: 'h', accent: '#fff', highlight: '#000', runtime: {},
@@ -9776,6 +9844,31 @@ for (const kind of ['MV', 'MZ']) {
   assert.equal(logs.length, 1);
   assert.match(logs[0], /frame of Scene_Map took 20ms .*Scene_Map\.update=20\.0/);
   console.log('[PASS] scene probe (advanced log)');
+}
+
+// --- GOSSSave: a save picture that is still loading (save-thumbs.ts)
+{
+  const drawn = [];
+  let done, fail;
+  const DM = { _snapUrls: { 1: 'data:a', 2: new Promise((r) => { done = r; }), 3: new Promise((_, r) => { fail = r; }) }, getThumbnail(id) { return this._snapUrls[id]; } };
+  DM._snapUrls[2] = DM._snapUrls[2].then((u) => { DM._snapUrls[2] = u; return 0; });
+  const rt = { DataManager: DM, ImageManager: { loadThumbnailFromUrl() {} }, SceneManager: { _scene: { _statusWindow: { _id: 2, drawSnappedImage() {}, refresh() { drawn.push(DM.getThumbnail(this._id)); } } } } };
+  assert.equal(mod.installSaveThumbs({ DataManager: {} }, () => {}), false, 'other games are left alone');
+  assert.equal(mod.installSaveThumbs(rt, () => {}), true);
+  assert.equal(mod.installSaveThumbs(rt, () => {}), false, 'only once');
+  assert.equal(DM.getThumbnail(1), 'data:a');
+  assert.equal(DM.getThumbnail(2), null);
+  assert.equal(DM.getThumbnail(2), null);
+  assert.equal(DM.getThumbnail(3), null);
+  assert.equal(DM.getThumbnail(9), undefined);
+  done('data:b');
+  fail(new Error('unreadable'));
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(drawn, ['data:b'], 'drawn once when it is there');
+  assert.equal(DM._snapUrls[3], null);
+  const src = readFileSync(new URL('../src/browser-host.ts', import.meta.url), 'utf8');
+  assert.ok(/surface\.toDataURL\(type/.test(src), 'canvas.toDataURL gives the real picture');
+  console.log('[PASS] GOSSSave: save pictures that are still loading');
 }
 
 // --- TSR_Mirror: mirrors looked up once per tile (mirror-check.ts)

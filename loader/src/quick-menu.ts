@@ -9,6 +9,7 @@ import { getSwitch, isAdvancedLog, log } from './log';
 import { HUD_MODE_LABELS, nextHudMode, type HudMode } from './perf-hud';
 import { createControlsPage, drawQuickMenuPanel, edgeKeys, readMenuKeys } from './quick-menu-ui';
 import { nextStickMouseMode, releaseStickMouse, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse } from './stick-mouse';
+import { changeVolume, saveVolume, toggleMute, volume, volumeAvailable } from './volume';
 
 const DISPLAY_MODES: DisplayMode[] = ['fit', 'pixel', 'stretch'];
 
@@ -70,7 +71,10 @@ export function createQuickMenu(o: QuickMenuOptions): QuickMenu {
     input.setOverlayOpen(open);
     page = 'main';
     if (open) prevKeys = allKeys(true);
-    else o.onClose?.();
+    else {
+      saveVolume(game.gameDir, log);
+      o.onClose?.();
+    }
     o.onChange?.();
   }
 
@@ -95,7 +99,26 @@ export function createQuickMenu(o: QuickMenuOptions): QuickMenu {
     sw?.exit();
   }
 
-  const items = (): Array<{ label: string; run: () => void }> => [
+  interface Row {
+    label: string;
+    /** A */
+    run: () => void;
+    /** Left (-1) / Right (1) */
+    change?: (dir: number) => void;
+    hint?: string;
+  }
+
+  const volumeRow = (at: number): Row => {
+    const v = volume.percent ? `${volume.percent}%` : 'Off';
+    return {
+      label: `Volume: ${selected === at ? `<  ${v}  >` : v}`,
+      run: toggleMute,
+      change: changeVolume,
+      hint: 'Left / Right: Volume  •  A: Mute  •  B / Minus: Resume',
+    };
+  };
+
+  const items = (): Row[] => [
     { label: 'Resume Game', run: () => setOpen(false) },
     {
       label: `Display Mode: ${host.getDisplayMode().toUpperCase()}`,
@@ -114,6 +137,7 @@ export function createQuickMenu(o: QuickMenuOptions): QuickMenu {
         log(`${tag} filterMode -> ${next}`);
       },
     },
+    ...(volumeAvailable() ? [volumeRow(3)] : []),
     {
       label: `Input: ${STICK_MOUSE_LABELS[stickMouse.mode]}`,
       run: () => {
@@ -175,8 +199,12 @@ export function createQuickMenu(o: QuickMenuOptions): QuickMenu {
       const list = items();
       if (k.up) selected = (selected + list.length - 1) % list.length;
       if (k.down) selected = (selected + 1) % list.length;
+      if (k.up || k.down || (k.a && !list[selected]?.change)) saveVolume(game.gameDir, log);
       if (k.b) setOpen(false);
-      else if (k.a) {
+      else if ((k.left || k.right) && list[selected]?.change) {
+        list[selected].change!(k.left ? -1 : 1);
+        o.onChange?.();
+      } else if (k.a) {
         list[selected]?.run();
         o.onChange?.();
       }
@@ -188,7 +216,7 @@ export function createQuickMenu(o: QuickMenuOptions): QuickMenu {
         ? controls.panel(o.accent, o.highlight)
         : {
             title: `${game.title} - Switch 2 (${o.engine})`,
-            hint: o.hint,
+            hint: items()[selected]?.hint ?? o.hint,
             rows: items().map((it) => it.label),
             selected,
             footer: `Saves: ${game.saveDir}/`,

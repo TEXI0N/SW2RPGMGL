@@ -24,6 +24,7 @@ import { installMvPreloadPace } from './mv-preload-pace';
 import { installMvMissingImages, installMvRequestSkip } from './mv-image-requests';
 import { installNameKeyboard } from './name-keyboard';
 import { configureStickMouse, saveStickMouseSettings, STICK_MOUSE_LABELS, stickMouse, stickMouseHooks } from './stick-mouse';
+import { configureVolume } from './volume';
 import {
   errorText,
   SW2RPGMGL_VERSION,
@@ -421,6 +422,7 @@ async function launchGame(
   installMvMissingImages(runtime, (p) => assets.exists(p), log);
   installMvPreloadPace(runtime, log);
   installNameKeyboard(runtime, log);
+  configureVolume(game.config.volume, log);
   configureStickMouse(game.config.input, game.config.pointer);
   stickMouseHooks.saveSettings = () => { saveStickMouseSettings(game.gameDir, stickMouse, log); };
   if (stickMouse.mode !== 'off') {

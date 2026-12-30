@@ -9,6 +9,7 @@
  * Settings: "input": "mouse" | "mouse-left" | "mouse-joycon" (default: the gamepad), "pointer": "hidden" in
  * sw2rpgmgl.json.
  */
+import { updateGameSettings } from './game-settings';
 import { getSwitch, log } from './log';
 
 export type StickMouseMode = 'off' | 'right' | 'left' | 'joycon';
@@ -349,38 +350,13 @@ export function updateStickMouse(
 
 /** Writes "input" and "pointer" into the game's sw2rpgmgl.json, keeping the rest. */
 export function saveStickMouseSettings(gameDir: string, sm: StickMouse, log?: (m: string) => void): boolean {
-  const sw: any = getSwitch();
-  if (!sw?.writeFileSync) return false;
-  const path = `${gameDir}/sw2rpgmgl.json`;
-  let obj: Record<string, unknown> = {};
-  let text = '';
-  try {
-    const buf = sw.readFileSync(path);
-    if (buf) text = new TextDecoder().decode(buf).replace(/^﻿/, '');
-  } catch { /* no settings file yet */ }
-  if (text.trim()) {
-    try {
-      const parsed = JSON.parse(text);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
-      obj = parsed;
-    } catch {
-      log?.(`[input] ${path} is not valid JSON, not changed`);
-      return false;
-    }
-  }
-  const input = stickMouseSetting(sm.mode);
-  if (input) obj.input = input;
-  else delete obj.input;
-  if (sm.hidden) obj.pointer = 'hidden';
-  else delete obj.pointer;
-  try {
-    if (Object.keys(obj).length) sw.writeFileSync(path, JSON.stringify(obj, null, 2) + '\n');
-    else sw.removeSync?.(path);
-    return true;
-  } catch (err) {
-    log?.(`[input] could not write ${path}: ${String(err)}`);
-    return false;
-  }
+  return updateGameSettings(gameDir, '[input]', (obj) => {
+    const input = stickMouseSetting(sm.mode);
+    if (input) obj.input = input;
+    else delete obj.input;
+    if (sm.hidden) obj.pointer = 'hidden';
+    else delete obj.pointer;
+  }, log);
 }
 
 /** True when the arrow with its tip at (x, y) reaches out of the game picture, into the black bars around it. */

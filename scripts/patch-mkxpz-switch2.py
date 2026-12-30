@@ -6701,6 +6701,174 @@ def patch_quickmenu_scaling_filter() -> None:
     )
 
 
+def patch_quickmenu_volume() -> None:
+    # One volume for all sound of the game (Quick Menu, "volume" in sw2rpgmgl.json, 0-100): the gain of OpenAL's
+    # listener, so music, sounds, MIDI and movies change together and the game's own volume settings stay as they are.
+    patch_file(
+        "binding/audio-binding.cpp",
+        "// [switch2-volume]",
+        [
+            (
+                '#include "exception.h"\n',
+                '#include "exception.h"\n'
+                "\n"
+                "// [switch2-volume] Audio.sw2_set_volume(0.0..1.0): the volume of everything\n"
+                "#include <al.h>\n"
+                "RB_METHOD(audioSw2SetVolume)\n"
+                "{\n"
+                "\tRB_UNUSED_PARAM;\n"
+                "\tdouble volume = 1.0;\n"
+                '\trb_get_args(argc, argv, "f", &volume RB_ARG_END);\n'
+                "\tif (volume >= 0.0 && volume <= 1.0)\n"
+                "\t\talListenerf(AL_GAIN, (float) volume);\n"
+                "\treturn Qnil;\n"
+                "}\n",
+            ),
+            (
+                '\t_rb_define_module_function(module, "__reset__", audioReset);\n',
+                '\t_rb_define_module_function(module, "__reset__", audioReset);\n'
+                '\t_rb_define_module_function(module, "sw2_set_volume", audioSw2SetVolume); // [switch2-volume]\n',
+            ),
+        ],
+    )
+    patch_file(
+        "switch/romfs-root/preload/switch_controls.rb",
+        "# [switch2-volume]",
+        [
+            (
+                "\tdef self.cycle_hud\n",
+                """	# [switch2-volume] Volume of all sound in percent; 100 is the default and is not written
+	@volume = 100
+	@volume_before_mute = 100
+	@volume_changed = false
+	SW2_SET_VOLUME = (Audio.method(:sw2_set_volume) rescue nil) # kept: some games replace the Audio module
+
+	def self.volume_label(selected)
+		v = @volume > 0 ? "#{@volume}%" : "Off"
+		"Volume: #{selected ? "<  #{v}  >" : v}"
+	end
+
+	def self.apply_volume
+		# squared: loudness is heard that way, so 50 sounds about half as loud
+		SW2_SET_VOLUME.call((@volume / 100.0)**2) if SW2_SET_VOLUME
+	rescue StandardError => e
+		puts "[audio] volume not applied: #{e.class}: #{e.message}"
+	end
+
+	def self.load_volume
+		t = settings_text
+		m = t && t.b.match(/"volume"\\s*:\\s*(\\d+)/n)
+		return unless m
+		@volume = [m[1].to_i, 100].min
+		return if @volume == 100
+		puts "[audio] volume: #{@volume}%"
+		apply_volume
+	end
+
+	def self.change_volume(dir)
+		@volume = ((dir > 0 ? @volume / 10 + 1 : (@volume + 9) / 10 - 1) * 10).clamp(0, 100)
+		@volume_changed = true
+		apply_volume
+	end
+
+	def self.toggle_mute
+		if @volume > 0
+			@volume_before_mute = @volume
+			@volume = 0
+		else
+			@volume = @volume_before_mute
+		end
+		@volume_changed = true
+		apply_volume
+	end
+
+	def self.volume_settings(text)
+		t = text.b
+		if @volume == 100
+			rest = t.sub(/,\\s*"volume"\\s*:\\s*[\\d.]+/n, "".b)
+			rest = t.sub(/"volume"\\s*:\\s*[\\d.]+\\s*,?\\s*/n, "".b) if rest == t
+			return rest
+		end
+		entry = %("volume": #{@volume}).b
+		if t =~ /"volume"\\s*:\\s*[\\d.]+/n
+			t.sub(/"volume"\\s*:\\s*[\\d.]+/n, entry)
+		elsif t =~ /\\{\\s*\\}/n
+			t.sub(/\\{\\s*\\}/n, "{ #{entry} }".b)
+		else
+			t.sub("{".b, "{\\n  #{entry},".b)
+		end
+	end
+
+	# When the row is left or the menu closes, not on every step
+	def self.save_volume
+		return unless @volume_changed
+		@volume_changed = false
+		File.binwrite("sw2rpgmgl.json.tmp", volume_settings(settings_text || "{}"))
+		File.delete("sw2rpgmgl.json") if File.exist?("sw2rpgmgl.json")
+		File.rename("sw2rpgmgl.json.tmp", "sw2rpgmgl.json")
+		puts "[audio] volume -> #{@volume}%"
+	rescue StandardError => e
+		puts "[audio] volume not saved: #{e.class}: #{e.message}"
+	end
+
+	def self.cycle_hud
+""",
+            ),
+            (
+                '\t\t\titems << [:filter, "Scaling Filter: #{SwitchControls.filter_label}"]\n',
+                '\t\t\titems << [:filter, "Scaling Filter: #{SwitchControls.filter_label}"]\n'
+                '\t\t\titems << [:volume, SwitchControls.volume_label(slot == items.length)] if SW2_SET_VOLUME\n',
+            ),
+            (
+                '\t\t\tSwitchControls.draw_menu_panel(bmp, SwitchControls.menu_title, "A: Confirm  •  B / Minus: Resume",\n',
+                '\t\t\tSwitchControls.draw_menu_panel(bmp, SwitchControls.menu_title,\n'
+                '\t\t\t\t\t\t\t\t\t\t   items[slot][0] == :volume ? "Left / Right: Volume  •  A: Mute  •  B / Minus: Resume" : "A: Confirm  •  B / Minus: Resume",\n',
+            ),
+            (
+                "\t\t\tprev_minus = m_down\n"
+                "\t\t\tif raw_repeat?(:UP, Input::UP)\n"
+                "\t\t\t\tslot = (slot - 1) % items.length\n",
+                "\t\t\tprev_minus = m_down\n"
+                "\t\t\ton_volume = items[slot][0] == :volume\n"
+                "\t\t\tSwitchControls.save_volume unless on_volume\n"
+                "\t\t\tif on_volume && raw_repeat?(:LEFT, Input::LEFT)\n"
+                "\t\t\t\tSwitchControls.change_volume(-1)\n"
+                "\t\t\t\titems = draw_menu.call\n"
+                "\t\t\telsif on_volume && raw_repeat?(:RIGHT, Input::RIGHT)\n"
+                "\t\t\t\tSwitchControls.change_volume(1)\n"
+                "\t\t\t\titems = draw_menu.call\n"
+                "\t\t\telsif raw_repeat?(:UP, Input::UP)\n"
+                "\t\t\t\tslot = (slot - 1) % items.length\n",
+            ),
+            (
+                "\t\t\t\telsif chosen == :filter\n",
+                "\t\t\t\telsif chosen == :volume\n"
+                "\t\t\t\t\tSwitchControls.toggle_mute\n"
+                "\t\t\t\t\titems = draw_menu.call\n"
+                "\t\t\t\telsif chosen == :filter\n",
+            ),
+            (
+                "\tensure\n"
+                "\t\tGraphics.sw2_overlay = nil if screen_overlay?\n"
+                "\t\tbmp.dispose if bmp && !bmp.disposed?\n"
+                "\t\tsprite.dispose if sprite && !sprite.disposed?\n"
+                "\t\tvp.dispose if vp && !vp.disposed?\n",
+                "\tensure\n"
+                "\t\tSwitchControls.save_volume\n"
+                "\t\tGraphics.sw2_overlay = nil if screen_overlay?\n"
+                "\t\tbmp.dispose if bmp && !bmp.disposed?\n"
+                "\t\tsprite.dispose if sprite && !sprite.disposed?\n"
+                "\t\tvp.dispose if vp && !vp.disposed?\n",
+            ),
+            (
+                "SwitchControls.load_filter\n",
+                "SwitchControls.load_filter\n"
+                "SwitchControls.load_volume # [switch2-volume]\n",
+            ),
+        ],
+    )
+
+
 def patch_zl_yields_to_xinput_games() -> None:
     # Games with their own XInput gamepad layer (LonaRPG's WolfPad, Rachnera Mixed Input) read ZL as their
     # Left Trigger (LonaRPG: "LT + direction" looks around). ZL is also the engine's soft-reset button, so
@@ -7818,6 +7986,7 @@ if __name__ == "__main__":
     patch_perf_trace_game_probes()
     patch_log_level()
     patch_quickmenu_scaling_filter()
+    patch_quickmenu_volume()
     patch_switch2_perf_v0310()
     patch_switch2_fsdirread_v0313()
     patch_fsdirread_resolve_dots()

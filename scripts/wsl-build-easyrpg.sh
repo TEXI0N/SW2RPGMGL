@@ -16,8 +16,8 @@ W=/var/tmp/easyrpg-sw2
 DEPS="$W/buildscripts/switch"
 CMAKE="$DEVKITPRO/portlibs/switch2/bin/aarch64-none-elf-cmake"
 
-PLAYER_COMMIT=63a773fa5ac5de9138e4d592c0267e8bc34ac8a4
-LIBLCF_COMMIT=c63e590a602bef251c3f186541ff8c0254b54af1
+PLAYER_COMMIT=49822362ff4fa3c9cae17d52625fdd8096e83498  # 0.8.2
+LIBLCF_COMMIT=2df84eb9dc9ce239dc0627763f7e4c92e9a2aabb  # 0.8.2
 BUILDSCRIPTS_COMMIT=5b0a7bc1e16c5eb3c06ff14c63b6aef9293df3fb
 
 # A repository at a given commit (a short hash works for repositories that are already there)

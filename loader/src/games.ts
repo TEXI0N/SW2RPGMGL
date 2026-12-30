@@ -52,6 +52,8 @@ export interface GameConfig {
   input?: 'gamepad' | 'mouse' | 'mouse-left' | 'mouse-joycon';
   /** 'hidden': the stick mouse draws no pointer (games with their own). */
   pointer?: 'shown' | 'hidden';
+  /** Volume of all sound in percent (Quick Menu, see volume.ts); the default is 100. */
+  volume?: number;
 }
 
 export interface GameEntry {
@@ -312,6 +314,7 @@ function parseOwnGameConfig(
     if (parsed.input === 'gamepad' || parsed.input === 'mouse' || parsed.input === 'mouse-left' ||
       parsed.input === 'mouse-joycon') cfg.input = parsed.input;
     if (parsed.pointer === 'shown' || parsed.pointer === 'hidden') cfg.pointer = parsed.pointer;
+    if (typeof parsed.volume === 'number' && parsed.volume >= 0 && parsed.volume <= 100) cfg.volume = Math.round(parsed.volume);
     return cfg;
   } catch (err) {
     log(`[games] failed to parse ${gameDir}/${cfgName}: ${String(err)}`);
